@@ -63,7 +63,14 @@ void CFArraySortValues(CFMutableArrayRef a, CFRange r, CFComparatorFunction cmp,
 }
 
 /* ---------------- dictionaries ---------------- */
-CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef a, CFIndex cap, const void *kcb, const void *vcb) { return (CFMutableDictionaryRef)[[NSMutableDictionary alloc] init]; }
+@interface NSMutableDictionary (MWCFKeys)
+- (void)_mwUseRetainedKeys;
+@end
+CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef a, CFIndex cap, const void *kcb, const void *vcb) {
+    NSMutableDictionary *d = [[NSMutableDictionary alloc] init];
+    if (kcb != &kCFCopyStringDictionaryKeyCallBacks) [d _mwUseRetainedKeys];
+    return (CFMutableDictionaryRef)d;
+}
 CFDictionaryRef CFDictionaryCreate(CFAllocatorRef a, const void **k, const void **v, CFIndex n, const void *kcb, const void *vcb) {
     return (CFDictionaryRef)[[NSDictionary alloc] initWithObjects:(id *)v forKeys:(id *)k count:(NSUInteger)n];
 }

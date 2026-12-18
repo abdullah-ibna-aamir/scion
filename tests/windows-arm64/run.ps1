@@ -5,6 +5,11 @@ param(
     [string]$Llvm = $env:LLVM_MINGW,
     [string]$Scion = "$PSScriptRoot\..\..\bin\win-arm64\scion.exe",
     [string]$OutDir = "$PSScriptRoot\..\..\out\tests-win-arm64",
+    [switch]$LocalSocket,
+    [switch]$Symlinks,
+    [switch]$MachMemory,
+    [switch]$Pages,
+    [switch]$Supplements,
     [ValidateRange(5,600)][int]$TimeoutSec = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -130,10 +135,72 @@ function Invoke-GuestTest {
 
 New-Guest hello "$PSScriptRoot\hello.c" -Extra '-no_fixup_chains'
 New-Guest hello_chained "$PSScriptRoot\hello.c" -Extra '-fixup_chains'
+New-Guest threadio "$PSScriptRoot\threadio.c"
+if ($Pages) {
+    New-Guest pages "$PSScriptRoot\pages.c" -Extra @('-U','_mach_make_memory_entry_64','-U','_mach_vm_map')
+}
+if ($LocalSocket -or $Symlinks) { New-Guest local_socket "$PSScriptRoot\local_socket.c" }
+if ($MachMemory) {
+    $ports = (Resolve-Path -LiteralPath "$lib\libScionPorts.dylib").Path
+    New-Guest memory "$PSScriptRoot\memory.c" -Extra @($ports,'-U','_mach_make_memory_entry_64','-U','_mach_vm_map','-U','_vm_map')
+}
+if ($Supplements) {
+    # Link only against the libraries shipped next to the host being tested.
+    # The compat build scripts would otherwise rebuild the libraries as well.
+    $suppDir = [IO.Directory]::CreateDirectory("$run\supplements").FullName
+    $fixtures = @(
+        @{ Name='ports';    Source='ports\test.c';           Libs=@('Ports');           Expected='PORTS OK: 8192 lifetimes on 8 threads' }
+        @{ Name='runloop';  Source='runloop\test.m';         Libs=@('RunLoop');         Expected='(?s)SOURCE OK:.*RUNLOOP OK:' }
+        @{ Name='power';    Source='runloop\power-test.m';   Libs=@('RunLoop');         Expected='POWER REGISTER OK:' }
+        @{ Name='machport'; Source='runloop\machport-test.m';Libs=@('RunLoop','Ports'); Expected='(?s)CFMACHPORT OK:.*CFMACHPORT LIFETIME OK:' }
+        @{ Name='cf';       Source='cf\test.m';              Libs=@('CF');              Expected='PASS ARM64 CF:'; Freestanding=$true }
+        @{ Name='zones';    Source='zones\test.c';           Libs=@('Zones');           Expected='PASS ARM64 malloc zones:'; Freestanding=$true }
+        @{ Name='bundle';   Source='bundle\test.m';          Libs=@('Bundle');          Expected='PASS bundle'; Freestanding=$true }
+    )
+    foreach ($f in $fixtures) {
+        $kind = if ($f.Freestanding) { 'Freestanding' } else { 'Supplement' }
+        $extra = foreach ($library in $f.Libs) {
+            (Resolve-Path -LiteralPath "$lib\libScion$library.dylib").Path
+        }
+        New-Guest $f.Name "$repo\compat\arm64-$($f.Source)" -Extra $extra -Kind $kind -Destination $suppDir
+    }
+}
+New-Guest stress "$PSScriptRoot\arm64_stress.c" -Extra '-no_fixup_chains'
+New-Guest stress_chained "$PSScriptRoot\arm64_stress.c" -Extra '-fixup_chains'
+New-Guest fibonacci "$repo\tests\c\hello.c"
+New-Guest atomics "$repo\tests\c\atomics.c"
+New-Guest gcd "$repo\tests\c\gcd.c"
+New-Guest mylib.dylib "$repo\tests\c\dylib\mylib.c" -Extra '-dylib','-install_name','@rpath/mylib.dylib'
+New-Guest tlv "$repo\tests\c\dylib\main.c" -Extra '-rpath','@executable_path',"$run\mylib.dylib"
+New-Guest runtime "$repo\tests\objc\runtime.m" -Kind ObjC
+foreach ($name in 'foundation','foundation2','regex','invocations') {
+    New-Guest $name "$repo\tests\objc\$name.m"
+}
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
 Invoke-GuestTest hello_chained 'HELLO ARM64 argc=2 result=42 fraction=1\.25' 37 -Parameters 'extra'
-
+Invoke-GuestTest threadio 'PTHREAD TLS OK\r?\nFILE IO OK'
+if ($Symlinks) {
+    Invoke-GuestTest local_socket 'PRIVATE DIRECTORY OK\r?\nLOCAL SOCKET OK\r?\nSYMLINK OK' -Parameters 'links'
+} elseif ($LocalSocket) {
+    Invoke-GuestTest local_socket 'PRIVATE DIRECTORY OK\r?\nLOCAL SOCKET OK'
+}
+if ($MachMemory) { Invoke-GuestTest memory 'MEMORY OK: 64 live alias cycles' }
+if ($Pages) { Invoke-GuestTest pages 'PAGES OK: 16 KiB rounding, protection, partial release, fixed mappings, hints' }
+if ($Supplements) {
+    foreach ($f in $fixtures) { Invoke-GuestTest $f.Name $f.Expected -TestDir $suppDir }
+}
+foreach ($name in 'stress','stress_chained') {
+    Invoke-GuestTest $name 'TLS OK 64 threads,.*\r?\nABI OK unsigned 128-bit input and double return'
+}
+Invoke-GuestTest fibonacci 'fib\(49\) = 7778742049' 42
+Invoke-GuestTest atomics 'ATOMICS OK'
+Invoke-GuestTest gcd 'failures=0'
+Invoke-GuestTest tlv 'dylib @rpath OK' 42
+Invoke-GuestTest runtime 'all OK'
+foreach ($name in 'foundation','foundation2','regex','invocations') {
+    Invoke-GuestTest $name ($name.ToUpperInvariant() + ' OK')
+}
 $cases | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath "$run\results.json" -Encoding utf8
 $failures = @($cases | Where-Object status -ne 'PASS')
 Write-Host "$($cases.Count - $failures.Count) of $($cases.Count) tests passed"

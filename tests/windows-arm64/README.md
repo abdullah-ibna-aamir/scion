@@ -1,3 +1,3 @@
-# Native Windows ARM64 CLI smoke test
+# Windows ARM64 guest runtime tests
 
-Build the host using scripts/build-win-arm64.ps1 and a Scion guest distribution with ARM64 libraries. Run tests/windows-arm64/run.ps1 using PowerShell 7 on Windows ARM64. The hello and hello_chained fixtures check the direct ARM64 trace, output and exit code. No GUI or supplementary guest libraries in this stage. Use trusted programs only.
+Build the host and the guest Foundation and compat/arm64-* supplements, and copy the runtime dylibs into the host's lib folder. On Windows ARM64, run the PowerShell test runner with -LocalSocket -Pages -MachMemory -Supplements. Add -Symlinks only where link creation is supported. AppKit and packaging follow separately. Only test trusted guests.
