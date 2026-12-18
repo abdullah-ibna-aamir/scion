@@ -282,7 +282,7 @@ Image *load_all(const std::string &main_path) {
     // The constant literal @{} uses a global object in newer SDKs.
     // Its layout is fixed by NSConstantDictionary in foundation/constlit.m.
     if (Image *foundation = find_image("/Foundation.dylib")) {
-        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib"}) {
+        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib", "libScionTLS.dylib"}) {
             auto path = g_lib_dir + "/" + name;
             if (!file_exists(path)) continue;
             Image *extra = load_rec(path, cpu);

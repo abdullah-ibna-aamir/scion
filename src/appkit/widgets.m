@@ -5,12 +5,38 @@
 #include <stdlib.h>
 
 /* ======================================================================= NSColorSpace, NSColor */
-@implementation NSColorSpace
+extern const CFStringRef kCGColorSpaceExtendedSRGB;
+@implementation NSColorSpace { CGColorSpaceRef _space; }
 #define CS(name) + (NSColorSpace *)name { static NSColorSpace *s; if (!s) s = [[NSColorSpace alloc] init]; return s; }
 CS(sRGBColorSpace) CS(genericRGBColorSpace) CS(deviceRGBColorSpace) CS(displayP3ColorSpace) CS(extendedSRGBColorSpace)
+CS(deviceGrayColorSpace) CS(genericGrayColorSpace)
 #undef CS
-- (CGColorSpaceRef)CGColorSpace { return CGColorSpaceCreateWithName(kCGColorSpaceSRGB); }
-- (NSString *)localizedName { return @"sRGB IEC61966-2.1"; }
+- (void)dealloc { CGColorSpaceRelease(_space); [super dealloc]; }
+- (CGColorSpaceRef)CGColorSpace {
+    @synchronized(self) {
+        if (!_space) {
+            if (self == [NSColorSpace deviceGrayColorSpace]) _space = CGColorSpaceCreateDeviceGray();
+            else if (self == [NSColorSpace deviceRGBColorSpace]) _space = CGColorSpaceCreateDeviceRGB();
+            else if (self == [NSColorSpace genericGrayColorSpace]) _space = CGColorSpaceCreateWithName(kCGColorSpaceGenericGray);
+            else if (self == [NSColorSpace genericRGBColorSpace]) _space = CGColorSpaceCreateWithName(kCGColorSpaceGenericRGB);
+            else if (self == [NSColorSpace displayP3ColorSpace]) _space = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+            else if (self == [NSColorSpace extendedSRGBColorSpace]) _space = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB);
+            else _space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        }
+        return _space; /* borrowed for the lifetime of the NSColorSpace */
+    }
+}
+- (NSInteger)numberOfColorComponents { return (NSInteger)CGColorSpaceGetNumberOfComponents(self.CGColorSpace); }
+- (NSInteger)colorSpaceModel { return [self numberOfColorComponents] == 1 ? 0 : 1; }
+- (NSString *)localizedName {
+    if (self == [NSColorSpace deviceGrayColorSpace]) return @"Device Gray";
+    if (self == [NSColorSpace genericGrayColorSpace]) return @"Generic Gray";
+    if (self == [NSColorSpace deviceRGBColorSpace]) return @"Device RGB";
+    if (self == [NSColorSpace genericRGBColorSpace]) return @"Generic RGB";
+    if (self == [NSColorSpace displayP3ColorSpace]) return @"Display P3";
+    if (self == [NSColorSpace extendedSRGBColorSpace]) return @"Extended sRGB";
+    return @"sRGB IEC61966-2.1";
+}
 @end
 
 @interface NSColor () { @public CGFloat _c[4]; CGColorRef _cg; } @end

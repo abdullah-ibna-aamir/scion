@@ -37,6 +37,7 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     {"windowDidUpdate:", &NSWindowDidUpdateNotification},
 };
 
+static char standardButtonsKey;
 @implementation NSWindow
 + (BOOL)allowsAutomaticWindowTabbing { return NO; }
 + (void)setAllowsAutomaticWindowTabbing:(BOOL)f { }
@@ -91,6 +92,9 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
 - (void)dealloc {
     if (!_closed && _wid) ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0);
     [[NSNotificationCenter defaultCenter] removeObserver:(id)_delegate name:nil object:self];
+    NSView *buttons = objc_getAssociatedObject(self,&standardButtonsKey);
+    for (NSButton *button in buttons.subviews) button.target = nil;
+    [buttons _mwSetWindow:nil];
     [_contentView _mwSetWindow:nil];
     [_contentView release]; [_title release]; [_inside release]; [_backgroundColor release]; [_contentViewController release];
     [_subtitle release]; [_representedFilename release]; [_frameAutosaveName release]; [_representedURL release];
@@ -483,7 +487,26 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (NSRect)convertRectFromScreen:(NSRect)r { return NSOffsetRect(r, -_contentRect.origin.x, -_contentRect.origin.y); }
 - (NSPoint)convertPointToScreen:(NSPoint)p { return NSMakePoint(p.x + _contentRect.origin.x, p.y + _contentRect.origin.y); }
 - (NSPoint)convertPointFromScreen:(NSPoint)p { return NSMakePoint(p.x - _contentRect.origin.x, p.y - _contentRect.origin.y); }
-- (NSButton *)standardWindowButton:(NSWindowButton)b { return nil; }
+- (NSButton *)standardWindowButton:(NSWindowButton)b {
+    // Windows paints the non-client area. Give AppKit stable controls with
+    // the same actions for clients that inspect or lay out the title bar.
+    if ((NSUInteger)b > NSWindowZoomButton || !(_styleMask & NSWindowStyleMaskTitled)) return nil;
+    NSView *group = objc_getAssociatedObject(self,&standardButtonsKey);
+    if (!group) {
+        group = [[[NSView alloc] initWithFrame:NSMakeRect(0,0,70,22)] autorelease];
+        SEL actions[] = {@selector(performClose:),@selector(performMiniaturize:),@selector(performZoom:)};
+        NSWindowStyleMask flags[] = {NSWindowStyleMaskClosable,NSWindowStyleMaskMiniaturizable,NSWindowStyleMaskResizable};
+        for (unsigned i=0;i<3;++i) {
+            NSButton *button = [NSButton buttonWithTitle:@"" target:self action:actions[i]];
+            button.frame = NSMakeRect(7+i*20,4,14,14);
+            button.enabled = !!(_styleMask & flags[i]);
+            [group addSubview:button];
+        }
+        [group _mwSetWindow:self];
+        objc_setAssociatedObject(self,&standardButtonsKey,group,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return (NSButton *)[group.subviews objectAtIndex:b];
+}
 - (void)addChildWindow:(NSWindow *)w ordered:(NSWindowOrderingMode)o { [w orderFront:nil]; }
 - (void)removeChildWindow:(NSWindow *)w { }
 /* sheets: shown as their own window; the handler runs when -endSheet: is called */
@@ -582,7 +605,16 @@ void mw_tracking_update(NSWindow *w, NSEvent *e, BOOL exited) {
     NSMutableDictionary *_prio;
 }
 @end
+static char touchMaskKey;
 @implementation NSView
+- (NSUInteger)allowedTouchTypes {
+    NSNumber *mask = objc_getAssociatedObject(self,&touchMaskKey);
+    return mask ? mask.unsignedIntegerValue : (self.acceptsTouchEvents ? 2u : 0u);
+}
+- (void)setAllowedTouchTypes:(NSUInteger)mask {
+    self.acceptsTouchEvents = !!(mask & 2u);
+    objc_setAssociatedObject(self,&touchMaskKey,@(mask),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 + (void)initialize { }
 - (instancetype)init { return [self initWithFrame:NSZeroRect]; }
 - (instancetype)initWithFrame:(NSRect)r {

@@ -27,6 +27,12 @@ The guest implements [mach_port_request_notification](https://github.com/apple-o
 
 The implementation rejects requests for port-destroyed rights transfer, send-possible notifications and unsupported objects. Reserved messages count toward the shared memory budget and the hard limit of 1,024 messages per receiver.
 
+## Local reply rights and memory messages
+
+A local inline message may carry a MAKE_SEND, COPY_SEND, MOVE_SEND or MAKE_SEND_ONCE reply right. The receiver gains the right on delivery. Probing a queued message with MACH_RCV_LARGE leaves the right in the queue. Discarding the message releases it and fires applicable notifications.
+
+Within a single Scion process, a complex message can carry up to 64 named memory entries using COPY_SEND or MOVE_SEND and an optional inline payload. All rights are checked before queuing. A moved name with no remaining user references cannot be mapped until the receiver takes delivery. The Windows mapping and its access restrictions stay with the entry. Mixed descriptor types and a simultaneous reply right are unsupported.
+
 ## Bootstrap and direct children
 
 The local bootstrap namespace supports registering and looking up a receive port with a send right. Dynamic check-in can create only service names ending in a dot and the current process's decimal PID. Destroying a receiver removes its published names. Unknown or foreign services remain unavailable.

@@ -196,6 +196,8 @@ static Wake accept_ipc_locked(mach_port_t dest, const mach_msg_header_t *h,
     m->next = NULL;
     m->size = size;
     m->reply = reply;
+    m->localReply = 0;
+    m->localOnce = NULL;
     memcpy(m->data,h,size);
     mach_msg_header_t *copy = (void *)m->data;
     copy->msgh_local_port = dest;

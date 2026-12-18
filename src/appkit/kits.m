@@ -3,6 +3,99 @@
  * numbers, used on its own for charts) and Intents' base classes. */
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <objc/runtime.h>
+#include <math.h>
+
+static char layerMaskKey, autoresizeKey;
+static void resize_axis(CGFloat *start, CGFloat *size, CGFloat before, CGFloat after, unsigned mask) {
+    if (!mask || before == after) return;
+    CGFloat a = (mask & 1) ? fmax(0,*start) : 0;
+    CGFloat b = (mask & 2) ? fmax(0,*size) : 0;
+    CGFloat c = (mask & 4) ? fmax(0,before - *start - *size) : 0;
+    if (a+b+c == 0) { a = !!(mask & 1); b = !!(mask & 2); c = !!(mask & 4); }
+    CGFloat delta = (after-before)/(a+b+c);
+    *start += a * delta;
+    *size = fmax(0,*size + b * delta);
+}
+@implementation CALayer (AppKitSizing)
+- (unsigned)autoresizingMask { return [objc_getAssociatedObject(self,&layerMaskKey) unsignedIntValue]; }
+- (void)setAutoresizingMask:(unsigned)mask {
+    objc_setAssociatedObject(self,&layerMaskKey,@(mask),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (BOOL)autoresizesSublayers {
+    id value = objc_getAssociatedObject(self,&autoresizeKey);
+    return value ? [value boolValue] : YES;
+}
+- (void)setAutoresizesSublayers:(BOOL)enabled {
+    objc_setAssociatedObject(self,&autoresizeKey,@(enabled),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (void)resizeWithOldSuperlayerSize:(CGSize)size {
+    if (!self.superlayer) return;
+    CGSize now = self.superlayer.bounds.size;
+    CGRect rect = self.frame;
+    unsigned mask = [self autoresizingMask];
+    resize_axis(&rect.origin.x,&rect.size.width,size.width,now.width,mask & 7);
+    resize_axis(&rect.origin.y,&rect.size.height,size.height,now.height,(mask >> 3) & 7);
+    self.frame = rect;
+}
+- (void)resizeSublayersWithOldSize:(CGSize)size {
+    if ([self autoresizesSublayers]) for (CALayer *child in self.sublayers) [child resizeWithOldSuperlayerSize:size];
+}
+@end
+
+NSString *const kCATransactionDisableActions = @"disableActions";
+NSString *const kCATransactionAnimationDuration = @"animationDuration";
+NSString *const kCAGravityTopLeft = @"topLeft";
+
+/* The bundled Metal shim draws synchronously. Preserve the per-thread
+ * transaction state around nested drawing calls in AppKit. */
+static NSMutableArray *transactions(void) {
+    NSMutableDictionary *local = [NSThread currentThread].threadDictionary;
+    NSMutableArray *stack = local[@"Scion.CATransaction.stack"];
+    if (!stack) {
+        stack = [NSMutableArray array];
+        [stack addObject:[NSMutableDictionary dictionary]];
+        local[@"Scion.CATransaction.stack"] = stack;
+    }
+    return stack;
+}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
+@implementation CATransaction (AppKitTransactions)
++ (void)begin {
+    NSMutableArray *stack = transactions();
+    [stack addObject:[[stack.lastObject mutableCopy] autorelease]];
+}
++ (void)commit {
+    NSMutableArray *stack = transactions();
+    if (stack.count > 1) [stack removeLastObject];
+    else [stack.lastObject removeAllObjects];
+}
++ (void)flush { if (transactions().count == 1) [self commit]; }
++ (void)setValue:(id)value forKey:(NSString *)key {
+    if (!key) return;
+    NSMutableDictionary *frame = transactions().lastObject;
+    if (value) [frame setObject:value forKey:key]; else [frame removeObjectForKey:key];
+}
++ (id)valueForKey:(NSString *)key { return [transactions().lastObject objectForKey:key]; }
++ (void)setDisableActions:(BOOL)disabled { [self setValue:@(disabled) forKey:kCATransactionDisableActions]; }
++ (BOOL)disableActions { return [[self valueForKey:kCATransactionDisableActions] boolValue]; }
++ (void)setAnimationDuration:(CFTimeInterval)seconds { [self setValue:@(seconds) forKey:kCATransactionAnimationDuration]; }
++ (CFTimeInterval)animationDuration {
+    NSNumber *value = [self valueForKey:kCATransactionAnimationDuration];
+    return value ? value.doubleValue : .25;
+}
+@end
+#pragma clang diagnostic pop
+
+/* Keep the layer tree intact. A foreign Core Animation context ID does
+ * not grant access to a remote Windows surface. */
+@interface CALayerHost : CALayer
+@property unsigned int contextId;
+@end
+@implementation CALayerHost
+@end
 
 /* AVFoundation device discovery. Scion has no camera/microphone capture
  * bridge or TCC grant. A discovery session has no available devices and

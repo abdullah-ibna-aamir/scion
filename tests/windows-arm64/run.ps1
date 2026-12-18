@@ -171,6 +171,7 @@ if ($Supplements) {
         @{ Name='zones';    Source='zones\test.c';           Libs=@('Zones');           Expected='PASS ARM64 malloc zones:'; Freestanding=$true }
         @{ Name='darwin';   Source='zones\darwin-test.c';    Libs=@('Zones');           Expected='DARWIN OK:'; Freestanding=$true }
         @{ Name='locks';    Source='zones\locks-test.c';     Libs=@('Zones');           Expected='LOCKS OK:' }
+        @{ Name='tls';      Source='tls\test.m';             Libs=@('TLS');             Expected='TLS OK:' }
         @{ Name='bundle';   Source='bundle\test.m';          Libs=@('Bundle');          Expected='PASS bundle'; Freestanding=$true }
         @{ Name='system_config'; Source='bundle\system-configuration-test.m'; Libs=@('Bundle','RunLoop'); Expected='(?s)PASS SystemConfiguration interface.*PASS SystemConfiguration local'; Freestanding=$true; Link=@('-U','_if_nametoindex') }
     )
@@ -204,7 +205,8 @@ if (!$NoGui) {
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
     New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
     New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
-    New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit
+    New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit -Extra @('-U','_LSSetDefaultHandlerForURLScheme','-U','_LSRegisterURL')
+    New-Guest images "$PSScriptRoot\images.m" -Kind AppKit -Extra @("$lib\Metal.dylib")
 }
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
@@ -243,6 +245,7 @@ if (!$NoGui) {
     Invoke-GuestTest eventpump 'EVENT PUMP OK'
     Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
     Invoke-GuestTest workspace 'WORKSPACE OK'
+    Invoke-GuestTest images 'IMAGES OK'
 }
 if ($HexFiend) {
     [IO.File]::WriteAllBytes("$run\sample.bin",[byte[]](0..255))

@@ -13,6 +13,7 @@
 #include <windows.h>
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include <winsock2.h>
+#include <memory>
 #endif
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -49,6 +50,9 @@ static std::mutex g_pmu;   /* the children; also makes CreateProcess calls one a
 static std::map<DWORD, HANDLE> g_children;
 
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+// Only direct Mach-O children have a cooperative termination channel.
+// The parent owns the signaling handle until waitpid reaps the child.
+static std::map<DWORD, std::shared_ptr<void>> child_term_events;
 // A DISPATCH_PROC_EXIT watch is independent of waitpid(). The duplicate is
 // wait-only and is never exposed as a raw Windows handle to the guest.
 static std::map<uint64_t, HANDLE> g_child_watches;
@@ -295,7 +299,18 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     HANDLE *stdio[3] = {&si.StartupInfo.hStdInput,&si.StartupInfo.hStdOutput,&si.StartupInfo.hStdError};
-    std::string map = "SCION_SPAWN_FDS=v1;";
+    std::string map;
+    std::shared_ptr<void> terminate;
+    if (macho) {
+        terminate = std::shared_ptr<void>(CreateEventW(nullptr,FALSE,FALSE,nullptr),
+                                         [](HANDLE h) { if (h) CloseHandle(h); });
+        HANDLE waitOnly = nullptr;
+        if (!terminate || !DuplicateHandle(GetCurrentProcess(),terminate.get(),GetCurrentProcess(),
+                                            &waitOnly,SYNCHRONIZE,TRUE,0)) return werr();
+        granted.handles.push_back(waitOnly);
+        map = "SCION_SPAWN_FDS=v2;" + std::to_string((uintptr_t)waitOnly) + ":" +
+              std::to_string(GetCurrentProcessId()) + ";";
+    }
     for (const auto &[fd, file] : files) {
         if (!file.pass) continue;
         if (!macho && (fd > 2 || file.socket)) {
@@ -386,6 +401,7 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     }
     CloseHandle(pi.hThread);
     g_children[pi.dwProcessId] = pi.hProcess;
+    if (terminate) child_term_events.emplace(pi.dwProcessId,std::move(terminate));
     spawn_ipc::attach(pending,pi.hProcess);
     return pi.dwProcessId;
 }
@@ -505,6 +521,7 @@ static A proc_spawn(dspawn *s) {
 }
 
 enum : DWORD { KILLED = 0xC5C10000 };   /* exit code of a process kill() ended: KILLED | signal */
+DWORD scion_signal_status(unsigned sig) { return KILLED | (sig & 0x7f); }
 static A proc_wait(A pid, A status, A options) {
     std::vector<DWORD> pids; std::vector<HANDLE> hs;
     {
@@ -523,6 +540,9 @@ static A proc_wait(A pid, A status, A options) {
         std::lock_guard<std::mutex> l(g_pmu);
         auto it = g_children.find(which);
         if (it == g_children.end()) return -D_ECHILD;   /* another thread reaped it */
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        child_term_events.erase(which);
+#endif
         CloseHandle(it->second);
         g_children.erase(it);
     }
@@ -532,10 +552,25 @@ static A proc_wait(A pid, A status, A options) {
 
 static A proc_kill(A pid, A sig) {
     HANDLE h = nullptr; bool own = false;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (g_trace || getenv("SCION_CHILD_DIAGNOSTICS"))
+        fprintf(stderr,"[scion] kill sender=%lu target=%lld signal=%lld\n",GetCurrentProcessId(),
+                (long long)pid,(long long)sig);
+#endif
     {
         std::lock_guard<std::mutex> l(g_pmu);
         auto it = g_children.find((DWORD)pid);
         if (it != g_children.end()) { h = it->second; own = true; }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        if (own && sig == 15) {
+            auto event = child_term_events.find((DWORD)pid);
+            if (event != child_term_events.end()) {
+                // Never wait on the guest's signal handler. Standard Unix
+                // signals may coalesce before delivery.
+                return SetEvent(event->second.get()) ? 0 : werr();
+            }
+        }
+#endif
     }
     if (!h) h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
     if (!h) return GetLastError() == ERROR_ACCESS_DENIED ? -D_EPERM : -D_ESRCH;
@@ -544,7 +579,7 @@ static A proc_kill(A pid, A sig) {
     if (!GetExitCodeProcess(h, &code) || code != STILL_ACTIVE) rc = own ? 0 : -D_ESRCH;   /* (a zombie for kill(0)) */
     else if (sig == 0 || sig == 16 || sig == 19 || sig == 20 || sig == 28 || sig == 29) rc = 0;   /* URG CONT CHLD WINCH INFO: ignored by default */
     else if (sig == 17 || sig == 18) rc = -45;   /* ponytail: no stopping (STOP, TSTP) */
-    else if (!TerminateProcess(h, KILLED | (DWORD)(sig & 0x7f))) rc = werr();   /* ponytail: no handlers run in the child */
+    else if (!TerminateProcess(h, scion_signal_status((unsigned)sig))) rc = werr();
     if (!own) CloseHandle(h);
     return rc;
 }

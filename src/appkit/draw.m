@@ -54,7 +54,7 @@ static NSMutableArray *g_ctx_stack;
 - (BOOL)isDrawingToScreen { return _keep == nil; }
 - (BOOL)shouldAntialias { return YES; }
 - (void)setShouldAntialias:(BOOL)f { CGContextSetShouldAntialias(_cg, f); }
-- (NSImageInterpolation)imageInterpolation { return _interp; }
+- (NSImageInterpolation)imageInterpolation { return _cg ? (NSImageInterpolation)CGContextGetInterpolationQuality(_cg) : _interp; }
 - (void)setImageInterpolation:(NSImageInterpolation)i { _interp = i; CGContextSetInterpolationQuality(_cg, (CGInterpolationQuality)i); }
 - (NSCompositingOperation)compositingOperation { return _op; }
 - (void)setCompositingOperation:(NSCompositingOperation)o {
@@ -465,21 +465,82 @@ static NSRect attr_bounding(NSAttributedString *s, NSSize size, NSStringDrawingO
 - (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o context:(id)c { mw_attr_draw(self, r, (o & NSStringDrawingUsesLineFragmentOrigin) != 0); }
 @end
 /* ======================================================================= images */
+NSString *const NSImageHintCTM = @"NSImageHintCTM";
+NSString *const NSImageHintInterpolation = @"NSImageHintInterpolation";
+NSString *const NSImageHintUserInterfaceLayoutDirection = @"NSImageHintUserInterfaceLayoutDirection";
+NSString *const NSDeviceWhiteColorSpace = @"NSDeviceWhiteColorSpace";
+NSString *const NSCalibratedWhiteColorSpace = @"NSCalibratedWhiteColorSpace";
+@interface NSColorSpace (MWGray)
++ (NSColorSpace *)deviceGrayColorSpace;
++ (NSColorSpace *)genericGrayColorSpace;
+@end
+/* Foundation's NSAffineTransformStruct has the same six CGFloat fields. */
+@interface NSAffineTransform : NSObject
+- (CGAffineTransform)transformStruct;
+@end
+static NSSize image_pixels(NSSize size, NSGraphicsContext *context, NSDictionary *hints) {
+    NSAffineTransform *hint = hints[NSImageHintCTM];
+    CGAffineTransform m;
+    if ([hint isKindOfClass:[NSAffineTransform class]]) m = hint.transformStruct;
+    else if (context.CGContext) m = CGContextGetCTM(context.CGContext);
+    else { CGFloat s = mw_scale0(); m = CGAffineTransformMakeScale(s, s); }
+    /* Measure the transformed basis vectors, including flips and rotation.
+     * Translation does not change the resolution of a representation. */
+    CGFloat w = fabs(size.width) * sqrt(m.a * m.a + m.b * m.b);
+    CGFloat h = fabs(size.height) * sqrt(m.c * m.c + m.d * m.d);
+    if (!isfinite(w) || !isfinite(h) || !w || !h) return NSZeroSize;
+    return NSMakeSize(ceil(w), ceil(h));
+}
+static void image_interpolation(CGContextRef c, NSDictionary *hints) {
+    NSNumber *quality = hints[NSImageHintInterpolation];
+    if ([quality isKindOfClass:[NSNumber class]] && quality.unsignedIntegerValue <= NSImageInterpolationMedium)
+        CGContextSetInterpolationQuality(c, (CGInterpolationQuality)quality.unsignedIntegerValue);
+}
+/* Clip to the destination, then map the full image so the requested source
+ * region lands exactly there. Source coordinates are in image points. */
+static NSRect image_destination(CGContextRef c, NSRect dst, NSRect src, NSSize size, BOOL flipped) {
+    if (src.size.width <= 0 || src.size.height <= 0 || size.width <= 0 || size.height <= 0) return dst;
+    CGContextClipToRect(c, dst);
+    CGFloat sx = dst.size.width / src.size.width, sy = dst.size.height / src.size.height;
+    CGFloat y = flipped ? size.height - NSMaxY(src) : src.origin.y;
+    return NSMakeRect(dst.origin.x - src.origin.x * sx, dst.origin.y - y * sy, size.width * sx, size.height * sy);
+}
+static void draw_image_hints(NSImage *image, NSRect rect, NSColor *tint, CGFloat alpha, BOOL respectFlipped, NSDictionary *hints);
 @implementation NSImageRep
 - (BOOL)draw { return NO; }
 - (BOOL)drawInRect:(NSRect)r { return NO; }
+- (BOOL)drawInRect:(NSRect)r fromRect:(NSRect)f operation:(NSCompositingOperation)o fraction:(CGFloat)a
+    respectFlipped:(BOOL)rf hints:(NSDictionary *)h {
+    CGContextRef c = mw_cg();
+    if (!c || r.size.width <= 0 || r.size.height <= 0) return NO;
+    CGContextSaveGState(c);
+    CGContextSetBlendMode(c, mw_blend_mode(o));
+    CGContextSetAlpha(c, a);
+    image_interpolation(c, h);
+    BOOL flipped = rf && [NSGraphicsContext currentContext].isFlipped;
+    r = image_destination(c, r, f, self.size, flipped);
+    if (flipped) {
+        CGContextTranslateCTM(c, r.origin.x, NSMaxY(r));
+        CGContextScaleCTM(c, 1, -1);
+        r.origin = NSZeroPoint;
+    }
+    BOOL ok = [self drawInRect:r];
+    CGContextRestoreGState(c);
+    return ok;
+}
 - (BOOL)drawAtPoint:(NSPoint)p { return [self drawInRect:NSMakeRect(p.x, p.y, self.size.width, self.size.height)]; }
 - (BOOL)hasAlpha { return YES; }
 - (NSInteger)bitsPerSample { return 8; }
 @end
 /* pixels: 8 bits per sample, RGBA (or RGB / gray), alpha premultiplied and last, like AppKit's default */
-@implementation NSBitmapImageRep { unsigned char *_data; NSInteger _bpr, _bpp, _spp, _bps; BOOL _owns, _alpha; CGImageRef _cg; }
+@implementation NSBitmapImageRep { unsigned char *_data; NSInteger _bpr, _bpp, _spp, _bps; BOOL _owns, _alpha; CGImageRef _cg; NSString *_spaceName; }
 - (instancetype)initWithBitmapDataPlanes:(unsigned char **)planes pixelsWide:(NSInteger)w pixelsHigh:(NSInteger)h bitsPerSample:(NSInteger)bps
     samplesPerPixel:(NSInteger)spp hasAlpha:(BOOL)a isPlanar:(BOOL)p colorSpaceName:(NSString *)cs bytesPerRow:(NSInteger)bpr bitsPerPixel:(NSInteger)bpp {
     if (!(self = [super init])) return nil;
     if (w <= 0 || h <= 0 || p) { [self release]; return nil; }
     self.pixelsWide = w; self.pixelsHigh = h; self.size = NSMakeSize(w, h);
     _spp = spp; _bps = bps ? bps : 8; _alpha = a; _bpp = bpp ? bpp : _bps * spp; _bpr = bpr ? bpr : (w * _bpp + 7) / 8;
+    _spaceName = [(cs ?: (spp < 3 ? NSDeviceWhiteColorSpace : NSDeviceRGBColorSpace)) copy];
     if (planes && planes[0]) _data = planes[0];
     else { _data = calloc((size_t)(_bpr * h), 1); _owns = YES; }
     return self;
@@ -518,7 +579,15 @@ static NSRect attr_bounding(NSAttributedString *s, NSSize size, NSStringDrawingO
 + (NSArray *)imageRepsWithData:(NSData *)d { id r = [self imageRepWithData:d]; return r ? @[r] : @[]; }
 + (instancetype)imageRepWithContentsOfFile:(NSString *)f { return [self imageRepWithData:[NSData dataWithContentsOfFile:f]]; }
 - (instancetype)initForIncrementalLoad { return [self _mwInitWidth:1 height:1]; }
-- (void)dealloc { if (_owns) free(_data); CGImageRelease(_cg); [super dealloc]; }
+- (void)dealloc { if (_owns) free(_data); CGImageRelease(_cg); [_spaceName release]; [super dealloc]; }
+- (NSString *)colorSpaceName { return _spaceName; }
+- (NSColorSpace *)colorSpace {
+    if (_spp < 3) return [_spaceName isEqual:NSCalibratedWhiteColorSpace] ? [NSColorSpace genericGrayColorSpace] : [NSColorSpace deviceGrayColorSpace];
+    return [_spaceName isEqual:NSCalibratedRGBColorSpace] ? [NSColorSpace genericRGBColorSpace] : [NSColorSpace deviceRGBColorSpace];
+}
+- (NSInteger)numberOfPlanes { return 1; }
+- (NSInteger)bytesPerPlane { return _bpr * self.pixelsHigh; }
+- (void)getBitmapDataPlanes:(unsigned char **)planes { if (planes) planes[0] = _data; }
 - (unsigned char *)bitmapData { return _data; }
 - (NSInteger)bytesPerRow { return _bpr; }
 - (NSInteger)bitsPerPixel { return _bpp; }
@@ -529,7 +598,7 @@ static NSRect attr_bounding(NSAttributedString *s, NSSize size, NSStringDrawingO
 - (NSBitmapFormat)bitmapFormat { return 0; }
 - (uint32_t)_mwInfo { return _spp == 1 ? kCGImageAlphaNone : _alpha ? kCGImageAlphaPremultipliedLast : _bpp == 32 ? kCGImageAlphaNoneSkipLast : kCGImageAlphaNone; }
 - (CGContextRef)_mwNewCGContext {
-    CGColorSpaceRef cs = _spp == 1 ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef cs = _spp < 3 ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB();
     CGContextRef c = CGBitmapContextCreate(_data, (size_t)self.pixelsWide, (size_t)self.pixelsHigh, (size_t)_bps, (size_t)_bpr, cs, [self _mwInfo]);
     CGColorSpaceRelease(cs);
     if (c && (self.size.width != self.pixelsWide || self.size.height != self.pixelsHigh)) /* points -> pixels */
@@ -540,10 +609,17 @@ static NSRect attr_bounding(NSAttributedString *s, NSSize size, NSStringDrawingO
     CGImageRelease(_cg);
     NSData *d = [[NSData alloc] initWithBytes:_data length:(NSUInteger)(_bpr * self.pixelsHigh)];
     CGDataProviderRef p = CGDataProviderCreateWithCFData((CFTypeRef)d);
-    CGColorSpaceRef cs = _spp == 1 ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef cs = _spp < 3 ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB();
     _cg = CGImageCreate((size_t)self.pixelsWide, (size_t)self.pixelsHigh, (size_t)_bps, (size_t)_bpp, (size_t)_bpr, cs, [self _mwInfo], p, NULL, true, 0);
     CGColorSpaceRelease(cs); CGDataProviderRelease(p); [d release];
     return _cg;
+}
+- (CGImageRef)CGImageForProposedRect:(NSRect *)r context:(NSGraphicsContext *)c hints:(NSDictionary *)h {
+    /* The next -CGImage replaces _cg. The previous snapshot stays valid
+     * through the caller's autorelease pool even after a second request. */
+    CGImageRef image = [self CGImage];
+    [(id)CGImageRetain(image) autorelease];
+    return image;
 }
 - (NSColor *)colorAtX:(NSInteger)x y:(NSInteger)y {
     if (x < 0 || y < 0 || x >= self.pixelsWide || y >= self.pixelsHigh || _bps != 8) return nil;
@@ -590,7 +666,9 @@ static NSRect attr_bounding(NSAttributedString *s, NSSize size, NSStringDrawingO
 - (BOOL)drawInRect:(NSRect)r {
     CGContextRef c = mw_cg();
     if (!c) return NO;
-    CGContextDrawImage(c, r, [self CGImage]);
+    CGImageRef image = [self CGImage];
+    if (!image) return NO;
+    CGContextDrawImage(c, r, image);
     return YES;
 }
 - (BOOL)draw { return [self drawInRect:NSMakeRect(0, 0, self.size.width, self.size.height)]; }
@@ -763,28 +841,60 @@ static NSMutableDictionary *g_named;
     for (id r in _reps) if ([r isKindOfClass:[NSBitmapImageRep class]]) return r;
     return nil;
 }
+- (NSImageRep *)bestRepresentationForRect:(NSRect)rect context:(NSGraphicsContext *)context hints:(NSDictionary *)hints {
+    if (_reps.count < 2) return _reps.firstObject;
+    NSSize size = rect.size.width && rect.size.height ? rect.size : _size;
+    NSSize target = image_pixels(size, context, hints);
+    if (!target.width || !target.height) return _reps.firstObject;
+    /* Prefer exact pixels, then the smallest representation covering both
+     * axes. If all fall short, minimize the required upscaling. */
+    NSImageRep *best = nil;
+    CGFloat bestScale = 0, bestArea = 0;
+    for (NSImageRep *rep in _reps) {
+        CGFloat w = rep.pixelsWide, h = rep.pixelsHigh;
+        if (w <= 0 || h <= 0) continue;
+        if (w == target.width && h == target.height) return rep;
+        CGFloat scale = fmin(w / target.width, h / target.height);
+        if ((bestScale < 1 && scale > bestScale) || (bestScale >= 1 && scale >= 1 && w * h < bestArea)) {
+            best = rep; bestScale = scale; bestArea = w * h;
+        }
+    }
+    return best ?: _reps.firstObject;
+}
+- (NSImageRep *)bestRepresentationForDevice:(NSDictionary *)device {
+    return [self bestRepresentationForRect:NSZeroRect context:nil hints:device];
+}
+- (void)addRepresentations:(NSArray *)reps {
+    for (NSImageRep *rep in reps) [self addRepresentation:rep];
+}
 /* drawn now into a bitmap of the given pixel size (symbols, drawing handlers, lockFocus contents) */
-- (NSBitmapImageRep *)_mwRenderWidth:(size_t)w height:(size_t)h {
+- (NSBitmapImageRep *)_mwRenderWidth:(size_t)w height:(size_t)h hints:(NSDictionary *)hints {
+    if (!_size.width || !_size.height || !w || !h || w > INT32_MAX / 4 / h) return nil;
     NSBitmapImageRep *r = [[[NSBitmapImageRep alloc] _mwInitWidth:w ? w : 1 height:h ? h : 1] autorelease];
+    if (!r.bitmapData) return nil;
     r.size = _size;
     NSGraphicsContext *g = [NSGraphicsContext graphicsContextWithBitmapImageRep:r];
+    if (!g) return nil;
     [NSGraphicsContext saveGraphicsState];
     [NSGraphicsContext setCurrentContext:g];
-    mw_draw_image(self, NSMakeRect(0, 0, _size.width, _size.height), nil, 1);
+    draw_image_hints(self, NSMakeRect(0, 0, _size.width, _size.height), nil, 1, YES, hints);
     [NSGraphicsContext restoreGraphicsState];
     return r;
 }
 - (CGImageRef)CGImageForProposedRect:(NSRect *)r context:(NSGraphicsContext *)c hints:(NSDictionary *)h {
-    NSBitmapImageRep *b = [self _mwBitmap];
-    if (!b) {
-        CGFloat s = mw_scale0();
-        b = [self _mwRenderWidth:(size_t)ceil(_size.width * s) height:(size_t)ceil(_size.height * s)];
-    }
+    if (!self.isValid) return NULL;
+    NSRect rect = r ? *r : NSZeroRect;
+    NSImageRep *rep = [self bestRepresentationForRect:rect context:c hints:h];
+    if ([rep respondsToSelector:@selector(CGImageForProposedRect:context:hints:)])
+        return [(id)rep CGImageForProposedRect:r context:c hints:h];
+    NSSize size = image_pixels(rect.size.width && rect.size.height ? rect.size : _size, c, h);
+    if (!size.width || !size.height || size.width * size.height > INT32_MAX / 4) return NULL;
+    NSBitmapImageRep *b = [self _mwRenderWidth:(size_t)size.width height:(size_t)size.height hints:h];
     return [b CGImage];
 }
 - (NSData *)TIFFRepresentation {
     NSBitmapImageRep *b = [self _mwBitmap];
-    if (!b) b = [self _mwRenderWidth:(size_t)ceil(_size.width) height:(size_t)ceil(_size.height)];
+    if (!b) b = [self _mwRenderWidth:(size_t)ceil(_size.width) height:(size_t)ceil(_size.height) hints:nil];
     return [b TIFFRepresentation];
 }
 - (void)lockFocus {
@@ -796,6 +906,7 @@ static NSMutableDictionary *g_named;
 }
 - (void)unlockFocus { [NSGraphicsContext restoreGraphicsState]; }
 - (BOOL)_mwDrawHandlerIn:(NSRect)r {
+    if (!_handler) return NO;
     CGContextRef c = mw_cg();
     BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
     CGContextSaveGState(c);
@@ -812,36 +923,45 @@ static NSMutableDictionary *g_named;
 }
 - (void)drawInRect:(NSRect)r { mw_draw_image(self, r, nil, 1); }
 - (void)drawInRect:(NSRect)r fromRect:(NSRect)f operation:(NSCompositingOperation)o fraction:(CGFloat)a {
-    CGContextRef c = mw_cg();
-    if (c) { CGContextSaveGState(c); CGContextSetBlendMode(c, mw_blend_mode(o)); }
-    mw_draw_image(self, r, nil, a);
-    if (c) CGContextRestoreGState(c);
+    [self drawInRect:r fromRect:f operation:o fraction:a respectFlipped:YES hints:nil];
 }
 - (void)drawAtPoint:(NSPoint)p fromRect:(NSRect)f operation:(NSCompositingOperation)o fraction:(CGFloat)a {
     [self drawInRect:NSMakeRect(p.x, p.y, _size.width, _size.height) fromRect:f operation:o fraction:a];
 }
 - (void)drawInRect:(NSRect)r fromRect:(NSRect)f operation:(NSCompositingOperation)o fraction:(CGFloat)a respectFlipped:(BOOL)rf hints:(NSDictionary *)h {
-    [self drawInRect:r fromRect:f operation:o fraction:a];
+    CGContextRef c = mw_cg();
+    if (!c) return;
+    CGContextSaveGState(c);
+    CGContextSetBlendMode(c, mw_blend_mode(o));
+    r = image_destination(c, r, f, _size, rf && [NSGraphicsContext currentContext].isFlipped);
+    draw_image_hints(self, r, nil, a, rf, h);
+    CGContextRestoreGState(c);
 }
 @end
-/* ponytail: the source rect (fromRect:) is ignored: the whole image fills r */
 void mw_draw_image(NSImage *i, NSRect r, NSColor *tint, CGFloat alpha) {
+    draw_image_hints(i, r, tint, alpha, YES, nil);
+}
+static void draw_image_hints(NSImage *i, NSRect r, NSColor *tint, CGFloat alpha, BOOL respectFlipped, NSDictionary *hints) {
     CGContextRef c = mw_cg();
     if (!c || !i || r.size.width <= 0 || r.size.height <= 0) return;
-    BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
+    NSGraphicsContext *context = [NSGraphicsContext currentContext];
+    BOOL flipped = respectFlipped && context.isFlipped;
     NSColor *t = tint ? tint : [NSColor labelColor];
     CGContextSaveGState(c);
+    image_interpolation(c, hints);
     CGContextSetAlpha(c, alpha);
     NSString *sym = [i _mwSymbol];
+    NSImageRep *rep = [i bestRepresentationForRect:r context:context hints:hints];
     if (sym) draw_symbol(c, sym, flipped ? CGRectMake(r.origin.x, r.origin.y + r.size.height, r.size.width, -r.size.height) : r, t);
-    else if ([i _mwBitmap]) {
-        CGImageRef img = [[i _mwBitmap] CGImage];
+    else if ([rep isKindOfClass:[NSBitmapImageRep class]]) {
+        NSBitmapImageRep *bitmap = (NSBitmapImageRep *)rep;
+        CGImageRef img = [bitmap CGImage];
         if (flipped) { CGContextTranslateCTM(c, r.origin.x, NSMaxY(r)); CGContextScaleCTM(c, 1, -1); r.origin = NSZeroPoint; } /* upright */
         if (i.isTemplate) { /* the image's alpha, painted with the tint */
             size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
             uint8_t *m = malloc(w * h);
-            const uint8_t *px = [[i _mwBitmap] bitmapData];
-            NSInteger bpr = [[i _mwBitmap] bytesPerRow], bpp = [[i _mwBitmap] bitsPerPixel] / 8;
+            const uint8_t *px = [bitmap bitmapData];
+            NSInteger bpr = bitmap.bytesPerRow, bpp = bitmap.bitsPerPixel / 8;
             for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) m[y * w + x] = bpp == 4 ? px[y * bpr + x * 4 + 3] : 255;
             CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, m, w * h, free_data);
             CGImageRef mask = CGImageCreate(w, h, 8, 8, w, NULL, kCGImageAlphaOnly, dp, NULL, true, 0);
@@ -849,7 +969,8 @@ void mw_draw_image(NSImage *i, NSRect r, NSColor *tint, CGFloat alpha) {
             CGContextDrawImage(c, r, mask);
             CGImageRelease(mask); CGDataProviderRelease(dp);
         } else CGContextDrawImage(c, r, img);
-    } else if ([i respondsToSelector:@selector(_mwDrawHandlerIn:)] && i.isValid) [i _mwDrawHandlerIn:r];
+    } else if (rep) [rep drawInRect:r];
+    else if ([i respondsToSelector:@selector(_mwDrawHandlerIn:)] && i.isValid) [i _mwDrawHandlerIn:r];
     CGContextRestoreGState(c);
 }
 

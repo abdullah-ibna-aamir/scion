@@ -381,19 +381,28 @@ void host_forwarded_stdio(const std::shared_ptr<void> &owner) {
     for (unsigned i=0; i<imported_count; ++i)
         if (imported_stdio[i].owner.lock() == owner) imported_stdio[i].forwarded = true;
 }
-static void finish_spawn_stdio() {
+static void finish_spawn_stdio(bool signaled = false) {
     if (!imported_count) return;
     std::shared_ptr<void> streams[3];
     bool finish[3]{};
     {
-        std::lock_guard<std::mutex> lock(g_fdmu);
+        std::unique_lock<std::mutex> lock(g_fdmu,std::defer_lock);
+        if (signaled) {
+            // An async termination must not depend on a stalled I/O thread.
+            for (int tries=0; !lock.try_lock(); ++tries) {
+                if (tries == 10) return;
+                Sleep(1);
+            }
+        } else lock.lock();
         for (unsigned i=0; i<imported_count; ++i) {
             streams[i] = imported_stdio[i].owner.lock();
             if (!streams[i]) continue;
             // SD_SEND affects the underlying socket in *every* process.
             // If handed on to a further helper, only release our own refs.
             finish[i] = !imported_stdio[i].forwarded;
-            for (auto &f : g_fds)
+            // On a signal exit only send FIN. Forced process exit releases the
+            // remaining references without waiting for SO_LINGER.
+            if (!signaled) for (auto &f : g_fds)
                 if (f.kind == FD_SOCK && f.sock_owner == streams[i]) f = Fd{};
         }
     }
@@ -414,8 +423,11 @@ A host_spawn_open(const char *path, int oflag, HANDLE &copy, unsigned &flags) {
 }
 // The map is consumed before any guest initializer runs. The values only
 // identify this child's handles, explicitly granted by the parent at spawn.
+static HANDLE parent_term_event;
+static DWORD parent_term_sender;
 static bool import_spawn_files(const char *map, const DWORD stdh[3]) {
-    if (strncmp(map, "v1;", 3)) return false;
+    bool version2 = !strncmp(map,"v2;",3);
+    if (!version2 && strncmp(map, "v1;", 3)) return false;
     map += 3;
     std::set<HANDLE> seen;
     auto number = [&](char term, uintptr_t limit, uintptr_t &value) {
@@ -428,6 +440,18 @@ static bool import_spawn_files(const char *map, const DWORD stdh[3]) {
         }
         return *map++ == term;
     };
+    if (version2) {
+        uintptr_t raw, sender;
+        if (!number(':',UINTPTR_MAX,raw) || !number(';',INT32_MAX,sender) || !sender) return false;
+        HANDLE h = (HANDLE)raw;
+        DWORD flags;
+        if (!h || h == INVALID_HANDLE_VALUE || !GetHandleInformation(h,&flags) ||
+            !(flags & HANDLE_FLAG_INHERIT) || GetFileType(h) != FILE_TYPE_UNKNOWN ||
+            !SetHandleInformation(h,HANDLE_FLAG_INHERIT,0)) return false;
+        seen.insert(h);
+        parent_term_event = h;
+        parent_term_sender = (DWORD)sender;
+    }
     while (*map) {
         uintptr_t fd, raw, flags;
         if (!number(':', 16383, fd) || !number(':', UINTPTR_MAX, raw) || !number(';', 11, flags)) return false;
@@ -969,8 +993,9 @@ A hc_exit(A code, A, A, A, A, A) {
 #endif
     if (g_guest_arm) arm64_exit();
 #ifdef SCION_WINDOWS_ARM64_NATIVE
-    // Scion encodes fatal Darwin signals and abort as 128 + signal.
-    if (code <= 128 || code >= 160) finish_spawn_stdio();
+    // Preserve the final bytes of inherited stdio on abort as well as
+    // normal exits. Fatal signals require bounded lock acquisition.
+    finish_spawn_stdio(code > 128 && code < 160);
 #endif
     if (g_trace && !g_missing.empty()) for (auto &m : g_missing) fprintf(stderr, "[scion] unimplemented import: %s\n", m.c_str());
     fflush(stdout); fflush(stderr);
@@ -1597,6 +1622,49 @@ static struct gthread *enter_gthread(struct gthread *t) {
     TlsSetValue(g_tls_self, t);
     return t;
 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+extern DWORD scion_signal_status(unsigned sig);
+// Direct Mach-O children receive a wait-only, auto-reset event in their
+// private startup map. No guest instruction stream is interrupted. A caught
+// SIGTERM runs on a dedicated guest-bound thread with minimal context.
+static DWORD WINAPI parent_sigterm_worker(void *) {
+    constexpr int term = 15;
+    gthread *thread = nullptr;
+    while (WaitForSingleObject(parent_term_event,INFINITE) == WAIT_OBJECT_0) {
+        dsigaction disposition;
+        {
+            std::lock_guard<std::mutex> lock(g_sigmu);
+            disposition = g_sig[term];
+            if (disposition.handler > 1 && (disposition.flags & D_SA_RESETHAND))
+                g_sig[term].handler = 0;
+        }
+        if (disposition.handler == 1) continue; // SIG_IGN
+        if (!disposition.handler) {
+            finish_spawn_stdio(true);
+            TerminateProcess(GetCurrentProcess(),scion_signal_status(term));
+            return 0;
+        }
+        if (!thread) {
+            thread = enter_gthread(alloc_gthread());
+            DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),
+                            (HANDLE *)&thread->handle,0,FALSE,DUPLICATE_SAME_ACCESS);
+        }
+        dsiginfo info{};
+        info.signo = term;
+        info.code = 0x10001; // SI_USER
+        info.pid = (int)parent_term_sender;
+        info.uid = -1; // no mapped Darwin sender identity
+        dmcontext_arm machine{};
+        ducontext context{};
+        context.mcsize = sizeof(machine);
+        context.mcontext = (uint64_t)&machine;
+        uint64_t argv[] = {term,(uint64_t)&info,(uint64_t)&context};
+        run_arm64(disposition.handler,argv,(disposition.flags & D_SA_SIGINFO) ? 3 : 1,
+                  thread->stack_top,thread);
+    }
+    return 0;
+}
+#endif
 
 /* ======================================================================= threads */
 struct ThreadStart { A start, arg, stacksize; bool arm; struct gthread *t; };
@@ -1939,6 +2007,11 @@ int wmain(int wargc, wchar_t **wargv) {
             _putenv_s("SCION_SPAWN_SOCKETS", "");
         }
         _putenv_s("SCION_SPAWN_FDS", "");
+        if (parent_term_event) {
+            HANDLE worker = CreateThread(nullptr,512*1024,parent_sigterm_worker,nullptr,0,nullptr);
+            if (!worker) die("Could not start child termination listener");
+            CloseHandle(worker);
+        }
     } else
 #endif
     for (int i = 0; i < 3; i++) {

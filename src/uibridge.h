@@ -60,6 +60,7 @@ enum {
                             (Linux: com.canonical.dbusmenu on D-Bus; ids are the guest's) -> 1, 0 when the host shows none */
     UI_DEFAULT_APP,      /* ASCII token, length, kind (0 scheme, 1 extension without dot) -> Darwin executable path
                             (malloc'd, UI_FREE) or 0. Read-only, no launch and no URL or file contents passed. */
+    UI_KEYBOARD_PREF,    /* read-only Windows keyboard preference */
     UI_OP_COUNT
 };
 

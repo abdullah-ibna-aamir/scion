@@ -1343,6 +1343,10 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         return on_ui(UI_NOTIFY, a, b, c);
     }
     case UI_DEFAULT_APP: return default_application((const char *)a, b, c);
+    case UI_KEYBOARD_PREF: {
+        BOOL enabled = FALSE;
+        return SystemParametersInfoW(SPI_GETKEYBOARDPREF,0,&enabled,0) && enabled;
+    }
     case UI_OPEN: {
         { std::lock_guard<std::mutex> l(g_test_mu); g_test_open = std::to_string((int)b) + " " + (a ? (const char *)a : ""); if (g_test_open_dry) return 1; }
         return on_ui(UI_OPEN, a, b);

@@ -20,7 +20,7 @@ try {
     $headers = (Get-ChildItem src/*.h,src/*.inc,src/metal/mtlbridge.h | Sort-Object LastWriteTimeUtc -Descending)[0].LastWriteTimeUtc
     $objects = @()
     $jobs = @()
-    foreach ($name in 'host','dyld','arm64_native','arm64_platform','arm64_files','arm64_bundle_links','arm64_power','ui','install','net','http','proc') {
+    foreach ($name in 'host','dyld','arm64_native','arm64_platform','arm64_files','arm64_bundle_links','arm64_power','arm64_tls','arm64_captions','ui','install','net','http','proc') {
         $source = "src/$name.cpp"
         $out = "$obj/$name.o"
         $objects += $out
@@ -35,7 +35,7 @@ try {
     $failed = $false
     foreach ($p in $jobs) { $p.WaitForExit(); if ($p.ExitCode -ne 0) { $failed = $true } }
     if ($failed) { Get-Content "$obj/*.log" | Select-Object -First 80; throw 'C++ compilation failed' }
-    $libs = '-lws2_32','-lwinhttp','-lshlwapi','-lbcrypt','-lwinmm','-lsynchronization','-ldwmapi','-lole32','-luuid','-lgdi32','-lshell32','-lwindowscodecs'
+    $libs = '-lws2_32','-lwinhttp','-lshlwapi','-lbcrypt','-lwinmm','-lsynchronization','-ldwmapi','-lole32','-luuid','-lgdi32','-lshell32','-lwindowscodecs','-lsecur32','-lruntimeobject'
     & "$Llvm/bin/aarch64-w64-mingw32-windres.exe" -I src -i src/arm64_host.rc -o "$obj/arm64_host.res.o"
     if ($LASTEXITCODE) { throw 'Failed to compile Windows resources' }
     & $cxx -static -municode @objects "$obj/arm64_host.res.o" $readers @libs -lwtsapi32 -lcomctl32 -lpowrprof -liphlpapi -o "$Output/scion.exe" "-Wl,-Map=$obj/scion.map" '-Wl,--no-insert-timestamp'

@@ -30,9 +30,9 @@ $flags = @('-target','arm64-apple-macos11','-O2','-fno-stack-protector','-ffrees
 if ($AppKit) {
     $framework = 'AppKit'
     $version = 'C'
-    $names = 'app','assets','cg','cgdraw','coretext','document','draw','iokit','kits','layout','location','lzfse','menu','misc','nib','notify','statusbar','table','widgets','window'
+    $names = 'app','assets','captions','cg','cgdraw','coretext','document','draw','iokit','kits','layout','location','lzfse','menu','misc','nib','notify','statusbar','table','widgets','window'
     $flags = @($flags | Where-Object { $_ -ne '-ffreestanding' }) + @('-isysroot',"$repo\sdk\darwin",'-Wno-objc-property-no-attribute','-Wno-objc-protocol-property-synthesis','-Wno-protocol','-Wno-deprecated-declarations')
-    $libraries = @("$lib\Metal.dylib","$lib\Foundation.dylib") + $libraries
+    $libraries = @('-U','_scion_caption_settings',"$lib\Metal.dylib","$lib\Foundation.dylib") + $libraries
 }
 $objects = @()
 $jobs = @()

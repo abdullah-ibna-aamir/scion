@@ -52,7 +52,7 @@ new subdirectory of `out\tests-win-arm64`. Use `-OutDir` to change the
 parent directory and `-TimeoutSec` to adjust the default 30 seconds per case.
 
 `-Supplements` adds fixtures for Mach ports, dispatch, run loops, CFMachPort,
-network configuration, power events, Core Foundation, malloc zones,
+network configuration, power events, TLS client callbacks, Core Foundation, malloc zones,
 file creation, unavailable sandbox policies, process spawning and bundle paths.
 The process test uses an inheritable handle to its own executable to verify
 that unrelated host handles stay out of a native grandchild. It uses the libraries in

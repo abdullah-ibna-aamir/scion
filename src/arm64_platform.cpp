@@ -25,6 +25,8 @@ extern void scion_install_addresses();
 extern "C" int scion_file_msync(void *, size_t, int);
 extern int scion_file_lock(int, int, void *);
 extern int scion_fd_cloexec(int, int);
+extern int64_t scion_tls(int, uint64_t, void *, size_t, size_t *);
+extern int scion_caption_settings(int32_t *, unsigned);
 namespace native_platform {
 uint64_t power_open();
 int power_wait(uint64_t id);
@@ -262,7 +264,7 @@ static int get_environment(DarwinFenv *env) {
 }
 // A memory entry is local to this Scion process. Its Mach name never exposes
 // the Windows HANDLE. Windows views outlive the last sender as on Darwin.
-struct MemoryEntry { HANDLE file; uint64_t size; unsigned refs; int rights; };
+struct MemoryEntry { HANDLE file; uint64_t size; unsigned refs; int rights; unsigned queued = 0; };
 struct SharedView { void *base; uint64_t size; HANDLE file; uint64_t offset; int rights; };
 static std::map<uint32_t, MemoryEntry> entries;
 static std::map<uint64_t, SharedView> views;
@@ -273,17 +275,18 @@ static int mod_refs(uint32_t task, uint32_t name, unsigned right, int delta) {
     if (right != 0) return 17;
     std::lock_guard<std::mutex> lock(memory_mutex);
     auto it = entries.find(name);
-    if (it == entries.end()) return 15;
+    if (it == entries.end() || !it->second.refs) return 15;
     auto n = (int64_t)it->second.refs + delta;
     if (n < 0) return 18;
     if (n > 65535) return 19;
-    if (n == 0) {
+    if (n == 0 && !it->second.queued) {
         CloseHandle(it->second.file);
         entries.erase(it);
     } else it->second.refs = (unsigned)n;
     return 0;
 }
 static int release_memory(uint32_t task, uint32_t name) { return mod_refs(task,name,0,-1); }
+#include "arm64_memory_transfer.inc"
 static int memory_entry(uint32_t task, uint64_t *size, uint64_t offset, int permission,
                         uint32_t *name, uint32_t parent) {
     if (!name || !size || task != self_task() || !*size || *size > (1ull << 34)) return 4;
@@ -340,9 +343,12 @@ static int map_memory(uint32_t task, uint64_t *addr, uint64_t n, uint64_t mask,
     }
     std::lock_guard<std::mutex> lock(memory_mutex);
     auto it = entries.find(name);
-    if (it == entries.end()) return 15;
+    if (it == entries.end() || !it->second.refs) return 15;
     auto &m = it->second;
-    if ((m.rights & prot) != prot || !prot) return 2;
+    // XNU vm_map_enter_mem_object returns KERN_INVALID_RIGHT when
+    // requested permissions exceed those granted by the named entry.
+    if ((prot | max_prot) & ~m.rights) return 17;
+    if (!prot) return 2;
     if (off > m.size || n > m.size - off) return 4;
     uint64_t start = off & ~65535ull, extra = off - start;
     DWORD mode = (prot & 2) ? FILE_MAP_WRITE : FILE_MAP_READ;
@@ -556,10 +562,26 @@ static size_t configuration_path(int key,char *out,size_t cap) {
     }
     return value.size()+1;
 }
+// Windows cannot register a Mach-O bundle as a native handler. Leave the
+// association database untouched, and never claim to have set a default.
+static int32_t register_bundle_url(const void *url, uint8_t) {
+    return url ? -4 /* unimpErr */ : -50 /* paramErr */;
+}
+static int32_t set_scheme_handler(const void *scheme, const void *bundle) {
+    return scheme && bundle ? -54 /* permErr */ : -50 /* paramErr */;
+}
+// The host has no Universal Access focus controller or Apple AX grant.
+// Do not prompt, request control of another process, or move host focus.
+static bool universal_access_zoom_enabled() { return false; }
+static bool ax_process_trusted(const void *) { return false; }
 void install() {
     scion_install_addresses();
     auto &s = g_libsys->syms;
     s["_confstr"] = (uint64_t)&configuration_path;
+    s.emplace("_LSRegisterURL",(uint64_t)&register_bundle_url);
+    s.emplace("_LSSetDefaultHandlerForURLScheme",(uint64_t)&set_scheme_handler);
+    s.emplace("_UAZoomEnabled",(uint64_t)&universal_access_zoom_enabled);
+    s.emplace("_AXIsProcessTrustedWithOptions",(uint64_t)&ax_process_trusted);
     s.emplace("_CGDisplayRotation",(uint64_t)&rotation);
     s.emplace("_CGDisplayIsBuiltin",(uint64_t)&builtin_display);
     s.emplace("_GetProcessInformation",(uint64_t)&process_information);
@@ -583,6 +605,8 @@ void install() {
     s.emplace("_scion_power_open",(uint64_t)&power_open);
     s.emplace("_scion_power_wait",(uint64_t)&power_wait);
     s.emplace("_scion_power_close",(uint64_t)&power_close);
+    s.emplace("_scion_tls",(uint64_t)&scion_tls);
+    s.emplace("_scion_caption_settings",(uint64_t)&scion_caption_settings);
     if (s.count("_sysctl")) {
         guest_sysctl = (SysCtl)s.at("_sysctl");
         s["_sysctl"] = (uint64_t)&sysctl;
@@ -609,6 +633,7 @@ void install() {
     s.emplace("_mach_make_memory_entry_64", (uint64_t)&memory_entry);
     s.emplace("_scion_memory_mod_refs", (uint64_t)&mod_refs);
     s.emplace("_scion_memory_deallocate", (uint64_t)&release_memory);
+    s.emplace("_scion_memory_transfer", (uint64_t)&memory_transfer);
     s.emplace("_vm_map", (uint64_t)&map_memory);
     s.emplace("_mach_vm_map", (uint64_t)&map_memory);
     s.emplace("__FE_DFL_ENV", (uint64_t)&default_env);

@@ -67,7 +67,7 @@ static Wake notify_locked(Message **right, mach_msg_id_t id, uint32_t value) {
     return enqueue_locked(receiver,m);
 }
 static Wake last_sender_locked(Port *p) {
-    if (p->kind == RECEIVE && !p->refs)
+    if (p->kind == RECEIVE && !p->refs && !p->inFlight)
         return notify_locked(&p->noSenders, MACH_NOTIFY_NO_SENDERS, p->makes);
     return (Wake){0};
 }

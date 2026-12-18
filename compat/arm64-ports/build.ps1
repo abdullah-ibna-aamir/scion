@@ -27,7 +27,7 @@ Invoke-PortsTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionPor
                                 '-U','_scion_child_watch_open','-U','_scion_child_watch_check','-U','_scion_child_watch_close',
                                 '-U','_scion_ipc_publish','-U','_scion_ipc_unpublish','-U','_scion_ipc_lookup',
                                 '-U','_scion_ipc_send','-U','_scion_ipc_receive','-U','_scion_ipc_close','-U','_scion_ipc_live',
-                                '-U','_scion_memory_deallocate','-U','_scion_memory_mod_refs',
+                                '-U','_scion_memory_deallocate','-U','_scion_memory_mod_refs','-U','_scion_memory_transfer',
                                 '-U','_scion_kqueue_generation','-U','_scion_pipe_readable',$system))
 if ($Test) {
     Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/test.c",'-o',"$Out/ports-test.o"))
