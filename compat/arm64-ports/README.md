@@ -1,4 +1,4 @@
-# Local Mach ports and semaphores
+# Local Mach ports, notifications and dispatch sources
 
 The ARM64 guest library keeps port rights and message queues in the current Scion process. Guest pthread conditions use Windows WaitOnAddress. A waiter rechecks its port name after every wake and uses Scion's monotonic clock to enforce deadlines.
 
@@ -11,9 +11,28 @@ $out = 'out/ports'
 ./compat/arm64-ports/build.ps1 -LlvmBin $llvm -GuestLib "$stage/lib" -Out $out -Test
 Copy-Item "$out/libScionPorts.dylib" "$stage/lib" -Force
 & "$stage/scion.exe" (Resolve-Path "$out/ports-test").Path
+& "$stage/scion.exe" (Resolve-Path "$out/dispatch-test").Path
 ~~~
 
 The host redirects libSystem's existing Mach port, message and semaphore entry points to the same table. Rebuild the native host when updating from an older version. The standalone [memory regression](../../tests/windows-arm64/memory.c) also checks the Windows shared-section bridge.
+
+## Port lifecycle notifications
+
+The guest implements [mach_port_request_notification](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/mach_port.c) for local receive rights. It reserves a send-once message at registration and delivers through the ordinary queue, including kevent64, CF and dispatch wakeups. The [notification payloads](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/notify.h) use Darwin's native layout.
+
+- MACH_NOTIFY_DEAD_NAME reports a receive right that died with outstanding sends. The resulting dead name gains an additional reference for the recipient. A nonzero sync permits immediate delivery for an existing dead name. Deleting the whole watched name yields MACH_NOTIFY_PORT_DELETED.
+- MACH_NOTIFY_NO_SENDERS reports the make-send count when the last sender disappears. If no sender exists and the count already meets the sync threshold, delivery is immediate.
+- Registration accepts MAKE_SEND_ONCE or MOVE_SEND_ONCE. Replacing or canceling a request returns its previous send-once right. A local client may move it into another registration or a single inline send. Abandoning it generates MACH_NOTIFY_SEND_ONCE automatically. A direct request for that message ID fails.
+
+The implementation rejects requests for port-destroyed rights transfer, send-possible notifications and unsupported objects. Reserved messages count toward the shared memory budget and the hard limit of 1,024 messages per receiver.
+
+## Bootstrap and dispatch
+
+The local bootstrap namespace supports registering and looking up a receive port with a send right. Dynamic check-in can create only service names ending in a dot and the current process's decimal PID. Destroying a receiver removes its published names. Unknown or foreign services remain unavailable.
+
+The dispatch adapter forwards source creation and cancellation to the host-preserved libSystem functions. It uses the original dispatch type objects, target queues, registration handlers, suspension and event coalescing. Local MACH_RECV sources support a zero mask and report queued messages. Destroying the receive right cancels them. CF and dispatch use separate observers.
+
+PROC sources accept only DISPATCH_PROC_EXIT and only for children launched by this Scion process. The current Windows host duplicates a wait-only child handle behind an opaque token. The adapter checks it every 20 ms without consuming the exit status. Cancellation closes the token. The dispatch fixture starts a child copy of itself and checks that waitpid still receives its exit code. An absent host bridge, a foreign PID or an unsupported mask fails creation. Other dispatch source kinds retain upstream Scion behavior.
 
 ## Scope
 
@@ -22,6 +41,6 @@ The host redirects libSystem's existing Mach port, message and semaphore entry p
 - The [Chromium WaitableEvent](https://raw.githubusercontent.com/chromium/chromium/main/base/synchronization/waitable_event_apple.cc) and [message pump](https://raw.githubusercontent.com/chromium/chromium/main/base/message_loop/message_pump_kqueue.cc) use kevent64. It monitors local Mach port readiness, receives inline messages directly into registered buffers and handles relative timers and user events. The underlying Scion kevent handles socket reads, writes and wakeups. Only enabled Windows pipe readers need periodic checks. Their interval starts at 2 ms and doubles up to 64 ms while idle.
 - On a current native host, each queue has a generation number that prevents stale watches from writing into an old buffer after descriptor reuse. Older hosts without this API support single-call waits only. The adapter accepts queue descriptors below 4,096 and reserves the underlying kevent user signal for internal wakeups. Absolute timers, process and filesystem watchers, and write readiness on anonymous pipes remain unsupported. Set `SCION_KQUEUE_TRACE=1` to trace changes and error numbers.
 - Local names use 0x50000000 through 0x5fffffff. Reference changes for Windows-backed memory entries in 0x60000000 through 0x6fffffff forward to the host. The table never exposes Windows handles.
-- Cross-process messaging, Mach RPC, reply rights, vouchers, out-of-line descriptors, protected sender identity and audit trailers, launchd and kernel notifications are unavailable. Bootstrap lookup reports an unknown service. No macOS sandbox or security service is implemented here.
+- Cross-process messaging, Mach RPC, reply rights, vouchers, out-of-line descriptors, protected sender identity and audit trailers, launchd and external kernel notifications are unavailable. No macOS sandbox or security service is implemented here.
 
 The relevant contracts are in [XNU port types](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/mach/port.h), [mach_port_peek](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/ipc/mach_port.c), [message calls](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/libsyscall/mach/mach_msg.c) and [semaphore waits](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/kern/sync_sema.c).

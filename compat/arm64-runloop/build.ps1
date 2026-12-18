@@ -37,6 +37,10 @@ if ($Test) {
     Invoke-RunLoopTool $ld ($lflags + @('-o',"$Out/power-test","$Out/power-test.o",$dylib) + $libs)
     Invoke-RunLoopTool $cc ($cflags + @('-DSCION_POWER_EVENTS',"$PSScriptRoot/power-test.m",'-o',"$Out/power-events-test.o"))
     Invoke-RunLoopTool $ld ($lflags + @('-export_dynamic','-o',"$Out/power-events-test","$Out/power-events-test.o",$dylib) + $libs)
+    Invoke-RunLoopTool $cc ($cflags + @("$PSScriptRoot/reachability-test.m",'-o',"$Out/reachability-test.o"))
+    Invoke-RunLoopTool $ld ($lflags + @('-o',"$Out/reachability-test","$Out/reachability-test.o",$dylib) + $libs)
+    Invoke-RunLoopTool $cc ($cflags + @('-DSCION_ROUTE_EVENTS',"$PSScriptRoot/reachability-test.m",'-o',"$Out/reachability-events-test.o"))
+    Invoke-RunLoopTool $ld ($lflags + @('-export_dynamic','-o',"$Out/reachability-events-test","$Out/reachability-events-test.o",$dylib) + $libs)
     $ports = "$GuestLib/libScionPorts.dylib"
     if (Test-Path -LiteralPath $ports -PathType Leaf) {
         Invoke-RunLoopTool $cc ($cflags + @("$PSScriptRoot/machport-test.m",'-o',"$Out/machport-test.o"))
