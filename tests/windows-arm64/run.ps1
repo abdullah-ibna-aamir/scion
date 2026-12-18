@@ -99,7 +99,8 @@ function New-Guest {
 function Invoke-GuestTest {
     param([string]$Name, [string]$Expected, [int]$ExitCode = 0,
           [string]$TestDir = $run, [string]$Program = "$TestDir\$Name", [string[]]$Parameters = @(),
-          [string]$Launcher = $hostPath, [string]$ExpectedTrace = '', [switch]$HostTool)
+          [string]$Launcher = $hostPath, [string]$ExpectedTrace = '', [switch]$HostTool,
+          [string]$WorkerSid)
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Launcher
     $start.WorkingDirectory = $TestDir
@@ -121,6 +122,12 @@ function Invoke-GuestTest {
     }
     $start.Environment['SCION_ARCH'] = 'arm64'
     $start.Environment['SCION_TRACE'] = '1'
+    if ($WorkerSid) {
+        $start.Environment['SCION_PROBE_CONTAINER_SID'] = $WorkerSid
+        $start.Environment['SCION_TRACE'] = 'parent'
+        $start.Environment['SCION_CHILD_DIAGNOSTICS'] = '1'
+        $start.RedirectStandardInput = $true
+    }
     if ($Name -eq 'hexfiend') {
         $start.Environment['SCION_TEST_GUI'] = '3'
         $start.Environment['SCION_TEST_FRAMES'] = '1'
@@ -128,6 +135,7 @@ function Invoke-GuestTest {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $process = [Diagnostics.Process]::Start($start)
     try {
+        if ($WorkerSid) { $process.StandardInput.Close() }
         $outTask = $process.StandardOutput.ReadToEndAsync()
         $errTask = $process.StandardError.ReadToEndAsync()
         $timeout = !$process.WaitForExit($TimeoutSec * 1000)

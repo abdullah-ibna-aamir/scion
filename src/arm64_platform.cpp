@@ -2,12 +2,14 @@
  * host. No variadic or Objective-C calls across the host/guest ABI. */
 #include "scion.h"
 #include "arm64_platform.h"
+#include "arm64_broker.h"
 #include <mutex>
+#include <atomic>
 #include <algorithm>
 #include <tlhelp32.h>
 #include <wtsapi32.h>
 #include "uibridge.h"
-extern A hc_ui(A,A,A,A,A,A);
+extern bool scion_worker_restricted();
 extern uint64_t scion_kqueue_generation(int fd);
 extern int64_t scion_pipe_readable(int fd);
 extern int scion_route_reachable(const uint8_t *address);
@@ -23,6 +25,7 @@ extern "C" int scion_ipc_receive_from(uint32_t *,void *,uint32_t,uint64_t *,uint
 extern "C" void scion_ipc_close(uint64_t);
 extern "C" int scion_ipc_live(uint64_t);
 extern "C" int64_t scion_ipc_channel(uint64_t,unsigned,uint32_t);
+extern "C" int scion_fileport(int,unsigned,int);
 extern void scion_install_addresses();
 extern "C" int scion_file_msync(void *, size_t, int);
 extern int scion_file_lock(int, int, void *);
@@ -33,6 +36,7 @@ extern int64_t scion_fsevents(int, uint64_t, const char *, void *, unsigned);
 extern int scion_list_keyboards(MwKeyLayout *, unsigned);
 extern int scion_policy_prepare(const void *,unsigned);
 extern int scion_policy_enforce(const void *,unsigned);
+extern int scion_deny_window_server(bool);
 extern int scion_spelling(int, const wchar_t *, const wchar_t *, unsigned, wchar_t *, unsigned);
 namespace native_platform {
 // macOS CPU Security Mitigations are not optional scheduling hints.
@@ -329,6 +333,17 @@ static int set_limit(int resource, const ResourceLimit *limit) {
 }
 static int sysbyname(const char *key, void *out, size_t *length, void *value, size_t bytes) {
     if (!key) return guest_error(14);
+    if (!strcmp(key,"hw.availcpu") || !strcmp(key,"hw.activecpu")) {
+        if (value || bytes) return guest_error(1);
+        if (!length) return guest_error(14);
+        // Match the logical CPU count exposed by the guest's sysconf.
+        DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        if (!count || count > INT32_MAX) return guest_error(5);
+        if (out && *length < sizeof(count)) return guest_error(12);
+        if (out) memcpy(out,&count,sizeof(count));
+        *length = sizeof(count);
+        return 0;
+    }
     if (!strcmp(key,"kern.hv_vmm_present")) {
         if (value || bytes) return guest_error(1);
         if (!length) return guest_error(14);
@@ -398,8 +413,8 @@ static int get_environment(DarwinFenv *env) {
 }
 // A memory entry is local to this Scion process. Its Mach name never exposes
 // the Windows HANDLE. Windows views outlive the last sender as on Darwin.
-struct MemoryEntry { HANDLE file; uint64_t size; unsigned refs; int rights; unsigned queued = 0; };
-struct SharedView { void *base; uint64_t size; HANDLE file; uint64_t offset; int rights; };
+struct MemoryEntry { HANDLE file; uint64_t size; unsigned refs; int rights; unsigned queued = 0; spawn_ipc::LeasePtr lease{}; };
+struct SharedView { void *base; uint64_t size; HANDLE file; uint64_t offset; int rights; spawn_ipc::LeasePtr lease{}; };
 static std::map<uint32_t, MemoryEntry> entries;
 static std::map<uint64_t, SharedView> views;
 static std::mutex memory_mutex;
@@ -442,18 +457,20 @@ static int memory_entry(uint32_t task, uint64_t *size, uint64_t offset, int perm
         if (!DuplicateHandle(self,v.file,self,&dup,access,FALSE,0)) return 6;
         *size = n;
         *name = next_name++;
-        entries.emplace(*name, MemoryEntry{dup,n,1,permission});
+        entries.emplace(*name, MemoryEntry{dup,n,1,permission,0,v.lease});
         return 0;
     }
     if (offset) return 4;
-    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,
+    spawn_ipc::LeasePtr lease;
+    HANDLE h = spawn_ipc::new_section(n,permission & 3,lease);
+    if (!h) h = CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,
                                   (DWORD)(n >> 32),(DWORD)n,nullptr);
     if (!h) return 6;
     std::lock_guard<std::mutex> lock(memory_mutex);
     if (next_name == 0x70000000) { CloseHandle(h); return 6; }
     *size = n;
     *name = next_name++;
-    entries.emplace(*name, MemoryEntry{h,n,1,permission & 3});
+    entries.emplace(*name, MemoryEntry{h,n,1,permission & 3,0,lease});
     return 0;
 }
 // Darwin packs the ninth and tenth 32-bit arguments into one stack slot.
@@ -494,7 +511,7 @@ static int map_memory(uint32_t task, uint64_t *addr, uint64_t n, uint64_t mask,
         return 6;
     }
     *addr = (uint64_t)base + extra;
-    views.emplace(*addr,SharedView{base,n,dup,off,prot});
+    views.emplace(*addr,SharedView{base,n,dup,off,prot,m.lease});
     return 0;
 }
 int unmap_view(uint64_t address, uint64_t length) {
@@ -582,6 +599,49 @@ static int set_sched(gthread *t, int policy, const SchedParam *p) {
     int band = (p->priority-31 + (p->priority >= 31 ? 4 : -4))/8;
     return SetThreadPriority((HANDLE)t->handle,band) ? 0 : 1;
 }
+// Temporary guest priority donations. Pin the target while an override
+// is live and recompute nested donations on out-of-order release.
+struct Donation { HANDLE thread; DWORD tid; int base,band; uintptr_t token; };
+static Donation donations[256]{};
+static std::mutex donationLock;
+static uintptr_t donationToken;
+static uintptr_t override_start(gthread *t,unsigned qos,int relative) {
+    if (!t || !t->handle || relative>0 || relative< -15) return 0;
+    int band;
+    switch (qos) {
+        case 0x21: case 0x19: band=THREAD_PRIORITY_ABOVE_NORMAL; break;
+        case 0x15: band=THREAD_PRIORITY_NORMAL; break;
+        case 0x11: case 0x09: band=THREAD_PRIORITY_BELOW_NORMAL; break;
+        default: return 0;
+    }
+    std::lock_guard<std::mutex> lock(donationLock);
+    Donation *slot=nullptr;
+    for (auto &d:donations) if (!d.thread) { slot=&d; break; }
+    HANDLE h=nullptr, self=GetCurrentProcess();
+    if (!slot || !DuplicateHandle(self,(HANDLE)t->handle,self,&h,0,FALSE,DUPLICATE_SAME_ACCESS)) return 0;
+    DWORD tid=GetThreadId(h);
+    int current=GetThreadPriority(h), base=current;
+    if (!tid || GetProcessIdOfThread(h)!=GetCurrentProcessId() || current==THREAD_PRIORITY_ERROR_RETURN) {
+        CloseHandle(h); return 0;
+    }
+    for (auto &d:donations) if (d.tid==tid) base=d.base;
+    if (band>current && !SetThreadPriority(h,band)) { CloseHandle(h); return 0; }
+    *slot=Donation{h,tid,base,band,++donationToken};
+    return slot->token;
+}
+static int override_end(uintptr_t token) {
+    std::lock_guard<std::mutex> lock(donationLock);
+    for (auto &d:donations) if (token && d.token==token) {
+        int band=d.base;
+        for (auto &other:donations)
+            if (other.tid==d.tid && other.token!=token) band=std::max(band,other.band);
+        bool ok=SetThreadPriority(d.thread,band)!=0;
+        CloseHandle(d.thread);
+        d={};
+        return ok ? 0 : 3;
+    }
+    return 22;
+}
 static int priority_min(int policy) { return policy >= 1 && policy <= 4 ? 15 : guest_error(22); }
 static int priority_max(int policy) { return policy >= 1 && policy <= 4 ? 47 : guest_error(22); }
 static int attr_policy(void *attr,int policy) {
@@ -598,6 +658,8 @@ using SysCtl = int (*)(const int*,unsigned,void*,size_t*,void*,size_t);
 static SysCtl guest_sysctl;
 static int sysctl(const int *mib,unsigned count,void *out,size_t *n,void *value,size_t bytes) {
     if (!mib || !count) return guest_error(22);
+    if (count == 2 && mib[0] == 6 && mib[1] == 25) // CTL_HW, HW_AVAILCPU
+        return sysbyname("hw.availcpu",out,n,value,bytes);
     if (count == 2 && mib[0] == 1 && mib[1] == 65)
         return sysbyname("kern.osversion",out,n,value,bytes);
     if (count == 2 && mib[0] == 6 && mib[1] == 27)
@@ -623,8 +685,28 @@ struct ProcessRecord {
 };
 #pragma pack(pop)
 static_assert(sizeof(ProcessRecord)==72 && offsetof(ProcessRecord,launcher)==48);
+// Only offer the daemon transition when LaunchServices and desktop access
+// are already unavailable for this process. A daemon cannot get a guest
+// Process Manager serial number or reverse the transition.
+static std::atomic<bool> daemon_mode{false};
+static int set_application_daemon(uint8_t value) {
+    if (value != 1 || scion_deny_window_server(true)) return -54; // permErr
+    daemon_mode.store(true);
+    return 0;
+}
+// These are void disable requests. There is no native launchservicesd
+// connection or compatibility-fix service to disconnect. Do not retain
+// or invoke a permission block: even an affirmative answer cannot override
+// the worker's unconditional launch denial. Bind only in restricted workers.
+static void suppress_launch_services(uint64_t, const void *) {
+    if (scion_worker_restricted()) daemon_mode.store(true);
+}
+static void disable_compatibility_fixes() {
+    TRACE("worker: CoreServices compatibility fixes unavailable\n");
+}
 static int process_information(const SerialNumber *psn, ProcessRecord *out) {
     if (!psn || !out || out->length < sizeof *out) return -50;
+    if (daemon_mode.load()) return -600;
     DWORD pid = GetCurrentProcessId();
     if (!(psn->high == 0 && psn->low == 2) && !(psn->high == 1 && psn->low == pid)) return -600;
     auto *name = out->name;
@@ -645,7 +727,7 @@ static int process_information(const SerialNumber *psn, ProcessRecord *out) {
 }
 static bool display_name(unsigned display,wchar_t (&name)[64]) {
     MwScreen info{};
-    if (!display || hc_ui(UI_SCREEN,display-1,(A)&info,0,0,0) < display) return false;
+    if (!display || g_hc[HC_ui](UI_SCREEN,display-1,(A)&info,0,0,0) < display) return false;
     return MultiByteToWideChar(CP_UTF8,0,info.name,-1,name,64) != 0;
 }
 static double rotation(unsigned display) {
@@ -758,12 +840,21 @@ void install() {
     s.emplace("_scion_ipc_receive",(uint64_t)&scion_ipc_receive);
     s.emplace("_scion_ipc_receive_from",(uint64_t)&scion_ipc_receive_from);
     s.emplace("_scion_ipc_channel",(uint64_t)&scion_ipc_channel);
+    s.emplace("_scion_fileport",(uint64_t)&scion_fileport);
+    s.emplace("_pthread_override_qos_class_start_np",(uint64_t)&override_start);
+    s.emplace("_pthread_override_qos_class_end_np",(uint64_t)&override_end);
     s.emplace("_scion_depressed_yield",(uint64_t)&scion_depressed_yield);
     s.emplace("_scion_fsevents",(uint64_t)&scion_fsevents);
     s.emplace("_scion_list_keyboards",(uint64_t)&scion_list_keyboards);
     s.emplace("_scion_policy_prepare",(uint64_t)&scion_policy_prepare);
     s.emplace("_posix_spawnattr_set_csm_np",(uint64_t)&spawn_cpu_security);
     s.emplace("_scion_policy_enforce",(uint64_t)&scion_policy_enforce);
+    s.emplace("_CGSSetDenyWindowServerConnections",(uint64_t)&scion_deny_window_server);
+    s.emplace("_SetApplicationIsDaemon",(uint64_t)&set_application_daemon);
+    if (scion_worker_restricted()) {
+        s.emplace("__LSSetApplicationLaunchServicesServerConnectionStatus",(uint64_t)&suppress_launch_services);
+        s.emplace("__CSCheckFixDisable",(uint64_t)&disable_compatibility_fixes);
+    }
     s.emplace("_scion_ipc_close",(uint64_t)&scion_ipc_close);
     s.emplace("_scion_ipc_live",(uint64_t)&scion_ipc_live);
     s.emplace("_scion_power_open",(uint64_t)&power_open);

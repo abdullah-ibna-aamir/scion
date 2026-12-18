@@ -1,102 +1,5 @@
-/* A parent/child Mach-style rendezvous using only fresh fixture-owned
- * memory, ports and local Scion IPC. Each child receives a separate channel. */
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#include <mach/mig.h>
-#include <spawn.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-extern mach_port_t bootstrap_port;
-extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
-extern kern_return_t bootstrap_check_in(mach_port_t, const char *, mach_port_t *);
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL channel %d: %s\n", __LINE__, #x); return 1; } } while (0)
-
-enum {
-    timeout = 4000, page = 16384, span = 2 * page, rw = VM_PROT_READ | VM_PROT_WRITE,
-    receiveFlags = MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
-    sendFlags = MACH_SEND_MSG | MACH_SEND_TIMEOUT,
-    requestID = 1101, mixedID, helloID, memoryID, pendingID, replyID, liveID, grantID,
-    peerTaskID, checkedID, doneID
-};
-typedef struct {
-    mach_msg_header_t h;
-    mach_msg_body_t body;
-    mach_msg_port_descriptor_t ports[3];
-} Transfer;
-typedef struct {
-    mach_msg_header_t h;
-    mach_msg_body_t body;
-    mach_msg_port_descriptor_t port;
-} Pending;
-typedef struct {
-    mach_msg_header_t h;
-    uint32_t marker[4];
-} Inline;
-typedef struct { Transfer data; mach_msg_audit_trailer_t audit; } TransferReceipt;
-typedef struct { Pending data; mach_msg_audit_trailer_t audit; } PendingReceipt;
-typedef struct { Inline data; mach_msg_audit_trailer_t audit; } InlineReceipt;
-typedef struct { mach_msg_header_t h; mach_msg_audit_trailer_t audit; } HelloReceipt;
-
-_Static_assert(sizeof(mach_msg_header_t) == 24, "Darwin Mach header");
-_Static_assert(sizeof(Pending) == 40 && sizeof(Inline) == 40, "queued messages");
-_Static_assert(sizeof(Transfer) == 64, "two memory entries and a receive right");
-
-static mach_msg_port_descriptor_t desc(mach_port_t port, unsigned how) {
-    return (mach_msg_port_descriptor_t){ .name = port, .type = MACH_MSG_PORT_DESCRIPTOR, .disposition = how };
-}
-static int submit(mach_msg_header_t *message) {
-    return mach_msg(message, sendFlags, message->msgh_size, 0, 0, timeout, 0);
-}
-static int receive(mach_port_t port, mach_msg_header_t *message, unsigned capacity) {
-    return mach_msg(message, receiveFlags, 0, capacity, port, timeout, 0);
-}
-static int send_inline(mach_port_t port, unsigned how, int id) {
-    Inline out = { .h = { .msgh_bits=MACH_MSGH_BITS(how, 0), .msgh_size=sizeof(out),
-                          .msgh_remote_port=port, .msgh_id=id },
-                   .marker = { 0x13572468, (uint32_t)id, 0xfffefdfc, 0x89abcdef } };
-    return submit(&out.h);
-}
-static int expect_inline(mach_port_t port, pid_t sender, int id) {
-    InlineReceipt in = {0};
-    CHECK(!receive(port, &in.data.h, sizeof(in)));
-    CHECK(in.data.h.msgh_size == sizeof(Inline) && in.data.h.msgh_id == id);
-    CHECK(!MACH_MSGH_BITS_IS_COMPLEX(in.data.h.msgh_bits) && !in.data.h.msgh_remote_port);
-    CHECK(in.audit.msgh_audit.val[5] == (uint32_t)sender);
-    const uint32_t expected[] = { 0x13572468, (uint32_t)id, 0xfffefdfc, 0x89abcdef };
-    CHECK(!memcmp(in.data.marker, expected, sizeof(expected)));
-    return 0;
-}
-static int map_entry(mach_port_t name, mach_vm_address_t *address) {
-    return mach_vm_map(mach_task_self(), address, span, 0, VM_FLAGS_ANYWHERE,
-                       name, 0, FALSE, rw, rw, VM_INHERIT_NONE);
-}
-static int new_entry(mach_port_t *name, mach_vm_address_t *address, unsigned value) {
-    memory_object_size_t length = span;
-    CHECK(!mach_make_memory_entry_64(mach_task_self(), &length, 0, MAP_MEM_NAMED_CREATE | rw, name, 0));
-    CHECK(!map_entry(*name, address));
-    volatile unsigned char *bytes = (volatile unsigned char *)*address;
-    bytes[0] = value;
-    bytes[page] = 0;
-    bytes[span - 1] = value + 1;
-    return 0;
-}
-static int use_entry(mach_msg_port_descriptor_t descriptor, unsigned value) {
-    CHECK(MACH_PORT_VALID(descriptor.name) && descriptor.type == MACH_MSG_PORT_DESCRIPTOR);
-    CHECK(descriptor.disposition == MACH_MSG_TYPE_PORT_SEND);
-    mach_vm_address_t address = 0;
-    CHECK(!map_entry(descriptor.name, &address));
-    volatile unsigned char *bytes = (volatile unsigned char *)address;
-    CHECK(bytes[0] == value && bytes[span - 1] == value + 1 && !bytes[page]);
-    bytes[page] = value + 2;
-    CHECK(!mach_vm_deallocate(mach_task_self(), address, span));
-    CHECK(!mach_port_deallocate(mach_task_self(), descriptor.name));
-    CHECK(mach_port_deallocate(mach_task_self(), descriptor.name) == KERN_INVALID_NAME);
-    return 0;
-}
-
+#include "channel-fixture.inc"
+#include "ool-test.inc"
 static int child(const char *service, int discard) {
     mach_port_t task = mach_task_self(), server, reply = mig_get_reply_port();
     CHECK(MACH_PORT_VALID(reply) && !bootstrap_look_up(bootstrap_port, service, &server));
@@ -166,6 +69,35 @@ static int child(const char *service, int discard) {
         .body={1}, .port=desc(task, MACH_MSG_TYPE_MOVE_SEND) };
     CHECK(!submit(&identity.h));
     CHECK(!expect_inline(a, getppid(), checkedID));
+    CHECK(!receive_ool(a, getppid(), discard));
+    CHECK(!send_ool(b, discard));
+    // Hand the parent exactly one send right to an independent callback.
+    mach_port_t callback=0;
+    mach_port_options_t cbOptions={.flags=MPO_INSERT_SEND_RIGHT|MPO_QLIMIT,.mpl.mpl_qlimit=1024};
+    CHECK(!mach_port_construct(task,&cbOptions,0,&callback));
+    Pending announcement={
+        .h={.msgh_bits=MACH_MSGH_BITS_COMPLEX|MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,0),
+            .msgh_remote_port=b,.msgh_size=sizeof(announcement),.msgh_id=1901},
+        .body={1},.port=desc(callback,MACH_MSG_TYPE_MOVE_SEND)};
+    announcement.port.pad2=0x5352;
+    CHECK(submit(&announcement.h)==MACH_SEND_INVALID_TYPE);
+    announcement.port.pad2=0;
+    CHECK(!submit(&announcement.h));
+    CHECK(!mach_port_type(task,callback,&type) && (type&MACH_PORT_TYPE_RECEIVE) && !(type&MACH_PORT_TYPE_SEND));
+    CHECK(submit(&announcement.h)==MACH_SEND_INVALID_RIGHT);
+    HelloReceipt cbHello={0};
+    CHECK(!receive(callback,&cbHello.h,sizeof(cbHello)));
+    CHECK(cbHello.h.msgh_id==1903 && cbHello.audit.msgh_audit.val[5]==(uint32_t)getppid());
+    CHECK(MACH_MSGH_BITS_REMOTE(cbHello.h.msgh_bits)==MACH_MSG_TYPE_PORT_SEND);
+    mach_port_t cbReply=cbHello.h.msgh_remote_port;
+    CHECK(MACH_PORT_VALID(cbReply) && cbReply!=callback && cbReply!=b);
+    CHECK(!send_inline(cbReply,MACH_MSG_TYPE_COPY_SEND,1904));
+    CHECK(!expect_inline(callback,getppid(),1902));
+    CHECK(!receive_ool(callback,getppid(),discard));
+    CHECK(!send_ool(cbReply,discard));
+    CHECK(!expect_inline(callback,getppid(),1905));
+    CHECK(!mach_port_deallocate(task,cbReply));
+    CHECK(!mach_port_destroy(task,callback));
     CHECK(mach_task_self() == task && MACH_PORT_VALID(task));
     CHECK(!send_inline(b, MACH_MSG_TYPE_MOVE_SEND, doneID));
     CHECK(!mach_port_destroy(task, a));
@@ -260,6 +192,31 @@ static int exchange(char *path, int discard) {
     CHECK(!mach_port_deallocate(task, nameRight));
     CHECK(mach_port_deallocate(task, nameRight) != KERN_SUCCESS);
     CHECK(!send_inline(a, MACH_MSG_TYPE_COPY_SEND, checkedID));
+    CHECK(!send_ool(a, discard));
+    CHECK(!receive_ool(b, peer, discard));
+    PendingReceipt announcement={0};
+    CHECK(mach_msg(&announcement.data.h,receiveFlags|MACH_RCV_LARGE,0,sizeof(mach_msg_header_t),b,timeout,0)
+           ==MACH_RCV_TOO_LARGE);
+    CHECK(!receive(b,&announcement.data.h,sizeof(announcement)));
+    CHECK(announcement.data.h.msgh_id==1901 && announcement.data.body.msgh_descriptor_count==1);
+    CHECK(announcement.audit.msgh_audit.val[5]==(uint32_t)peer);
+    CHECK(announcement.data.port.disposition==MACH_MSG_TYPE_PORT_SEND && !announcement.data.port.pad2);
+    mach_port_t callback=announcement.data.port.name;
+    CHECK(callback!=a && callback!=b && (callback>>28)==5);
+    CHECK(!mach_port_type(task,callback,&type) && (type&MACH_PORT_TYPE_SEND) && !(type&MACH_PORT_TYPE_RECEIVE));
+    mach_port_t cbReply=0;
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_RECEIVE,&cbReply));
+    mach_msg_header_t cbHello={.msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,MACH_MSG_TYPE_MAKE_SEND),
+        .msgh_remote_port=callback,.msgh_local_port=cbReply,.msgh_size=sizeof(cbHello),.msgh_id=1903};
+    CHECK(!submit(&cbHello));
+    CHECK(submit(&cbHello)==MACH_SEND_INVALID_REPLY);
+    CHECK(!expect_inline(cbReply,peer,1904));
+    CHECK(!send_inline(callback,MACH_MSG_TYPE_COPY_SEND,1902));
+    CHECK(!send_ool(callback,discard));
+    CHECK(!receive_ool(cbReply,peer,discard));
+    CHECK(!send_inline(callback,MACH_MSG_TYPE_COPY_SEND,1905));
+    CHECK(!mach_port_destroy(task,cbReply));
+    CHECK(!mach_port_deallocate(task,callback));
     CHECK(!expect_inline(b, peer, doneID));
     CHECK(((volatile unsigned char *)view)[page] == 0xbd);
     if (discard) {
@@ -274,7 +231,7 @@ static int exchange(char *path, int discard) {
 }
 int main(int argc, char **argv) {
     if (argc == 3) return child(argv[1], !strcmp(argv[2], "drop"));
-    CHECK(argc == 1 && !exchange(argv[0], 0) && !exchange(argv[0], 1));
-    puts("CHANNEL OK: receive move, queued and live grants, discard and child task identity");
+    CHECK(argc == 1 && !local_ool() && !exchange(argv[0], 0) && !exchange(argv[0], 1));
+    puts("CHANNEL OK: receive move, queued and live grants, discard, OOL and child task identity");
     return 0;
 }

@@ -4,9 +4,21 @@
 #include <spawn.h>
 #include <stdio.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"process limits failed at %d\n",__LINE__); return 1; } } while (0)
 int main(void) {
+    int mib[] = {CTL_HW, HW_AVAILCPU};
+    int cores = 0, named = 0;
+    size_t size = 0;
+    CHECK(!sysctl(mib,2,NULL,&size,NULL,0) && size == sizeof(cores));
+    CHECK(!sysctl(mib,2,&cores,&size,NULL,0) && cores > 0 && cores == sysconf(_SC_NPROCESSORS_ONLN));
+    CHECK(!sysctlbyname("hw.availcpu",&named,&size,NULL,0) && named == cores);
+    CHECK(!sysctlbyname("hw.activecpu",&named,&size,NULL,0) && named == cores);
+    CHECK(sysctl(mib,2,NULL,&size,&cores,sizeof(cores)) == -1 && errno == EPERM);
+    size = sizeof(cores)-1;
+    named = -1;
+    CHECK(sysctl(mib,2,&named,&size,NULL,0) == -1 && errno == ENOMEM && named == -1);
     struct rlimit value = {0};
     CHECK(!getrlimit(RLIMIT_AS,&value));
     CHECK(value.rlim_cur == RLIM_INFINITY && value.rlim_max == RLIM_INFINITY);

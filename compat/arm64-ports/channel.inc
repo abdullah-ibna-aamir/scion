@@ -93,10 +93,17 @@ fail:
  * IPC worker cannot deliver to the reserved name until we unlock. */
 static int transfer_channel_locked(mach_msg_port_descriptor_t *d, unsigned action) {
     const int error = MACH_RCV_BODY_ERROR | MACH_MSG_IPC_SPACE;
-    if (d->type != MACH_MSG_PORT_DESCRIPTOR || d->disposition != MACH_MSG_TYPE_MOVE_RECEIVE ||
-        d->pad1 || d->pad2 != CHANNEL_MARKER || !d->name || action == MEMORY_QUEUE) return error;
+    int relay=d->pad2==RELAY_MARKER;
+    int sender=relay && d->disposition==MACH_MSG_TYPE_MOVE_SEND;
+    if (d->type != MACH_MSG_PORT_DESCRIPTOR || (!sender && d->disposition != MACH_MSG_TYPE_MOVE_RECEIVE) ||
+        d->pad1 || (!relay && d->pad2 != CHANNEL_MARKER) || !d->name || action == MEMORY_QUEUE) return error;
+    if (action==MEMORY_DISCARD && relay && (d->name>>28)==4) {
+        scion_ipc_channel(d->name,sender ? CHANNEL_CLOSE_SEND : CHANNEL_CLOSE_RECEIVE,0);
+        return 0;
+    }
     Port *p = &ports[d->name % COUNT];
-    if (p->name != d->name || p->kind != RECEIVE || !p->channel || !p->channelPending) return error;
+    if (p->name != d->name || p->kind != (sender ? REMOTE : RECEIVE) ||
+        !p->channel || !p->channelPending) return error;
     if (action == MEMORY_DISCARD) {
         detach_channel_locked(p);
         *p = (Port){0};
@@ -105,14 +112,14 @@ static int transfer_channel_locked(mach_msg_port_descriptor_t *d, unsigned actio
         return 0;
     }
     if (action != CHANNEL_PREFLIGHT && action != MEMORY_DELIVER) return error;
-    if (p->channelPending == CHANNEL_RESERVED) {
+    if (!sender && p->channelPending == CHANNEL_RESERVED) {
         if (scion_ipc_channel(p->channel,CHANNEL_BIND,p->name)) return error;
         p->channelPending = CHANNEL_BOUND;
     }
     if (action == MEMORY_DELIVER) {
         p->channelPending = 0;
         d->pad2 = 0;
-        d->disposition = MACH_MSG_TYPE_PORT_RECEIVE;
+        d->disposition = sender ? MACH_MSG_TYPE_PORT_SEND : MACH_MSG_TYPE_PORT_RECEIVE;
     }
     return 0;
 }
@@ -186,6 +193,7 @@ static int channel_identity_valid(mach_msg_header_t *h, uint32_t size) {
            d->disposition == MACH_MSG_TYPE_MOVE_SEND && d->name == 0x203;
 }
 
+#include "relay.inc"
 /* Other complex messages carry only translated memory entries.
  * The handshake itself is an inline message. */
 static int channel_memory_valid(mach_msg_header_t *h, uint32_t size) {
@@ -194,9 +202,20 @@ static int channel_memory_valid(mach_msg_header_t *h, uint32_t size) {
     unsigned count = b->body.msgh_descriptor_count;
     mach_msg_port_descriptor_t *d = (void *)(b+1);
     if (!count || count > 64 || count > (size-sizeof(*b))/sizeof(*d)) return 0;
-    for (unsigned i=0; i<count; ++i)
+    if (ool_tail(h,size)) --count;
+    unsigned relays=0;
+    for (unsigned i=0; i<count; ++i) {
+        if (relay_descriptor(d+i)) {
+            if (++relays>1 || callback_receive_ticket(d[i].name)) return 0;
+            if (callback_send_ticket(d[i].name)) {
+                if (count!=1 || b->body.msgh_descriptor_count!=1 ||
+                    d[i].disposition!=MACH_MSG_TYPE_MOVE_SEND) return 0;
+            } else if (count<2) return 0;
+            continue;
+        }
         if (d[i].type != MACH_MSG_PORT_DESCRIPTOR || d[i].pad1 || d[i].pad2 ||
-            d[i].disposition != MACH_MSG_TYPE_MOVE_SEND || !memory_entry(d[i].name)) return 0;
+            d[i].disposition != MACH_MSG_TYPE_MOVE_SEND || (!memory_entry(d[i].name) && !file_entry(d[i].name))) return 0;
+    }
     return 1;
 }
 
@@ -204,8 +223,15 @@ static Wake accept_channel_locked(Port *p, mach_msg_header_t *h, uint32_t size,
                                   uint64_t token, uint32_t senderPid) {
     mach_port_t dest = p->name;
     uint64_t channel = p->channel;
+    unsigned wire=size;
+    if (wire<sizeof(*h) || h->msgh_size>wire) return (Wake){0};
+    size=h->msgh_size;
+    unsigned extra=wire-size;
     int memory = channel_memory_valid(h,size);
     int identity = channel_identity_valid(h,size);
+    mach_msg_ool_descriptor_t *ool=memory ? ool_tail(h,size) : NULL;
+    if (ool ? (!extra || extra>OOL_LIMIT || ool->size!=extra || ool->address || ool->deallocate ||
+               ool->copy!=MACH_MSG_VIRTUAL_COPY || ool->pad1) : extra!=0) goto drop;
     if (!channel || p->kind != RECEIVE || p->channelPending || !senderPid ||
         (token && (memory || identity || token != channel)) || size < sizeof(*h) || size > IPC_LIMIT || size % 4 ||
         h->msgh_size != size || (h->msgh_bits && !memory && !identity) ||
@@ -214,14 +240,19 @@ static Wake accept_channel_locked(Port *p, mach_msg_header_t *h, uint32_t size,
            (p->queued >= p->qlimit || p->queued + p->reservations >= MACH_PORT_QLIMIT_MAX))
         pthread_cond_wait(&changed,&lock);
     if (p->name != dest || p->channel != channel ||
-        sizeof(Message) + size > MAX_BUFFER - buffered) goto drop;
-    Message *m = calloc(1,sizeof(*m)+size);
+        sizeof(Message) + wire > MAX_BUFFER - buffered) goto drop;
+    Message *m = calloc(1,sizeof(*m)+wire);
     if (!m) goto drop;
     m->size = size;
+    m->extra = extra;
     m->channelReply = token;
     m->senderPid = senderPid;
-    memcpy(m->data,h,size);
+    memcpy(m->data,h,wire);
     mach_msg_header_t *copy = (void *)m->data;
+    if (memory && !import_relay_locked(copy,size)) {
+        free(m);
+        goto drop;
+    }
     if (identity) {
         mach_msg_port_descriptor_t *d = (void *)(m->data+sizeof(mach_msg_base_t));
         mach_port_name_t name;
@@ -238,7 +269,7 @@ static Wake accept_channel_locked(Port *p, mach_msg_header_t *h, uint32_t size,
     }
     copy->msgh_local_port = dest;
     copy->msgh_bits |= MACH_MSGH_BITS(token ? MACH_MSG_TYPE_PORT_SEND : 0,MACH_MSG_TYPE_PORT_SEND);
-    buffered += sizeof(*m)+size;
+    buffered += sizeof(*m)+wire;
     return enqueue_locked(p,m);
 drop:
     if (token && token == channel) scion_ipc_channel(token,CHANNEL_CLOSE_SEND,0);
