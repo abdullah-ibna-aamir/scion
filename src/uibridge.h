@@ -25,7 +25,7 @@ enum {
     UI_AUDIO_WRITE,      /* id, const float*, frames -> frames queued (blocks until there is room) */
     UI_AUDIO_CTL,        /* id, op (0 start, 1 stop, 2 close, 3 queued frames, 4 device rate, 5 is null sink) */
     UI_VSYNC_WAIT,       /* -> waits for the next display refresh (DwmFlush), returns the refresh rate in mHz */
-    UI_ALERT,            /* const char *title, const char *text, style (0 info, 1 warning, 2 critical), buttons (1-3) -> 0.. */
+    UI_ALERT,            /* title, text, style (0 info, 1 warning, 2 critical), count, optional UTF-8 captions[] -> index */
     UI_INJECT,           /* id, msg, wparam, lparam: posts a raw Win32 message to the window (tests); a key's text: its
                             UTF-16 character, plus 0x10000 when it is a dead key */
     UI_CLIPBOARD,        /* op (0 get -> char* malloc'd by host, freed with UI_FREE; 1 set text; 2 how many times
@@ -71,6 +71,8 @@ enum {
     UI_LOGIN_ITEM,       /* the app opens when the user logs in: 0 ask, 1 yes, 2 no -> 1 it does, 0 it does not, -1 it cannot (not an App.app) */
     UI_AX,               /* what a screen reader is told of window a: UTF-8 text b, a line for each thing it shows (UI_AX_*, below), sent when
                             it changes and only after UI_EV_AX asked for it; a = 0: say b */
+    UI_DEFAULT_APP,      /* ASCII token, length, kind (0 scheme, 1 extension without dot) -> Darwin executable path
+                            (malloc'd, UI_FREE) or 0. Read-only, no launch and no URL or file contents passed. */
     UI_OP_COUNT
 };
 

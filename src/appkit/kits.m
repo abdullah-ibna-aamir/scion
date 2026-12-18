@@ -4,6 +4,40 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 
+/* AVFoundation device discovery. Scion has no camera/microphone capture
+ * bridge or TCC grant. A discovery session has no available devices and
+ * an access request completes with false. No host sensors are opened. */
+NSString *const AVMediaTypeVideo = @"vide", *const AVMediaTypeAudio = @"soun";
+NSString *const AVMediaTypeMuxed = @"muxx";
+NSString *const AVCaptureDeviceTypeBuiltInWideAngleCamera = @"AVCaptureDeviceTypeBuiltInWideAngleCamera";
+NSString *const AVCaptureDeviceTypeExternalUnknown = @"AVCaptureDeviceTypeExternalUnknown";
+NSString *const AVCaptureDeviceWasConnectedNotification = @"AVCaptureDeviceWasConnectedNotification";
+NSString *const AVCaptureDeviceWasDisconnectedNotification = @"AVCaptureDeviceWasDisconnectedNotification";
+NSString *const AVCaptureSessionRuntimeErrorNotification = @"AVCaptureSessionRuntimeErrorNotification";
+NSString *const AVCaptureSessionErrorKey = @"AVCaptureSessionErrorKey";
+
+@interface AVCaptureDevice : NSObject @end
+@implementation AVCaptureDevice
++ (NSArray *)devices { return @[]; }
++ (NSArray *)devicesWithMediaType:(NSString *)type { return @[]; }
++ (id)defaultDeviceWithMediaType:(NSString *)type { return nil; }
++ (id)defaultDeviceWithDeviceType:(NSString *)device mediaType:(NSString *)type position:(NSInteger)position { return nil; }
++ (id)deviceWithUniqueID:(NSString *)name { return nil; }
++ (NSInteger)authorizationStatusForMediaType:(NSString *)type { return 1; /* restricted */ }
++ (void)requestAccessForMediaType:(NSString *)type completionHandler:(void (^)(BOOL))handler {
+    if (handler) [[NSOperationQueue mainQueue] addOperationWithBlock:^{ handler(NO); }];
+}
+@end
+
+@interface AVCaptureDeviceDiscoverySession : NSObject @end
+@implementation AVCaptureDeviceDiscoverySession
++ (id)discoverySessionWithDeviceTypes:(NSArray *)types mediaType:(NSString *)media position:(NSInteger)position {
+    return [[[self alloc] init] autorelease];
+}
+- (NSArray *)devices { return @[]; }
+- (NSArray *)supportedMultiCamDeviceSets { return @[]; }
+@end
+
 /* ======================================================================= CoreBluetooth */
 @interface CBManager : NSObject
 @property (readonly) NSInteger state, authorization;
