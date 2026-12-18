@@ -7,6 +7,16 @@ Creates a separate test profile and logs. This is not a sandbox. Scion has
 the caller's Windows permissions. Do not use untrusted programs. Guest
 AppKit reports its window count and exits after a few seconds. A timeout or
 a clean exit alone does not count as a visible application.
+.PARAMETER ShortProfile
+Use a short temporary home for apps with Darwin local sockets in Library.
+Discard this temporary home at exit. Logs stay in OutDir.
+.PARAMETER SoftwareRendering
+Ask a trusted Electron application to use its own software rendering
+mode for this launch only. This does not change sandbox settings.
+.PARAMETER IsolateChildren
+Use a fresh copy with read/execute rights for a Windows low-privilege
+AppContainer. This covers Mach-O children only. The parent retains user
+permissions. Use only trusted offline inputs. Unrecognized policies fail.
 #>
 [CmdletBinding()]
 param(
@@ -15,19 +25,33 @@ param(
     [string[]] $File = @(),
     [string] $OutDir = "$PSScriptRoot\..\out\probes",
     [ValidateRange(5,300)][int] $TimeoutSeconds = 25,
-    [ValidateRange(0,299)][int] $WindowReportSeconds = 3
+    [ValidateRange(0,299)][int] $WindowReportSeconds = 3,
+    [switch] $IsolateChildren,
+    [switch] $ShortProfile,
+    [switch] $SoftwareRendering
 )
 $ErrorActionPreference = 'Stop'
 $hostPath = (Resolve-Path -LiteralPath $Scion).Path
 $bundle = Get-Item -LiteralPath $App
 if (!$bundle.PSIsContainer -or $bundle.Extension -ne '.app') { throw "Expected an extracted .app folder" }
 $run = [IO.Directory]::CreateDirectory((Join-Path $OutDir ([guid]::NewGuid().ToString('N')))).FullName
-$profileRoot = [IO.Directory]::CreateDirectory("$run\profile").FullName
+if ($IsolateChildren) {
+    $version = & $hostPath --version
+    if ($LASTEXITCODE -or $version -notmatch 'LPAC probe v1') {
+        throw 'This Scion host does not support isolated child probes'
+    }
+    $stage = & "$PSScriptRoot\stage-probe-container.ps1" -Run $run -HostPath $hostPath -App $bundle.FullName
+    $hostPath = $stage.HostPath
+    $bundle = Get-Item -LiteralPath $stage.App
+}
 # Windows AF_UNIX has a 108-byte pathname limit. Keep the temporary
 # pathname short even when the checkout is several directories deep.
-$tmp = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('scion-' + [IO.Path]::GetFileName($run).Substring(0,12)))).FullName
+$tmp = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('scion-' + [IO.Path]::GetFileName($run).Substring(0,12)))).FullName
+$profileRoot = if ($ShortProfile) { [IO.Directory]::CreateDirectory("$tmp\p").FullName }
+               else { [IO.Directory]::CreateDirectory("$run\profile").FullName }
 $start = [Diagnostics.ProcessStartInfo]::new($hostPath)
 $start.ArgumentList.Add($bundle.FullName)
+if ($SoftwareRendering) { $start.ArgumentList.Add('--disable-gpu') }
 foreach ($f in $File) { $start.ArgumentList.Add((Resolve-Path -LiteralPath $f).Path) }
 $start.WorkingDirectory = $run
 $start.UseShellExecute = $false
@@ -41,6 +65,7 @@ foreach ($key in 'HOME','USERPROFILE','LOCALAPPDATA','APPDATA') { $start.Environ
 foreach ($key in 'TMP','TEMP') { $start.Environment[$key] = $tmp }
 $start.Environment['SCION_TRACE'] = 'parent'
 $start.Environment['SCION_CHILD_DIAGNOSTICS'] = '1'
+if ($IsolateChildren) { $start.Environment['SCION_PROBE_CONTAINER_SID'] = $stage.Sid }
 if ($WindowReportSeconds -gt 0) {
     $start.Environment['SCION_TEST_GUI'] = $WindowReportSeconds.ToString()
 }
@@ -89,7 +114,38 @@ $report = [ordered]@{
     timed_out = $timedOut
     exit_code = $rc
     reported_visible_windows = $visible
-    window_test_passed = ($rc -eq 0 -and $visible -gt 0 -and !$timedOut)
+    modal_alerts = ([regex]::Matches($err,'\[scion\] modal alert style=')).Count
+    renderer_losses = ([regex]::Matches($err,'renderer process gone')).Count
+    rendezvous_failures = ([regex]::Matches($err,'No rendezvous client|Mach rendezvous failed')).Count
+    worker_policies = @([regex]::Matches($err,'\[scion:worker\] pid=(\d+) role=(\d+) Windows lockdown active job_ui=all') |
+        ForEach-Object { [ordered]@{ pid=[int]$_.Groups[1].Value; role=@('unknown','renderer','gpu','network')[[int]$_.Groups[2].Value] } })
+    require_isolated_children = [bool]$IsolateChildren
+    short_profile = [bool]$ShortProfile
+    software_rendering_requested = [bool]$SoftwareRendering
+    isolated_children = @([regex]::Matches($err,'\[scion\] verified LPAC child pid=(\d+)') |
+        ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object -Unique)
+    container_launch_errors = @([regex]::Matches($err,'\[scion\] LPAC launch failed error=(\d+)') |
+        ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object -Unique)
+    created_window_ids = @([regex]::Matches($err,'\[scion\] window created id=(\d+)') |
+        ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object -Unique)
+    shown_window_ids = @([regex]::Matches($err,'\[scion\] window visibility id=(\d+) shown=1') |
+        ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object -Unique)
+    first_visible_paints = @([regex]::Matches($err,'\[scion\] window painted id=(\d+) size=(\d+)x(\d+)') |
+        ForEach-Object { [ordered]@{ id=[int]$_.Groups[1].Value; width=[int]$_.Groups[2].Value; height=[int]$_.Groups[3].Value } })
+    child_roles = @([regex]::Matches($err,'\[scion\] child role pid=(\d+) type=([a-z-]+)') |
+        ForEach-Object { [ordered]@{ pid=[int]$_.Groups[1].Value; role=$_.Groups[2].Value } })
+    gpu_exit_reports = ([regex]::Matches($err,'GPU process exited unexpectedly')).Count
+    gpu_unusable = $err.Contains("GPU process isn't usable")
+    network_exit_reports = ([regex]::Matches($err,'Network service crashed')).Count
+    sandbox_init_failures = ([regex]::Matches($err,'(?:Failed to initialize sandbox\.)+')).Count
+    sandbox_policies = @([regex]::Matches($err,'\[scion:sandbox\] pid=(\d+) api=(\w+) type=(\w+) params=(-?\d+) bytes=(-?\d+) sha256=([a-f0-9]{64}|unavailable) errno=(\d+)') |
+        ForEach-Object { [ordered]@{
+            pid=[int]$_.Groups[1].Value; api=$_.Groups[2].Value; type=$_.Groups[3].Value
+            parameters=[int]$_.Groups[4].Value; bytes=[int]$_.Groups[5].Value
+            sha256=$_.Groups[6].Value; errno=[int]$_.Groups[7].Value
+        } })
+    window_test_passed = ($rc -eq 0 -and $visible -gt 0 -and !$timedOut -and
+        $err -notmatch 'renderer process gone|No rendezvous client|Mach rendezvous failed|modal alert style=|FATAL:|Failed to initialize sandbox|scion: guest exception')
     unresolved_import_count = $missing.Count
     import_scope = 'main process'
     spawned_children = @([regex]::Matches($err,'(?m)^\[scion\] posix_spawn (.+) -> ([1-9][0-9]*)\s*$') | ForEach-Object {
@@ -100,6 +156,8 @@ $report = [ordered]@{
     reached_missing_selectors = @([regex]::Matches($err,'[-+]\[[^\]\r\n]{1,256}\](?=: unrecognized selector)') |
         ForEach-Object { $_.Value } | Sort-Object -Unique)
     mach_send_errors = @([regex]::Matches($err,'mach_msg send[^()\r\n]*\(os/kern\) failure \((0x[0-9a-f]+)\)') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    mach_errors = @([regex]::Matches($err,'mach_msg[^()\r\n]*\(os/kern\) failure \((0x[0-9a-f]+)\)') |
         ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
     mach_receive_errors = @([regex]::Matches($err,'mach_msg receive[^()\r\n]*\(os/kern\) failure \((0x[0-9a-f]+)\)') |
         ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
