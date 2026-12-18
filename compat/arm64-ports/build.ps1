@@ -25,11 +25,15 @@ Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/dispatch.c",'-o',"$Out/dispatch
 Invoke-PortsTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionPorts.dylib','-o',$dylib,"$Out/ports.o",
                                 "$Out/dispatch.o",'-U','_scion_dispatch_original_create','-U','_scion_dispatch_original_cancel',
                                 '-U','_scion_child_watch_open','-U','_scion_child_watch_check','-U','_scion_child_watch_close',
+                                '-U','_scion_ipc_publish','-U','_scion_ipc_unpublish','-U','_scion_ipc_lookup',
+                                '-U','_scion_ipc_send','-U','_scion_ipc_receive','-U','_scion_ipc_close','-U','_scion_ipc_live',
                                 '-U','_scion_memory_deallocate','-U','_scion_memory_mod_refs',
                                 '-U','_scion_kqueue_generation','-U','_scion_pipe_readable',$system))
 if ($Test) {
     Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/test.c",'-o',"$Out/ports-test.o"))
     Invoke-PortsTool $ld ($lflags + @('-o',"$Out/ports-test","$Out/ports-test.o",$dylib,$system))
+    Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/parent-ipc-test.c",'-o',"$Out/parent-ipc-test.o"))
+    Invoke-PortsTool $ld ($lflags + @('-o',"$Out/parent-ipc-test","$Out/parent-ipc-test.o",$dylib,$system))
     if (Test-Path -LiteralPath "$PSScriptRoot/dispatch-test.c") {
         Invoke-PortsTool $cc ($cflags + @('-fblocks',"$PSScriptRoot/dispatch-test.c",'-o',"$Out/dispatch-test.o"))
         Invoke-PortsTool $ld ($lflags + @('-o',"$Out/dispatch-test","$Out/dispatch-test.o",$dylib,$system))

@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <pthread.h>
 
 enum { PAGE_BYTES = 16384, QUARTER = 4096, GRANULE = 65536 };
 #define FLAGS (MAP_PRIVATE | MAP_ANON)
@@ -170,6 +171,16 @@ static int check_placement(void) {
 
 int main(void) {
     CHECK(getpagesize() == PAGE_BYTES);
+    pthread_t self = pthread_self();
+    char *bottom = (char *)pthread_get_stackaddr_np(self) - pthread_get_stacksize_np(self);
+    CHECK(!((uintptr_t)bottom & (PAGE_BYTES-1)));
+    CHECK(mmap(bottom,PAGE_BYTES,RW,FLAGS|MAP_FIXED,-1,0) == bottom);
+    CHECK(!write_byte(bottom,0x5A) && read_byte(bottom) == 0x5A);
+    CHECK(!mprotect(bottom,PAGE_BYTES,PROT_NONE));
+    CHECK(read_byte(bottom) == -1);
+    CHECK(mmap(bottom+PAGE_BYTES,PAGE_BYTES,RW,FLAGS|MAP_FIXED,-1,0) == MAP_FAILED);
+    CHECK(mmap(bottom,PAGE_BYTES,RW,FLAGS|MAP_FIXED,-1,0) == bottom && read_byte(bottom) == 0);
+    CHECK(!mprotect(bottom,PAGE_BYTES,PROT_NONE));
     CHECK(!check_rounding());
     CHECK(!check_partial_unmap());
     CHECK(!check_placement());

@@ -59,8 +59,26 @@ static void receive(void *opaque, uint32_t root, uint32_t message, void *arg) {
 #endif
 }
 
+static void batteryChanged(void *counter) { ++*(int *)counter; }
 int main(int argc, char **argv) {
     @autoreleasepool {
+        int changes = 0;
+        CHECK(!IOPSNotificationCreateRunLoopSource(NULL, NULL));
+        CFRunLoopSourceRef battery = IOPSNotificationCreateRunLoopSource(batteryChanged, &changes);
+        CHECK(battery);
+        CFRunLoopAddSource(CFRunLoopGetCurrent(),battery,kCFRunLoopDefaultMode);
+        CFRunLoopSourceSignal(battery);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.1,1);
+        CHECK(changes == 1);
+        CFRunLoopSourceInvalidate(battery);
+        CHECK(!CFRunLoopSourceIsValid(battery));
+        CFRelease(battery);
+        IONotificationPortRef general = IONotificationPortCreate(0);
+        CHECK(general && IONotificationPortGetRunLoopSource(general));
+        IONotificationPortSetDispatchQueue(general,dispatch_get_main_queue());
+        IONotificationPortSetDispatchQueue(general,NULL);
+        IONotificationPortDestroy(general);
+        CHECK(!IONotificationPortGetRunLoopSource(general));
         State s = {.main=pthread_self(), .notifier=999, .port=(IONotificationPortRef)1};
         CHECK(!IORegisterForSystemPower(&s, &s.port, NULL, &s.notifier));
         CHECK(!s.port && !s.notifier && IODeregisterForSystemPower(&s.notifier));

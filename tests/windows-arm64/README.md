@@ -15,7 +15,7 @@ Copy-Item .\out\foundation-arm64\Foundation.dylib .\bin\win-arm64\lib\Foundation
 ```
 
 ```powershell
-# 14 command-line tests
+# Core command-line tests
 .\tests\windows-arm64\run.ps1 -NoGui
 
 # Add a private directory and bidirectional AF_UNIX socket test
@@ -27,7 +27,7 @@ Copy-Item .\out\foundation-arm64\Foundation.dylib .\bin\win-arm64\lib\Foundation
 # Add Mach memory and port tests with the current libScionPorts.dylib
 .\tests\windows-arm64\run.ps1 -NoGui -LocalSocket -Symlinks -MachMemory
 
-# Check 16 KiB pages, partial unmaps, protection, file and Mach mappings
+# Check 16 KiB pages, stack guards, shared files, partial unmaps and Mach mappings
 .\tests\windows-arm64\run.ps1 -NoGui -Pages
 
 # Full headless suite against a packaged host

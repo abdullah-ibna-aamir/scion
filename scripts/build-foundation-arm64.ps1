@@ -16,7 +16,7 @@ $lib = (Resolve-Path -LiteralPath "$GuestDir\lib").Path
 $out = (New-Item -ItemType Directory -Path $Output -Force).FullName
 $obj = (New-Item -ItemType Directory -Path "$out\obj" -Force).FullName
 # Keep the object order consistent with the shell glob in src/build.sh.
-$names = 'NSString','calendar','cf','coder','collections','constlit','eventkit','extra','json','kvo','more','plist','regex','runloop','swift','system','url','xpc'
+$names = 'NSString','appleevents','calendar','cf','coder','collections','constlit','eventkit','extra','json','kvo','more','plist','regex','runloop','swift','system','url','xpc'
 $framework = 'Foundation'
 $version = 'A'
 $libraries = @("$lib\libobjc.A.dylib", "$lib\libSystem.B.dylib")

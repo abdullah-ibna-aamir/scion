@@ -39,6 +39,7 @@ $start.Environment['PATH'] = "$env:windir\System32"
 foreach ($key in 'HOME','USERPROFILE','LOCALAPPDATA','APPDATA') { $start.Environment[$key] = $profileRoot }
 foreach ($key in 'TMP','TEMP') { $start.Environment[$key] = $tmp }
 $start.Environment['SCION_TRACE'] = 'parent'
+$start.Environment['SCION_CHILD_DIAGNOSTICS'] = '1'
 $start.Environment['SCION_TEST_GUI'] = '3'
 $start.Environment['SCION_ARCH'] = 'arm64'
 $start.RedirectStandardOutput = $true

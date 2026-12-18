@@ -2,6 +2,26 @@
  * on the guest side of the ARM64 ABI boundary. */
 #include <stdarg.h>
 extern int open(const char *, int, ...);
+extern int scion_fd_cloexec(int,int), *__error(void);
+int scion_cloexec(int fd,int flags) {
+    int result = scion_fd_cloexec(fd,flags);
+    if (result >= 0) return result;
+    *__error() = -result;
+    return -1;
+}
+// FIOCLEX and FIONCLEX have no trailing argument. Preserve all Darwin
+// variadic arguments for requests handled by the system library.
+__attribute__((naked)) int scion_ioctl(int fd, unsigned long request, ...) {
+    __asm__(
+        "mov w8, #0x6601\n"
+        "movk w8, #0x2000, lsl #16\n"
+        "sub w8, w1, w8\n"
+        "cmp w8, #1\n"
+        "b.ls 1f\n"
+        "b _scion_original_ioctl\n"
+        "1: eor w1, w8, #1\n"
+        "b _scion_cloexec\n");
+}
 extern int vdprintf(int, const char *, va_list);
 extern long write(int, const void *, unsigned long);
 extern void abort(void) __attribute__((noreturn));
