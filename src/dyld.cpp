@@ -221,6 +221,9 @@ static Image *load_rec(const std::string &requested, uint32_t cpu) {
     }
     return im;
 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+static std::vector<Image *> foundation_extras;
+#endif
 Image *load_all(const std::string &main_path) {
     std::vector<uint8_t> probe;
     /* SCION_ARCH=arm64 (or x86_64) picks that slice of a universal program instead of the native x86_64 one */
@@ -237,6 +240,26 @@ Image *load_all(const std::string &main_path) {
     uint32_t cpu = main->arm ? CPU_ARM64 : CPU_X86_64;
     g_libsys = load_rec(g_lib_dir + "/libSystem.B.dylib", cpu);
     if (!g_libsys) die("lib/libSystem.B.dylib is missing next to scion");
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    auto zone_path = g_lib_dir + "/libScionZones.dylib";
+    auto port_path = g_lib_dir + "/libScionPorts.dylib";
+    if (file_exists(port_path)) {
+        Image *ports = load_rec(port_path, cpu);
+        for (auto *symbol : {"_mach_port_allocate", "_mach_port_insert_right", "_mach_port_deallocate",
+                            "_mach_msg", "_mach_msg_send", "_mach_msg_destroy", "_mach_msg_overwrite", "_mach_msg_receive",
+                            "_semaphore_create", "_semaphore_destroy", "_semaphore_signal", "_semaphore_wait"}) {
+            if (!ports->syms.count(symbol)) die("incompatible libScionPorts");
+            g_libsys->syms[symbol] = ports->syms.at(symbol);
+        }
+    }
+    if (file_exists(zone_path)) {
+        Image *zones = load_rec(zone_path, cpu);
+        for (auto *symbol : {"_malloc_default_zone", "_malloc_zone_from_ptr", "_scion_zone_size", "_scion_zone_owner"}) {
+            if (!zones->syms.count(symbol)) die("incompatible libScionZones");
+            g_libsys->syms[symbol] = zones->syms.at(symbol);
+        }
+    }
+#endif
     for (size_t k = 0; k < main->dep_names.size(); k++) {
         std::string f = locate(main->dep_names[k], main);
         Image *d = f.empty() ? nullptr : load_rec(f, cpu);
@@ -264,6 +287,30 @@ Image *load_all(const std::string &main_path) {
             main->deps.push_back(d); main->dep_weak.push_back(false); main->dep_reexport.push_back(false);
         }
     }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    // The constant literal @{} uses a global object in newer SDKs.
+    // Its layout is fixed by NSConstantDictionary in foundation/constlit.m.
+    if (Image *foundation = find_image("/Foundation.dylib")) {
+        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib"}) {
+            auto path = g_lib_dir + "/" + name;
+            if (!file_exists(path)) continue;
+            Image *extra = load_rec(path, cpu);
+            foundation_extras.push_back(extra);
+            // Prefer the guest CF implementations over the libSystem
+            // placeholders intended for Go command-line tools.
+            for (auto &[sym, value] : extra->syms) {
+                if (!sym.rfind("_CF", 0)) foundation->syms.try_emplace(sym, value);
+                if (!sym.rfind("_notify_", 0)) g_libsys->syms[sym] = value;
+            }
+        }
+        static uint64_t empty_dict[5]{};
+        auto cls = foundation->syms.find("_OBJC_CLASS_$_NSConstantDictionary");
+        if (cls != foundation->syms.end()) {
+            empty_dict[0] = cls->second;
+            foundation->syms.try_emplace("___NSDictionary0__struct", (uint64_t)empty_dict);
+        }
+    }
+#endif
     return main;
 }
 
@@ -406,6 +453,9 @@ void init_all(Image *main, uint64_t *args4) {
     Image *objc = find_image("libobjc.A.dylib");
     g_objc_hook = objc ? find_export(objc, "__scion_objc_image") : 0;
     memcpy(g_args4, args4, sizeof g_args4);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    for (Image *extra : foundation_extras) init_rec(extra, g_args4, g_objc_hook);
+#endif
     init_rec(main, g_args4, g_objc_hook);
 }
 void init_image(Image *im) {

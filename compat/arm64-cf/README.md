@@ -1,0 +1,25 @@
+# ARM64 guest CoreFoundation supplement
+
+This Objective-C library extends Scion's existing Foundation classes. The host registers it on launches that load Foundation. Its selectors and classes must be registered before the application starts using them.
+
+## Build and test
+
+Use the Windows ARM64 LLVM toolchain, including the Darwin linker driver. Scion's Foundation.dylib, libobjc.A.dylib and libSystem.B.dylib must be present in the guest lib directory.
+
+~~~powershell
+.\compat\arm64-cf\build.ps1 -LlvmBin $llvmBin -GuestLib .\bin\lib -Out .\out\cf -Test
+Copy-Item .\out\cf\libScionCF.dylib .\bin\lib\
+.\bin\scion.exe .\out\cf\cf-test
+~~~
+
+The fixture exercises UTF-16 indexing, multibyte conversion, numeric precision, data and collection callbacks, UUID constants, locale objects, the main bundle and notification dispatch.
+
+## Scope
+
+- Strings use NSString indexing. Byte conversion supports UTF-8, UTF-16, UTF-32, ASCII and Latin-1. Searching uses Scion's case-insensitive, backwards and anchored search flags. Cluster boundaries inherit its Unicode support.
+- Numeric conversion covers conventional signed Darwin LP64 integer and floating-point CFNumber types. Out-of-range conversions can lose information and report failure.
+- The Data and String NoCopy variants take private copies. Scion's guest library currently uses the same value for the null and default deallocators. The supplement leaves the original storage untouched, so callers expecting automatic deallocation may retain memory.
+- Arrays, dictionaries and sets require objects compatible with Foundation. Custom allocator and collection callback policies remain unsupported.
+- Core Foundation local notifications share NSNotificationCenter.defaultCenter. Callbacks run synchronously and can unregister while handling a notification. The sender is an opaque identity. Distributed delivery and suspension policies for this center are unsupported.
+- The separate [Darwin notify API](https://raw.githubusercontent.com/apple-oss-distributions/Libnotify/main/notify.h) supports process-local registrations, polling, named posts, shared 64-bit state and asynchronous delivery on the selected guest queue. Nested suspensions coalesce pending posts. Cancellation suppresses queued deliveries and allows an executing handler to finish. State expires after the last registration is removed. No system events or cross-process posts arrive. File descriptor, Mach port and signal registrations report an unavailable notification server.
+- Bundle, date, locale, property-list and UUID functions use existing guest Foundation behavior. No host access to credentials or platform services is added here.

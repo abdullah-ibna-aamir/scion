@@ -54,6 +54,7 @@ int main(void) {
     [u beginUndoGrouping]; [[u prepareWithInvocationTarget:c] setS:@"before"]; [u setActionName:@"Typing"]; [u endUndoGrouping];
     CHECK([u canUndo]); CHECK([[u undoMenuItemTitle] isEqualToString:@"Undo Typing"]);
     [u undo]; CHECK([c.s isEqualToString:@"before"]);
+    CHECK([[u undoMenuItemTitle] isEqualToString:@"Undo"]);
     NSSortDescriptor *sd = [NSSortDescriptor sortDescriptorWithKey:@"length" ascending:NO];
     NSArray *o = [@[@"a", @"ccc", @"bb"] sortedArrayUsingDescriptors:@[sd]];
     CHECK([o[0] isEqualToString:@"ccc"] && [o[2] isEqualToString:@"a"]);
