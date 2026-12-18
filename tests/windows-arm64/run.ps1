@@ -196,6 +196,9 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
+    New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
+    New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
+    New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
 }
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
@@ -227,6 +230,9 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
+    Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
+    Invoke-GuestTest eventpump 'EVENT PUMP OK'
+    Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
 }
 if ($HexFiend) {
     [IO.File]::WriteAllBytes("$run\sample.bin",[byte[]](0..255))
