@@ -10,11 +10,17 @@
 @end
 extern void mw_workspace_test_dry(void);
 extern int mw_workspace_test_last(char *, int);
+extern int LSSetDefaultHandlerForURLScheme(const void *, const void *);
+extern int LSRegisterURL(const void *, unsigned char);
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 int main(void) {
     @autoreleasepool {
         mw_workspace_test_dry();
+        CHECK(LSSetDefaultHandlerForURLScheme(NULL, NULL) == -50);
+        CHECK(LSSetDefaultHandlerForURLScheme(@"scion-test", @"org.example.Test") == -54);
+        CHECK(LSRegisterURL(NULL, 0) == -50);
+        CHECK(LSRegisterURL((__bridge const void *)[NSURL fileURLWithPath:@"/tmp/Test.app"], 1) == -4);
         NSWorkspace *ws = NSWorkspace.sharedWorkspace;
         char opened[16];
         CHECK(!mw_workspace_test_last(opened, sizeof opened));

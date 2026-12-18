@@ -3,6 +3,154 @@
  * NSUserDefaultsController and NSController, a WebView that shows nothing, segmented controls from nibs, and the
  * pasteboard, workspace and binding constants. */
 #import "internal.h"
+#include <unistd.h>
+
+/* No platform authenticator is attached to this guest. Never present
+ * authentication UI or accept credentials on an unsupported host. */
+NSString *const LAErrorDomain = @"com.apple.LocalAuthentication";
+@interface LAContext : NSObject
+@property(copy) NSString *localizedReason, *localizedFallbackTitle, *localizedCancelTitle;
+@property BOOL interactionNotAllowed;
+@property NSTimeInterval touchIDAuthenticationAllowableReuseDuration;
+@end
+@implementation LAContext { BOOL _invalid; }
+- (void)invalidate { _invalid = YES; }
+- (NSInteger)biometryType { return 0; }
+- (NSData *)evaluatedPolicyDomainState { return nil; }
+- (BOOL)isCredentialSet:(NSInteger)type { return NO; }
+- (BOOL)setCredential:(NSData *)data type:(NSInteger)type { return NO; }
+- (BOOL)canEvaluatePolicy:(NSInteger)policy error:(NSError **)error {
+    NSInteger code = _invalid ? -10 : policy == 1 ? -6 : -1004;
+    if (error) *error = [NSError errorWithDomain:LAErrorDomain code:code userInfo:@{
+        NSLocalizedDescriptionKey: _invalid ? @"Invalidated authentication context" :
+        @"Local authentication is unavailable on this host."}];
+    return NO;
+}
+- (void)evaluatePolicy:(NSInteger)policy localizedReason:(NSString *)reason reply:(void (^)(BOOL,NSError *))reply {
+    NSError *error = nil;
+    [self canEvaluatePolicy:policy error:&error];
+    if (reply) reply(NO,error);
+}
+- (void)dealloc {
+    [_localizedReason release]; [_localizedCancelTitle release]; [_localizedFallbackTitle release];
+    [super dealloc];
+}
+@end
+
+// AppKit's in-process accessibility tree. Keep parent links weak to avoid
+// retaining an owning window through its children.
+@interface NSAccessibilityElement : NSObject
+@property(copy) NSString *accessibilityRole, *accessibilitySubrole, *accessibilityLabel, *accessibilityIdentifier;
+@property(retain) id accessibilityValue;
+@property NSRect accessibilityFrame, accessibilityFrameInParentSpace;
+@property(copy) NSArray *accessibilityChildren;
+@property(getter=isAccessibilityElement) BOOL accessibilityElement;
+@property(getter=isAccessibilityEnabled) BOOL accessibilityEnabled;
+@property(getter=isAccessibilityFocused) BOOL accessibilityFocused;
+- (id)accessibilityParent;
+- (void)setAccessibilityParent:(id)parent;
+@end
+@implementation NSAccessibilityElement { NSMapTable *_links; }
+- (id)init {
+    if ((self = [super init])) {
+        _accessibilityElement = _accessibilityEnabled = YES;
+        _links = [[NSMapTable strongToWeakObjectsMapTable] retain];
+    }
+    return self;
+}
++ (instancetype)accessibilityElementWithRole:(NSString *)role frame:(NSRect)frame
+                                      label:(NSString *)label parent:(id)parent {
+    NSAccessibilityElement *element = [[[self alloc] init] autorelease];
+    element.accessibilityRole = role;
+    element.accessibilityFrame = frame;
+    element.accessibilityLabel = label;
+    [element setAccessibilityParent:parent];
+    return element;
+}
+- (id)accessibilityParent { return [_links objectForKey:@"parent"]; }
+- (void)setAccessibilityParent:(id)parent { [_links setObject:parent forKey:@"parent"]; }
+- (void)accessibilityAddChildElement:(id)child {
+    if (!child || child == self || [_accessibilityChildren containsObject:child]) return;
+    self.accessibilityChildren = _accessibilityChildren ? [_accessibilityChildren arrayByAddingObject:child] : @[child];
+    if ([child respondsToSelector:@selector(setAccessibilityParent:)]) [child setAccessibilityParent:self];
+}
+- (BOOL)accessibilityIsIgnored { return !self.isAccessibilityElement; }
+- (void)dealloc {
+    [_links release]; [_accessibilityChildren release]; [_accessibilityRole release];
+    [_accessibilitySubrole release]; [_accessibilityLabel release]; [_accessibilityIdentifier release];
+    [_accessibilityValue release]; [super dealloc];
+}
+@end
+id NSAccessibilityUnignoredAncestor(id element) {
+    for (unsigned depth=0; element && depth<128; ++depth) {
+        if (![element respondsToSelector:@selector(accessibilityIsIgnored)] || ![element accessibilityIsIgnored])
+            return element;
+        if (![element respondsToSelector:@selector(accessibilityParent)]) return nil;
+        element = [element accessibilityParent];
+    }
+    return nil;
+}
+NSString *const NSAccessibilityScrollAreaRole = @"AXScrollArea", *const NSAccessibilityEnabledAttribute = @"AXEnabled",
+    *const NSAccessibilityFocusedAttribute = @"AXFocused", *const NSAccessibilityRoleAttribute = @"AXRole",
+    *const NSAccessibilityPositionAttribute = @"AXPosition", *const NSAccessibilitySizeAttribute = @"AXSize",
+    *const NSAccessibilityChildrenAttribute = @"AXChildren", *const NSAccessibilityParentAttribute = @"AXParent",
+    *const NSAccessibilityIdentifierAttribute = @"AXIdentifier", *const NSAccessibilityHelpTagRole = @"AXHelpTag";
+
+// Local accessibility references have no authority outside this process.
+// Foreign tokens must never be treated as guest pointers or process handles.
+@interface NSAccessibilityRemoteUIElement : NSObject
+@end
+static NSMapTable *axObjects;
+static char axTokenKey;
+static BOOL axRemoteUI;
+@implementation NSAccessibilityRemoteUIElement { NSData *_token; int _presenter; NSMapTable *_parents; }
++ (void)setRemoteUIApp:(BOOL)value { @synchronized(self) { axRemoteUI = value; } }
++ (BOOL)isRemoteUIApp { @synchronized(self) { return axRemoteUI; } }
++ (void)registerRemoteUIProcessIdentifier:(int)pid {
+    // No cross-process accessibility broker is present.
+    (void)pid;
+}
++ (NSData *)remoteTokenForLocalUIElement:(id)element {
+    if (!element) return nil;
+    @synchronized([NSAccessibilityRemoteUIElement class]) {
+        NSData *token = objc_getAssociatedObject(element,&axTokenKey);
+        if (token) return token;
+        if (!axObjects) axObjects = [[NSMapTable strongToWeakObjectsMapTable] retain];
+        token = [[[NSUUID UUID] UUIDString] dataUsingEncoding:NSUTF8StringEncoding];
+        if (!token) return nil;
+        [axObjects setObject:element forKey:token];
+        objc_setAssociatedObject(element,&axTokenKey,token,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return token;
+    }
+}
+- (id)initWithRemoteToken:(NSData *)token {
+    if (!(self = [super init])) return nil;
+    @synchronized([NSAccessibilityRemoteUIElement class]) {
+        if (![token isKindOfClass:[NSData class]] || token.length != 36 || ![axObjects objectForKey:token]) {
+            [self release];
+            return nil;
+        }
+        _token = [token copy];
+        _parents = [[NSMapTable strongToWeakObjectsMapTable] retain];
+    }
+    return self;
+}
+- (int)processIdentifier { return getpid(); }
+- (void)setWindowUIElement:(id)item { [_parents setObject:item forKey:@"window"]; }
+- (id)windowUIElement { return [_parents objectForKey:@"window"]; }
+- (void)setTopLevelUIElement:(id)item { [_parents setObject:item forKey:@"top"]; }
+- (id)topLevelUIElement { return [_parents objectForKey:@"top"]; }
+- (id)accessibilityWindow { return self.windowUIElement; }
+- (id)accessibilityTopLevelUIElement { return self.topLevelUIElement ?: self.windowUIElement; }
+- (void)accessibilitySetPresenterProcessIdentifier:(int)pid { _presenter = pid; }
+- (id)forwardingTargetForSelector:(SEL)selector {
+    @synchronized([NSAccessibilityRemoteUIElement class]) {
+        id target = [axObjects objectForKey:_token];
+        return [target respondsToSelector:selector] ? target : nil;
+    }
+}
+- (void)dealloc { [_parents release]; [_token release]; [super dealloc]; }
+@end
 
 /* Browser-side registration only. No AuthenticationServices requests
  * originate on this host. No tokens, login or external URL activation. */

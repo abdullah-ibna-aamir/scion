@@ -205,7 +205,8 @@ if (!$NoGui) {
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
     New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
     New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
-    New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit
+    New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit -Extra @('-U','_LSSetDefaultHandlerForURLScheme','-U','_LSRegisterURL')
+    New-Guest images "$PSScriptRoot\images.m" -Kind AppKit -Extra @("$lib\Metal.dylib")
 }
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
@@ -244,6 +245,7 @@ if (!$NoGui) {
     Invoke-GuestTest eventpump 'EVENT PUMP OK'
     Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
     Invoke-GuestTest workspace 'WORKSPACE OK'
+    Invoke-GuestTest images 'IMAGES OK'
 }
 if ($HexFiend) {
     [IO.File]::WriteAllBytes("$run\sample.bin",[byte[]](0..255))

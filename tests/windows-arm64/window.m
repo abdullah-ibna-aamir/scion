@@ -6,6 +6,18 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
+@interface NSView (TouchTypesTest)
+@property NSUInteger allowedTouchTypes;
+@end
+@interface LAContext : NSObject
+- (BOOL)canEvaluatePolicy:(NSInteger)policy error:(NSError **)error;
+- (void)invalidate;
+@end
+@interface NSAccessibilityElement : NSObject
+@property BOOL accessibilityElement;
++ (instancetype)accessibilityElementWithRole:(NSString *)role frame:(NSRect)frame label:(NSString *)label parent:(id)parent;
+@end
+extern id NSAccessibilityUnignoredAncestor(id element);
 
 /* Private interfaces implemented by Scion for guest AppKit clients. */
 @interface _NSServiceEntry : NSObject
@@ -119,7 +131,28 @@ int main(int argc, char **argv) {
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
         window.title = @"Scion AppKit test";
+        NSButton *close = [window standardWindowButton:NSWindowCloseButton];
+        NSButton *mini = [window standardWindowButton:NSWindowMiniaturizeButton];
+        NSButton *zoom = [window standardWindowButton:NSWindowZoomButton];
+        CHECK(close && mini && zoom && close.window == window && zoom.superview == close.superview);
+        CHECK(close == [window standardWindowButton:NSWindowCloseButton]);
+        CHECK(close.target == window && close.action == @selector(performClose:));
+        CHECK(close.enabled && !mini.enabled && !zoom.enabled);
         PaintView *view = [[PaintView alloc] initWithFrame:NSMakeRect(0,0,340,110)];
+        view.allowedTouchTypes = 3;
+        CHECK(view.allowedTouchTypes == 3 && view.acceptsTouchEvents);
+        view.allowedTouchTypes = 0;
+        CHECK(!view.acceptsTouchEvents);
+        NSAccessibilityElement *ax = [NSAccessibilityElement accessibilityElementWithRole:@"AXGroup"
+            frame:view.frame label:@"Test" parent:view];
+        CHECK(NSAccessibilityUnignoredAncestor(ax) == ax);
+        ax.accessibilityElement = NO;
+        CHECK(NSAccessibilityUnignoredAncestor(ax) == view);
+        LAContext *local = [LAContext new];
+        NSError *error = nil;
+        CHECK(![local canEvaluatePolicy:1 error:&error] && error.code == -6);
+        [local invalidate];
+        CHECK(![local canEvaluatePolicy:1 error:&error] && error.code == -10);
         window.contentView = view;
         [window makeKeyAndOrderFront:nil];
         [NSTimer scheduledTimerWithTimeInterval:argc > 1 ? 12.0 : 1.5
