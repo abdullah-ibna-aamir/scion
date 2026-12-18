@@ -455,6 +455,65 @@ static int expect_notice(mach_port_t port, int id, uint32_t value) {
     return 0;
 }
 
+static int test_local_replies(void) {
+    mach_port_t task = mach_task_self(), dest, reply, old, notify;
+    mach_port_urefs_t refs;
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_RECEIVE,&dest));
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_RECEIVE,&reply));
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_RECEIVE,&notify));
+    const unsigned make = MACH_MSG_TYPE_MAKE_SEND;
+    const unsigned once = MACH_MSG_TYPE_MAKE_SEND_ONCE;
+    mach_msg_header_t req = {.msgh_bits=MACH_MSGH_BITS(make,make),.msgh_remote_port=dest,
+                             .msgh_local_port=reply,.msgh_id=42,.msgh_size=sizeof(req)};
+    struct { mach_msg_header_t h; mach_msg_trailer_t trailer; } buf = {0};
+    int receive = MACH_RCV_MSG|MACH_RCV_TIMEOUT;
+    CHECK(!mach_msg_send(&req));
+    CHECK(!mach_port_get_refs(task,reply,MACH_PORT_RIGHT_SEND,&refs) && !refs);
+    CHECK(mach_msg(&buf.h,receive|MACH_RCV_LARGE,0,sizeof(buf.h),dest,0,0)==MACH_RCV_TOO_LARGE);
+    CHECK(!mach_port_get_refs(task,reply,MACH_PORT_RIGHT_SEND,&refs) && !refs);
+    CHECK(!mach_msg(&buf.h,receive,0,sizeof buf,dest,0,0));
+    CHECK(buf.h.msgh_remote_port==reply && buf.h.msgh_local_port==dest && buf.h.msgh_id==42);
+    CHECK(MACH_MSGH_BITS_REMOTE(buf.h.msgh_bits)==MACH_MSG_TYPE_PORT_SEND);
+    CHECK(!mach_port_get_refs(task,reply,MACH_PORT_RIGHT_SEND,&refs) && refs==1);
+    CHECK(!signal_port(buf.h.msgh_remote_port,43,0));
+    CHECK(!mach_msg(&buf.h,receive,0,sizeof buf,reply,0,0) && buf.h.msgh_id==43);
+    req.msgh_bits=MACH_MSGH_BITS(make,MACH_MSG_TYPE_COPY_SEND);
+    CHECK(!mach_msg_send(&req));
+    CHECK(!mach_msg(&buf.h,receive,0,sizeof buf,dest,0,0));
+    CHECK(!mach_port_get_refs(task,reply,MACH_PORT_RIGHT_SEND,&refs) && refs==2);
+    mach_msg_destroy(&buf.h);
+    CHECK(!mach_port_get_refs(task,reply,MACH_PORT_RIGHT_SEND,&refs) && refs==1);
+    CHECK(!mach_port_request_notification(task,reply,MACH_NOTIFY_NO_SENDERS,1,notify,once,&old));
+    req.msgh_bits=MACH_MSGH_BITS(make,MACH_MSG_TYPE_MOVE_SEND);
+    CHECK(!mach_msg_send(&req));
+    CHECK(!mach_port_get_refs(task,reply,MACH_PORT_RIGHT_SEND,&refs) && !refs);
+    CHECK(!expect_notice(notify,0,0));
+    CHECK(mach_msg_send(&req)==MACH_SEND_INVALID_REPLY);
+    CHECK(mach_msg(&buf.h,receive,0,sizeof buf.h,dest,0,0)==MACH_RCV_TOO_LARGE);
+    CHECK(!expect_notice(notify,MACH_NOTIFY_NO_SENDERS,1));
+    req.msgh_bits=MACH_MSGH_BITS(make,once);
+    CHECK(!mach_msg_send(&req));
+    CHECK(!mach_msg(&buf.h,receive,0,sizeof buf,dest,0,0));
+    CHECK(MACH_MSGH_BITS_REMOTE(buf.h.msgh_bits)==MACH_MSG_TYPE_PORT_SEND_ONCE);
+    mach_msg_header_t response = {.msgh_size=sizeof response,.msgh_id=44,
+        .msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE,0),.msgh_remote_port=buf.h.msgh_remote_port};
+    CHECK(!mach_msg_send(&response));
+    CHECK(mach_msg_send(&response)==MACH_SEND_INVALID_RIGHT);
+    CHECK(!mach_msg(&buf.h,receive,0,sizeof buf,reply,0,0) && buf.h.msgh_id==44);
+    CHECK(!mach_msg_send(&req));
+    CHECK(!mach_port_destroy(task,dest));
+    CHECK(!expect_notice(reply,MACH_NOTIFY_SEND_ONCE,0));
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_RECEIVE,&dest));
+    req.msgh_remote_port=dest;
+    CHECK(!mach_msg_send(&req));
+    CHECK(!mach_port_destroy(task,reply));
+    CHECK(!mach_msg(&buf.h,receive,0,sizeof buf,dest,0,0) && buf.h.msgh_remote_port==MACH_PORT_DEAD);
+    CHECK(!mach_port_destroy(task,dest));
+    CHECK(!mach_port_destroy(task,notify));
+    puts("LOCAL REPLIES OK: make, copy, move, one-shot, short buffer, dead receiver");
+    return 0;
+}
+
 static int test_notifications(void) {
     mach_port_t task = mach_task_self(), watched, sink, old;
     mach_port_options_t options = {.flags=MPO_INSERT_SEND_RIGHT|MPO_QLIMIT, .mpl.mpl_qlimit=1};
@@ -529,6 +588,7 @@ static int test_notifications(void) {
 
 int main(void) {
     CHECK(!test_notifications());
+    CHECK(!test_local_replies());
     CHECK(!check_pump());
     CHECK(!check_kqueue_aliases());
     CHECK(!check_pipe_pump());
