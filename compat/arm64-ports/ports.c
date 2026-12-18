@@ -21,6 +21,8 @@ enum { COUNT = SCION_PORT_SLOTS, MAX_REFS = 65535, MAX_MESSAGE = 1024*1024, MAX_
 typedef struct Message {
     struct Message *next;
     uint64_t reply;
+    struct Message *localOnce;
+    mach_port_name_t localReply;
     mach_msg_size_t size;
     uint8_t data[];
 } Message;
@@ -41,7 +43,7 @@ typedef struct {
     ScionPortEvent wake, dispatchWake;
     unsigned registrations;
     Message *death, *noSenders, *once;
-    unsigned reservations;
+    unsigned reservations, inFlight;
     unsigned published, holdsGrant;
     uint64_t remote, awaiting;
     Message *pending;
@@ -68,7 +70,8 @@ extern int scion_memory_mod_refs(unsigned, unsigned, unsigned, int) __attribute_
 static int memory_entry(mach_port_name_t name) { return (name >> 28) == 6; }
 
 #define CHECK_TASK() do { if (task != mach_task_self()) return KERN_INVALID_TASK; } while (0)
-#define RETURN(code) do { kern_return_t rc_ = (code); pthread_mutex_unlock(&lock); return rc_; } while (0)
+static void unlock_notify(void);
+#define RETURN(code) do { kern_return_t rc_ = (code); unlock_notify(); return rc_; } while (0)
 #define LOOKUP() \
     CHECK_TASK(); \
     pthread_mutex_lock(&lock); \
@@ -169,9 +172,14 @@ kern_return_t mach_port_get_refs(ipc_space_t task, mach_port_name_t name, mach_p
     RETURN(KERN_SUCCESS);
 }
 
+#include "memory-messages.inc"
+static void discard_local_reply(Message *);
 static void dequeue(Port *p) {
     Message *m = p->head;
     if (m->reply) abandon_remote_reply(m->reply);
+    if (m->localReply) discard_local_reply(m);
+    mach_msg_header_t *copy = (void *)m->data;
+    if (MACH_MSGH_BITS_IS_COMPLEX(copy->msgh_bits)) memory_message(copy,m->size,MEMORY_DISCARD);
     if (!(p->head = m->next)) p->tail = NULL;
     p->queued--;
     p->sequence++;
@@ -180,6 +188,7 @@ static void dequeue(Port *p) {
 }
 
 #include "notifications.inc"
+#include "local-replies.inc"
 
 /* Removing the receiver turns outstanding send references into dead names. */
 static void remove_receive(Port *p) {
@@ -373,7 +382,7 @@ kern_return_t mach_port_get_attributes(ipc_space_read_t task, mach_port_name_t n
         if (*count < MACH_PORT_RECEIVE_STATUS_COUNT) RETURN(KERN_INVALID_ARGUMENT);
         mach_port_status_t status = {.mps_qlimit = p->qlimit, .mps_mscount = p->makes,
                                      .mps_msgcount = p->queued, .mps_seqno = p->sequence,
-                                     .mps_pset = !!p->set, .mps_srights = !!p->refs,
+                                     .mps_pset = !!p->set, .mps_srights = !!(p->refs || p->inFlight),
                                      .mps_sorights = p->reservations, .mps_nsrequest = !!p->noSenders};
         if (p->flags & MPO_TEMPOWNER) status.mps_flags |= MACH_PORT_STATUS_FLAG_TEMPOWNER;
         if (p->flags & MPO_CONTEXT_AS_GUARD) status.mps_flags |= MACH_PORT_STATUS_FLAG_GUARDED;
@@ -560,7 +569,9 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     if (size < sizeof(*h) || size % 4) return MACH_SEND_MSG_TOO_SMALL;
     if (size > MAX_MESSAGE) return MACH_SEND_TOO_LARGE;
     mach_msg_type_name_t disp = MACH_MSGH_BITS_REMOTE(h->msgh_bits);
-    if (MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits)) return MACH_SEND_INVALID_TYPE;
+    int isComplex = !!MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits);
+    if (isComplex && (size < sizeof(mach_msg_base_t) || h->msgh_local_port ||
+                    MACH_MSGH_BITS_HAS_LOCAL(h->msgh_bits))) return MACH_SEND_INVALID_TYPE;
     if (h->msgh_voucher_port || MACH_MSGH_BITS_HAS_VOUCHER(h->msgh_bits)) return MACH_SEND_INVALID_VOUCHER;
     int move_once = disp == MACH_MSG_TYPE_MOVE_SEND_ONCE;
     int once = move_once || disp == MACH_MSG_TYPE_MAKE_SEND_ONCE;
@@ -571,10 +582,10 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     pthread_mutex_lock(&lock);
     Port *endpoint = lookup(dest);
     if (endpoint && endpoint->remote) {
+        if (isComplex) RETURN(MACH_SEND_INVALID_TYPE);
         int result = send_remote_locked(endpoint,h,size,disp,deadline);
         RETURN(result);
     }
-    if (h->msgh_local_port || MACH_MSGH_BITS_HAS_LOCAL(h->msgh_bits)) RETURN(MACH_SEND_INVALID_REPLY);
     Port *p, *right = NULL;
     for (;;) {
         p = lookup(dest);
@@ -598,6 +609,8 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     if (!m) RETURN(MACH_SEND_NO_BUFFER);
     m->next = NULL;
     m->reply = 0;
+    m->localOnce = NULL;
+    m->localReply = 0;
     m->size = size;
     memcpy(m->data, h, size);
     mach_msg_header_t *copy = (mach_msg_header_t *)m->data;
@@ -605,13 +618,20 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     copy->msgh_local_port = p->name;
     copy->msgh_remote_port = MACH_PORT_NULL;
     copy->msgh_bits = MACH_MSGH_BITS(0, once ? MACH_MSG_TYPE_PORT_SEND_ONCE : MACH_MSG_TYPE_PORT_SEND);
+    buffered += sizeof(*m) + size;
+    if (isComplex) copy->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+    int error = isComplex ? memory_message(copy,size,MEMORY_QUEUE) : queue_local_reply(m,h,p,disp);
+    if (error) {
+        buffered -= sizeof(*m) + size;
+        free(m);
+        RETURN(error);
+    }
     if (disp == MACH_MSG_TYPE_MOVE_SEND) --p->refs;
     if (disp == MACH_MSG_TYPE_MAKE_SEND) ++p->makes;
     if (right) {
         notify_locked(&right->once, 0, 0);
         *right = (Port){0};
     }
-    buffered += sizeof(*m) + size;
     Wake sent = enqueue_locked(p,m);
     Wake exhausted = once ? (Wake){0} : last_sender_locked(p);
     pthread_mutex_unlock(&lock);
@@ -654,7 +674,17 @@ static mach_msg_return_t deliver_locked(Port *p, mach_msg_header_t *h, mach_msg_
             ((mach_msg_header_t *)m->data)->msgh_remote_port = reply;
             m->reply = 0;
         }
+        if (m->localReply) {
+            int error = deliver_local_reply(m);
+            if (error) return error;
+        }
+        mach_msg_header_t *copy = (void *)m->data;
+        if (MACH_MSGH_BITS_IS_COMPLEX(copy->msgh_bits)) {
+            int error = memory_message(copy,m->size,MEMORY_DELIVER);
+            if (error) return error;
+        }
         memcpy(h, m->data, m->size);
+        copy->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX; /* transferred, not discarded */
         memcpy((uint8_t *)h + m->size, &trailer, ts);
     }
     dequeue(p);
@@ -681,7 +711,7 @@ static mach_msg_return_t receive_inline(mach_msg_header_t *h, mach_msg_size_t si
     mach_msg_return_t result = deliver_locked(p,h,size,opt,ts);
     ScionPortEvent rearm = (!result && p->head) ? p->dispatchWake : NULL;
     mach_port_name_t receiver = p->name;
-    pthread_mutex_unlock(&lock);
+    unlock_notify();
     if (rearm) rearm(receiver, 0);
     return result;
 }
@@ -714,9 +744,10 @@ mach_msg_return_t mach_msg_receive(mach_msg_header_t *h) {
     return h ? mach_msg(h, MACH_RCV_MSG, 0, h->msgh_size, h->msgh_local_port, 0, 0) : MACH_RCV_INVALID_DATA;
 }
 void mach_msg_destroy(mach_msg_header_t *h) {
-    /* A failed COPY_SEND never acquired a user reference here. Received
-     * inline messages carry no owned rights. Drop an unsent MOVE_SEND. */
-    if (h && !MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits) &&
+    /* Drop an unsent move or the reply right of a received message.
+     * A failed COPY_SEND never acquired a user reference here. */
+    if (h && MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits)) destroy_memory_descriptors(h);
+    if (h &&
         (MACH_MSGH_BITS_REMOTE(h->msgh_bits) == MACH_MSG_TYPE_MOVE_SEND ||
          MACH_MSGH_BITS_REMOTE(h->msgh_bits) == MACH_MSG_TYPE_MOVE_SEND_ONCE) && h->msgh_remote_port) {
         mach_port_deallocate(mach_task_self(), h->msgh_remote_port);

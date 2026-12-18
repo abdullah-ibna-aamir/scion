@@ -172,6 +172,7 @@ if ($Supplements) {
         @{ Name='zones';    Source='zones\test.c';           Libs=@('Zones');           Expected='PASS ARM64 malloc zones:'; Freestanding=$true }
         @{ Name='darwin';   Source='zones\darwin-test.c';    Libs=@('Zones');           Expected='DARWIN OK:'; Freestanding=$true }
         @{ Name='locks';    Source='zones\locks-test.c';     Libs=@('Zones');           Expected='LOCKS OK:' }
+        @{ Name='tls';      Source='tls\test.m';             Libs=@('TLS');             Expected='TLS OK:' }
         @{ Name='bundle';   Source='bundle\test.m';          Libs=@('Bundle');          Expected='PASS bundle'; Freestanding=$true }
         @{ Name='system_config'; Source='bundle\system-configuration-test.m'; Libs=@('Bundle','RunLoop'); Expected='(?s)PASS SystemConfiguration interface.*PASS SystemConfiguration local'; Freestanding=$true; Link=@('-U','_if_nametoindex') }
     )

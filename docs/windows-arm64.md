@@ -35,7 +35,9 @@ The result separates the imports missing at load time from those actually reache
 * The host uses a separate stack reservation allowance for the main guest guard. The zone registry owns over-aligned allocations and tracks their base pointers for resizing and release.
 * Shared file mappings use Windows section objects. The requested bytes must be within the file. Bounds and permissions remain in force after partial unmaps. Windows can restrict resizing a mapped file. Shared executable views and MS_INVALIDATE are unsupported.
 * Darwin file locks arbitrate between Scion processes in the same Windows user session. Native Windows programs do not participate. Keep each test profile private to the emulator.
-* [Child processes](../compat/arm64-spawn/README.md) receive explicit handle grants. [Mach messages](../compat/arm64-ports/README.md) support bounded inline communication between a parent and direct child. Complex descriptors, authenticated audit tokens and general Mach RPC remain unsupported.
+* [Child processes](../compat/arm64-spawn/README.md) receive explicit handle grants. [Mach messages](../compat/arm64-ports/README.md) can carry reply rights and memory entries within one process. Parent-child communication is limited to inline messages and a one-time reply. Cross-process descriptors, authenticated audit tokens and general Mach RPC remain unsupported.
+* The Secure Transport client uses Schannel over guest callbacks. The system validates the server certificate and name. Client certificates, manual trust overrides and custom cipher lists return errors. The automated fixture uses in-memory callbacks and needs no network.
+* The host leaves default URL associations unchanged. Registration requests return an error to the caller.
 
 ## Scope
 

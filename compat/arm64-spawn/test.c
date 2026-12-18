@@ -5,12 +5,13 @@
 #include <sys/socket.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); return __LINE__; } } while (0)
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 static int reap(pid_t pid) {
     int st = -1;
@@ -168,7 +169,7 @@ static int run_stream_exit(const char *exe, int reset) {
         CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,streams[i]));
         CHECK(!posix_spawn_file_actions_adddup2(&actions,streams[i][1],i));
     }
-    char *av[] = {(char *)exe,reset ? "abortive-stream":"normal-stream",NULL};
+    char *av[] = {(char *)exe,reset==2 ? "error-stream" : reset ? "abortive-stream":"normal-stream",NULL};
     pid_t pid;
     CHECK(!posix_spawn(&pid,exe,&actions,&attr,av,NULL));
     CHECK(!posix_spawn_file_actions_destroy(&actions));
@@ -178,7 +179,10 @@ static int run_stream_exit(const char *exe, int reset) {
         CHECK(!fcntl(streams[i][0],F_SETFL,O_NONBLOCK));
     }
     CHECK(write(streams[0][0],"xy",2)==2);
-    CHECK(!reap(pid));
+    if (reset == 2) {
+        int status = 0;
+        CHECK(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==134);
+    } else CHECK(!reap(pid));
     for (int i=0; i<3; ++i) {
         char bytes[8];
         int used=0, result=-1;
@@ -188,7 +192,7 @@ static int run_stream_exit(const char *exe, int reset) {
             if (result<0 && errno==EAGAIN) { usleep(1000); continue; }
             break;
         }
-        if (reset && i==2) CHECK(result==-1 && errno==ECONNRESET);
+        if (reset==1 && i==2) CHECK(result==-1 && errno==ECONNRESET);
         else {
             CHECK(result==0);
             if (i) CHECK(used==3 && !memcmp(bytes,i==1?"out":"err",3));
@@ -198,8 +202,102 @@ static int run_stream_exit(const char *exe, int reset) {
     }
     return 0;
 }
+static int term_byte(int fd) {
+    for (int i=0; i<1000; ++i) {
+        unsigned char value;
+        int n=(int)read(fd,&value,1);
+        if (n==1) return value;
+        if (!n) return -3; // EOF, distinct from a zero byte of a binary PID
+        if (errno!=EAGAIN) return -1;
+        usleep(2000);
+    }
+    return -2;
+}
+static int term_caught;
+static void term_simple(int sig) {
+    __atomic_store_n(&term_caught,sig,__ATOMIC_RELEASE);
+}
+static void term_action(int sig, siginfo_t *info, void *context) {
+    int valid = sig==SIGTERM && info && info->si_signo==sig && info->si_code==SI_USER &&
+                info->si_pid>0 && context;
+    __atomic_store_n(&term_caught,valid ? info->si_pid : -1,__ATOMIC_RELEASE);
+}
+static int term_child(const char *mode) {
+    int ignore = !strcmp(mode,"ignore") || !strcmp(mode,"kill");
+    int caught = !strcmp(mode,"catch");
+    int simple = !strcmp(mode,"simple");
+    struct sigaction action = {0};
+    if (ignore) action.sa_handler=SIG_IGN;
+    if (simple) action.sa_handler=term_simple;
+    if (caught) {
+        action.sa_sigaction=term_action;
+        action.sa_flags=SA_SIGINFO|SA_RESETHAND;
+    }
+    CHECK(!sigaction(SIGTERM,&action,NULL));
+    CHECK(!fcntl(1,F_SETFL,O_NONBLOCK));
+    CHECK(write(1,"rq",2)==2);
+    if (ignore) {
+        CHECK(term_byte(1)=='x');
+        CHECK(write(1,"i",1)==1);
+        return 0;
+    }
+    for (int i=0; i<1000; ++i) {
+        int sender=__atomic_exchange_n(&term_caught,0,__ATOMIC_ACQUIRE);
+        if (sender && simple) return sender==SIGTERM ? 0 : 42;
+        if (sender) CHECK(write(1,&sender,sizeof(sender))==sizeof(sender));
+        usleep(2000);
+    }
+    return 42; // fail if the receiver never sees the default action
+}
+static int run_term(const char *exe,const char *mode) {
+    int stream[2], status=-1;
+    CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,stream));
+    posix_spawn_file_actions_t actions;
+    CHECK(!posix_spawn_file_actions_init(&actions));
+    CHECK(!posix_spawn_file_actions_adddup2(&actions,stream[1],1));
+    pid_t pid;
+    char *args[]={(char *)exe,"term",(char *)mode,NULL};
+    CHECK(!posix_spawn(&pid,exe,&actions,NULL,args,NULL));
+    CHECK(!posix_spawn_file_actions_destroy(&actions));
+    CHECK(!close(stream[1]) && !fcntl(stream[0],F_SETFL,O_NONBLOCK));
+    CHECK(term_byte(stream[0])=='r');
+    int forced=!strcmp(mode,"kill"), ignore=!strcmp(mode,"ignore");
+    CHECK(!kill(pid,forced ? SIGKILL : SIGTERM));
+    if (ignore) {
+        usleep(30000);
+        CHECK(!waitpid(pid,&status,WNOHANG));
+        CHECK(write(stream[0],"x",1)==1);
+    } else if (!strcmp(mode,"catch")) {
+        CHECK(term_byte(stream[0])=='q');
+        int sender=0;
+        for (size_t i=0; i<sizeof(sender); ++i) {
+            int c=term_byte(stream[0]);
+            CHECK(c>=0);
+            ((unsigned char *)&sender)[i]=(unsigned char)c;
+        }
+        CHECK(sender==getpid());
+        CHECK(!kill(pid,SIGTERM)); // SA_RESETHAND restored the default
+    }
+    int done=0;
+    for (int i=0; i<1000 && !done; ++i) {
+        done=waitpid(pid,&status,WNOHANG);
+        if (!done) usleep(2000);
+    }
+    CHECK(done==pid);
+    if (ignore || !strcmp(mode,"simple")) CHECK(WIFEXITED(status) && WEXITSTATUS(status)==0);
+    else CHECK(WIFSIGNALED(status) && WTERMSIG(status)==(forced ? SIGKILL : SIGTERM));
+    if (!forced) {
+        if (strcmp(mode,"catch")) CHECK(term_byte(stream[0])=='q');
+        if (ignore) CHECK(term_byte(stream[0])=='i');
+        CHECK(term_byte(stream[0])==-3);
+    }
+    CHECK(!close(stream[0]));
+    return 0;
+}
 int main(int argc, char **argv) {
+    if (argc==3 && !strcmp(argv[1],"term")) return term_child(argv[2]);
     if (argc==2 && !strcmp(argv[1],"normal-stream")) return stream_child(0);
+    if (argc==2 && !strcmp(argv[1],"error-stream")) return stream_child(0) ? 1 : 134;
     if (argc==2 && !strcmp(argv[1],"abortive-stream")) return stream_child(1);
     if (argc==3 && !strcmp(argv[1],"pair")) return pair_child(argv[2]);
     if (argc >= 2 && (!strcmp(argv[1],"guest") || !strcmp(argv[1],"empty")))
@@ -215,6 +313,13 @@ int main(int argc, char **argv) {
     CHECK(!run_pairs(argv[0]));
     CHECK(!run_stream_exit(argv[0],0));
     CHECK(!run_stream_exit(argv[0],1));
+    CHECK(!run_stream_exit(argv[0],2));
     puts("STREAM EXIT OK: queued stdout and stderr, aliases, EOF and explicit reset");
+    CHECK(!run_term(argv[0],"default"));
+    CHECK(!run_term(argv[0],"ignore"));
+    CHECK(!run_term(argv[0],"simple"));
+    CHECK(!run_term(argv[0],"catch"));
+    CHECK(!run_term(argv[0],"kill"));
+    puts("SIGTERM OK: clean EOF, ignore, sender PID, handler reset and SIGKILL");
     return 0;
 }
