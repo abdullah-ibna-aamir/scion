@@ -330,6 +330,12 @@ FORWARD(magnifyWithEvent) FORWARD(rotateWithEvent) FORWARD(swipeWithEvent) FORWA
 @end
 
 /* ======================================================================= NSApplication */
+@interface NSRunLoop (MWEventWait)
+- (NSString *)_mwEnterEventMode:(NSString *)mode;
+- (void)_mwLeaveEventMode:(NSString *)old;
+- (void)_mwBeforeWait;
+- (void)_mwAfterWait;
+@end
 @interface NSApplication () { BOOL _launched, _active, _hidden, _stop, _running; NSApplicationActivationPolicy _policy; NSEvent *_current; NSInteger _modal; } @end
 @implementation NSApplication
 + (NSApplication *)sharedApplication {
@@ -437,22 +443,31 @@ FORWARD(magnifyWithEvent) FORWARD(rotateWithEvent) FORWARD(swipeWithEvent) FORWA
     NSTimeInterval deadline = until ? [until timeIntervalSinceReferenceDate] : 0;
     NSRunLoop *rl = [NSRunLoop currentRunLoop];
     g_collect++;
+    /* Older standalone Foundation builds only support the one-pass hook. */
+    BOOL observe = [rl respondsToSelector:@selector(_mwEnterEventMode:)];
+    NSString *previous = observe ? [rl _mwEnterEventMode:mode] : nil;
     NSEvent *found = nil;
     for (;;) {
         /* a pool per pass: with no input the loop can run timers and redraw windows for hours before returning
          * (each redraw autoreleases its bitmap context: 2 MB for a 960x540 window) */
         void *pool = objc_autoreleasePoolPush();
-        [rl _passInMode:mode]; /* timers of this mode, the main queue and (through the pump hook) window events */
+        if (observe) [rl _pass]; else [rl _passInMode:mode];
         for (NSEvent *e in g_queue)
             if (mask & NSEventMaskFromType([e type])) { found = [e retain]; if (dq) [g_queue removeObjectIdenticalTo:e]; break; }
         NSTimeInterval t = [NSDate timeIntervalSinceReferenceDate];
         if (found || t >= deadline || _stop) { objc_autoreleasePoolPop(pool); break; }
         NSTimeInterval wait = fmin(deadline, [rl _nextTimerInMode:mode]) - t;
         if (wait > 0.05) wait = 0.05;  /* ponytail: wake at least every 50 ms (sources the wake hook does not cover) */
-        MwEvent h;
-        if (wait > 0 && ui(UI_NEXT_EVENT, U(&h), (uint64_t)(wait * 1e9), 0, 0, 0) == 1) { handle(&h); }
+        if (wait > 0) {
+            MwEvent h;
+            if (observe) [rl _mwBeforeWait];
+            BOOL received = !_stop && ui(UI_NEXT_EVENT, U(&h), (uint64_t)(wait * 1e9), 0, 0, 0) == 1;
+            if (observe) [rl _mwAfterWait];
+            if (received) handle(&h);
+        }
         objc_autoreleasePoolPop(pool);
     }
+    if (observe) [rl _mwLeaveEventMode:previous];
     [found autorelease];
     g_collect--;
     if (found && dq) { [_current release]; _current = [found retain]; }

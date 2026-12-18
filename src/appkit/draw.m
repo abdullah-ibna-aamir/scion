@@ -995,9 +995,68 @@ NSString *const NSImageCompressionFactor = @"NSImageCompressionFactor";
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 UTType *UTTypePNG, *UTTypeJPEG, *UTTypeTIFF, *UTTypeGIF, *UTTypeBMP, *UTTypeImage, *UTTypeData;
-static NSDictionary *mw_ut_ext(void) {
-    return @{@"public.png": @"png", @"public.jpeg": @"jpeg", @"public.tiff": @"tiff", @"com.compuserve.gif": @"gif", @"com.microsoft.bmp": @"bmp",
-             @"public.image": @"", @"public.data": @""};
+NSString *const UTTagClassFilenameExtension = @"public.filename-extension";
+NSString *const UTTagClassMIMEType = @"public.mime-type";
+UTType *UTTypeUTF8PlainText, *UTTypeURL, *UTTypeContent, *UTTypeHTML, *UTTypeSVG, *UTTypeInternetShortcut, *UTTypeInternetLocation;
+
+// Compact shared table for tag lookup, preferred tags, and conformance.
+// Primary types come first where multiple identifiers share a tag.
+typedef struct { NSString *identifier, *ext, *mime, *parent, *other; } MWType;
+static const MWType mwTypes[] = {
+    {@"public.item"},
+    {@"public.data", nil, @"application/octet-stream", @"public.item"},
+    {@"public.content", nil, nil, @"public.item"},
+    {@"public.directory", nil, nil, @"public.item"},
+    {@"public.folder", nil, nil, @"public.directory"},
+    {@"public.image", nil, nil, @"public.data", @"public.content"},
+    {@"public.png", @"png", @"image/png", @"public.image"},
+    {@"public.jpeg", @"jpeg", @"image/jpeg", @"public.image"},
+    {@"public.tiff", @"tiff", @"image/tiff", @"public.image"},
+    {@"com.compuserve.gif", @"gif", @"image/gif", @"public.image"},
+    {@"com.microsoft.bmp", @"bmp", @"image/bmp", @"public.image"},
+    {@"com.microsoft.ico", @"ico", @"image/x-icon", @"public.image"},
+    {@"org.webmproject.webp", @"webp", @"image/webp", @"public.image"},
+    {@"public.heic", @"heic", @"image/heic", @"public.image"},
+    {@"public.heif", @"heif", @"image/heif", @"public.image"},
+    {@"public.avif", @"avif", @"image/avif", @"public.image"},
+    {@"public.svg-image", @"svg", @"image/svg+xml", @"public.image", @"public.xml"},
+    {@"com.adobe.pdf", @"pdf", @"application/pdf", @"public.data", @"public.content"},
+    {@"public.text", nil, nil, @"public.data", @"public.content"},
+    {@"public.plain-text", @"txt", @"text/plain", @"public.text"},
+    {@"public.utf8-plain-text", @"txt", @"text/plain", @"public.plain-text"},
+    {@"public.html", @"html", @"text/html", @"public.text"},
+    {@"public.css", @"css", @"text/css", @"public.text"},
+    {@"public.json", @"json", @"application/json", @"public.text"},
+    {@"public.xml", @"xml", @"application/xml", @"public.text"},
+    {@"public.comma-separated-values-text", @"csv", @"text/csv", @"public.plain-text"},
+    {@"public.rtf", @"rtf", @"application/rtf", @"public.text"},
+    {@"com.netscape.javascript-source", @"js", @"text/javascript", @"public.plain-text"},
+    {@"public.url", nil, nil, @"public.data"},
+    {@"public.file-url", nil, nil, @"public.url"},
+    {@"com.microsoft.internet-shortcut", @"url", nil, @"public.data"},
+    {@"com.apple.internet-location", @"webloc", nil, @"public.data"},
+    {@"public.audiovisual-content", nil, nil, @"public.data", @"public.content"},
+    {@"public.audio", nil, nil, @"public.audiovisual-content"},
+    {@"public.movie", nil, nil, @"public.audiovisual-content"},
+    {@"public.mp3", @"mp3", @"audio/mpeg", @"public.audio"},
+    {@"com.microsoft.waveform-audio", @"wav", @"audio/wav", @"public.audio"},
+    {@"public.mpeg-4", @"mp4", @"video/mp4", @"public.movie"},
+    {@"com.apple.quicktime-movie", @"mov", @"video/quicktime", @"public.movie"},
+    {@"public.archive", nil, nil, @"public.data"},
+    {@"public.zip-archive", @"zip", @"application/zip", @"public.archive"},
+    {@"org.gnu.gnu-zip-archive", @"gz", @"application/gzip", @"public.archive"}
+};
+static const MWType *mw_ut(NSString *identifier) {
+    if (!identifier) return NULL;
+    for (size_t j = 0; j < sizeof(mwTypes) / sizeof(*mwTypes); ++j)
+        if ([mwTypes[j].identifier isEqual:identifier]) return &mwTypes[j];
+    return NULL;
+}
+static BOOL mw_ut_conforms(NSString *child, NSString *parent) {
+    if (!child || !parent) return NO;
+    if ([child isEqual:parent]) return YES;
+    const MWType *t = mw_ut(child);
+    return t && (mw_ut_conforms(t->parent, parent) || mw_ut_conforms(t->other, parent));
 }
 @implementation UTType { NSString *_id; }
 + (void)load {
@@ -1005,17 +1064,63 @@ static NSDictionary *mw_ut_ext(void) {
     UTTypeTIFF = [[UTType typeWithIdentifier:@"public.tiff"] retain]; UTTypeGIF = [[UTType typeWithIdentifier:@"com.compuserve.gif"] retain];
     UTTypeBMP = [[UTType typeWithIdentifier:@"com.microsoft.bmp"] retain]; UTTypeImage = [[UTType typeWithIdentifier:@"public.image"] retain];
     UTTypeData = [[UTType typeWithIdentifier:@"public.data"] retain];
+    UTTypeContent = [[UTType typeWithIdentifier:@"public.content"] retain];
+    UTTypeUTF8PlainText = [[UTType typeWithIdentifier:@"public.utf8-plain-text"] retain];
+    UTTypeHTML = [[UTType typeWithIdentifier:@"public.html"] retain];
+    UTTypeURL = [[UTType typeWithIdentifier:@"public.url"] retain];
+    UTTypeSVG = [[UTType typeWithIdentifier:@"public.svg-image"] retain];
+    UTTypeInternetShortcut = [[UTType typeWithIdentifier:@"com.microsoft.internet-shortcut"] retain];
+    UTTypeInternetLocation = [[UTType typeWithIdentifier:@"com.apple.internet-location"] retain];
 }
 + (instancetype)typeWithIdentifier:(NSString *)i { UTType *t = [[self new] autorelease]; t->_id = [i copy]; return t; }
-+ (instancetype)typeWithFilenameExtension:(NSString *)e {
-    e = e.lowercaseString; if ([e isEqual:@"jpg"]) e = @"jpeg"; if ([e isEqual:@"tif"]) e = @"tiff";
-    for (NSString *i in mw_ut_ext()) if ([mw_ut_ext()[i] isEqual:e]) return [self typeWithIdentifier:i];
-    return nil;
++ (instancetype)typeWithFilenameExtension:(NSString *)ext { return [self typeWithFilenameExtension:ext conformingToType:nil]; }
++ (instancetype)typeWithMIMEType:(NSString *)mime { return [self typeWithMIMEType:mime conformingToType:nil]; }
++ (instancetype)typeWithMIMEType:(NSString *)mime conformingToType:(UTType *)parent {
+    return [self typeWithTag:mime tagClass:UTTagClassMIMEType conformingToType:parent];
+}
++ (instancetype)typeWithFilenameExtension:(NSString *)ext conformingToType:(UTType *)parent {
+    return [self typeWithTag:ext tagClass:UTTagClassFilenameExtension conformingToType:parent];
+}
++ (instancetype)typeWithTag:(NSString *)tag tagClass:(NSString *)kind conformingToType:(UTType *)parent {
+    return [[self typesWithTag:tag tagClass:kind conformingToType:parent] firstObject];
+}
++ (NSArray *)typesWithTag:(NSString *)tag tagClass:(NSString *)kind conformingToType:(UTType *)parent {
+    BOOL mime = [kind isEqual:UTTagClassMIMEType];
+    if (!tag.length || (!mime && ![kind isEqual:UTTagClassFilenameExtension])) return @[];
+    tag = tag.lowercaseString;
+    if (mime) {
+        if ([tag isEqual:@"application/javascript"]) tag = @"text/javascript";
+        if ([tag isEqual:@"text/xml"]) tag = @"application/xml";
+    } else {
+        if ([tag isEqual:@"jpg"]) tag = @"jpeg";
+        if ([tag isEqual:@"tif"]) tag = @"tiff";
+        if ([tag isEqual:@"htm"]) tag = @"html";
+    }
+    NSMutableArray *items = [NSMutableArray array];
+    for (size_t j = 0; j < sizeof(mwTypes) / sizeof(*mwTypes); ++j) {
+        const MWType *t = &mwTypes[j];
+        if ([(mime ? t->mime : t->ext) isEqual:tag] && (!parent || mw_ut_conforms(t->identifier, parent.identifier)))
+            [items addObject:[self typeWithIdentifier:t->identifier]];
+    }
+    return items;
+}
+- (BOOL)conformsToType:(UTType *)other { return mw_ut_conforms(_id, other.identifier); }
+- (BOOL)isDeclared { return mw_ut(_id) != NULL; }
+- (BOOL)isDynamic { return [_id hasPrefix:@"dyn."]; }
+- (NSString *)preferredMIMEType { const MWType *t = mw_ut(_id); return t ? t->mime : nil; }
+- (NSDictionary *)tags {
+    NSString *ext = self.preferredFilenameExtension, *mime = self.preferredMIMEType;
+    NSMutableArray *exts = [NSMutableArray array];
+    if (ext) [exts addObject:ext];
+    if ([ext isEqual:@"jpeg"]) [exts addObject:@"jpg"];
+    if ([ext isEqual:@"tiff"]) [exts addObject:@"tif"];
+    if ([ext isEqual:@"html"]) [exts addObject:@"htm"];
+    return @{UTTagClassFilenameExtension: exts, UTTagClassMIMEType: mime ? @[mime] : @[]};
 }
 - (void)dealloc { [_id release]; [super dealloc]; }
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
 - (NSString *)identifier { return _id; }
-- (NSString *)preferredFilenameExtension { NSString *e = mw_ut_ext()[_id]; return e.length ? e : nil; }
+- (NSString *)preferredFilenameExtension { const MWType *t = mw_ut(_id); return t ? t->ext : nil; }
 - (BOOL)isEqual:(id)o { return [o isKindOfClass:[UTType class]] && [_id isEqual:((UTType *)o)->_id]; }
 - (NSUInteger)hash { return _id.hash; }
 - (NSString *)description { return _id; }

@@ -64,6 +64,15 @@ C(selectedContentBackgroundColor, 0, 0.345, 0.816, 1) C(keyboardFocusIndicatorCo
 C(shadowColor, 0, 0, 0, 1) C(highlightColor, 0.706, 0.706, 0.706, 1) C(windowFrameTextColor, 1, 1, 1, 0.85)
 C(alternateSelectedControlTextColor, 1, 1, 1, 1) C(selectedMenuItemTextColor, 1, 1, 1, 1) C(findHighlightColor, 1, 1, 0, 1)
 #undef C
++ (NSColor *)colorWithCatalogName:(NSString *)catalog colorName:(NSString *)name {
+    if (![catalog isEqualToString:@"System"] || ![name length]) return nil;
+    NSString *key = [name hasSuffix:@"Color"] ? name : [name stringByAppendingString:@"Color"];
+    if ([key rangeOfString:@":"].location != NSNotFound) return nil;
+    SEL getter = NSSelectorFromString(key);
+    if (![NSColor respondsToSelector:getter]) return nil;
+    id color = [NSColor performSelector:getter];
+    return [color isKindOfClass:[NSColor class]] ? color : nil;
+}
 - (CGFloat)redComponent { return _c[0]; }
 - (CGFloat)greenComponent { return _c[1]; }
 - (CGFloat)blueComponent { return _c[2]; }
@@ -1892,3 +1901,11 @@ static NSGridCellPlacement place(NSGridCellPlacement cell, NSGridCellPlacement l
 - (NSArray *)tabViewItems { return _items ? [[_items copy] autorelease] : @[]; }
 - (NSTabViewItem *)selectedTabViewItem { return _sel >= 0 && _sel < (NSInteger)[_items count] ? _items[(NSUInteger)_sel] : nil; }
 @end
+
+// Launch metadata keys are present even when the host supplies no launch context.
+NSString *const NSApplicationLaunchUserNotificationKey = @"NSApplicationLaunchUserNotificationKey";
+NSString *const NSUserActivityTypeBrowsingWeb = @"NSUserActivityTypeBrowsingWeb";
+NSString *const NSUserNotificationDefaultSoundName = @"NSUserNotificationDefaultSoundName";
+NSString *const NSPasteboardTypeHTML = @"public.html";
+NSString *const NSPasteboardTypeRTF = @"public.rtf";
+NSString *const NSPasteboardTypeTIFF = @"public.tiff";

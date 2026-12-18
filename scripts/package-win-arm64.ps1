@@ -160,7 +160,10 @@ try {
         & "$PSScriptRoot\build-foundation-arm64.ps1" -Llvm $Llvm -GuestDir $stage -Output $dest -AppKit:($framework -eq 'AppKit')
         Copy-Item -LiteralPath "$dest\$framework.dylib" -Destination "$stage\lib\$framework.dylib" -Force
     }
-    $modules = @(Get-ChildItem -LiteralPath "$repo\compat" -Directory -Filter 'arm64-*' | Sort-Object Name)
+    # Build only runtime modules. arm64-spawn is a host/guest test pair.
+    $modules = foreach ($name in 'bundle','cf','ports','runloop','zones') {
+        Get-Item -LiteralPath "$repo\compat\arm64-$name"
+    }
     foreach ($module in $modules) {
         $build = Join-Path $module.FullName 'build.ps1'
         if (!(Test-Path -LiteralPath $build -PathType Leaf)) { continue }

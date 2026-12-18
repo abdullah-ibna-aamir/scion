@@ -45,6 +45,38 @@ static std::mutex g_pmu;   /* the children; also makes CreateProcess calls one a
                             * its own descriptors */
 static std::map<DWORD, HANDLE> g_children;
 
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+// A DISPATCH_PROC_EXIT watch is independent of waitpid(). The duplicate is
+// wait-only and is never exposed as a raw Windows handle to the guest.
+static std::map<uint64_t, HANDLE> g_child_watches;
+static uint64_t next_child_watch = 0;
+uint64_t scion_child_watch_open(uint32_t pid) {
+    std::lock_guard<std::mutex> lock(g_pmu);
+    auto child = g_children.find(pid);
+    HANDLE watch = nullptr;
+    if (child == g_children.end() || g_child_watches.size() >= 4096 ||
+        !DuplicateHandle(GetCurrentProcess(), child->second, GetCurrentProcess(),
+                         &watch, SYNCHRONIZE, FALSE, 0)) return 0;
+    do ++next_child_watch; while (!next_child_watch || g_child_watches.count(next_child_watch));
+    g_child_watches.emplace(next_child_watch, watch);
+    return next_child_watch;
+}
+int scion_child_watch_check(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_pmu);
+    auto it = g_child_watches.find(id);
+    if (it == g_child_watches.end()) return -1;
+    DWORD state = WaitForSingleObject(it->second, 0);
+    return state == WAIT_OBJECT_0 ? 1 : state == WAIT_TIMEOUT ? 0 : -1;
+}
+void scion_child_watch_close(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_pmu);
+    auto it = g_child_watches.find(id);
+    if (it == g_child_watches.end()) return;
+    CloseHandle(it->second);
+    g_child_watches.erase(it);
+}
+#endif
+
 static std::wstring wide(const std::string &s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
     std::wstring w(n, 0);
@@ -82,10 +114,155 @@ static std::wstring on_path(const std::string &name) {
     return n && n < MAX_PATH * 2 ? std::wstring(out, n) : std::wstring();
 }
 
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+// Only a Mach-O child re-enters our host to import descriptors above 2.
+// Regular files, pipes and character devices use duplicated Win32 handles.
+// No raw socket, directory search cursor or guest kqueue can cross this path.
+A host_spawn_copy(int, HANDLE &, unsigned &);
+A host_spawn_open(const char *, int, HANDLE &, unsigned &);
+struct SpawnHandles {
+    std::vector<HANDLE> handles;
+    ~SpawnHandles() { for (HANDLE h : handles) CloseHandle(h); }
+};
+struct SpawnFile {
+    HANDLE handle = nullptr;
+    unsigned flags = 0;
+    A error = -D_EBADF;
+    bool pass = false;
+};
+static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd,
+                     std::vector<std::string> &env, bool macho) {
+    if (s->nactions < 0 || (s->nactions && !s->actions)) return -D_EINVAL;
+    std::wstring cwd;
+    SpawnHandles held;
+    std::map<int, SpawnFile> files;
+    auto source = [&](int fd) -> SpawnFile & {
+        auto [it, fresh] = files.try_emplace(fd);
+        SpawnFile &file = it->second;
+        if (fresh) {
+            file.error = host_spawn_copy(fd, file.handle, file.flags);
+            if (!file.error) held.handles.push_back(file.handle);
+        }
+        return file;
+    };
+    // Preserve Scion's default stdio only. With CLOEXEC_DEFAULT, only
+    // explicit destinations and addinherit_np actions are passed on.
+    if (!s->close_others) {
+        for (int fd = 0; fd < 3; ++fd) {
+            SpawnFile &file = source(fd);
+            if (file.error && file.error != -D_EBADF) return file.error;
+            file.pass = !file.error;
+        }
+    }
+    for (int i = 0; i < s->nactions; ++i) {
+        const auto &a = GP<dspawn_action>(s->actions)[i];
+        if (a.fd < 0 || a.fd > 16383) return -D_EBADF;
+        switch (a.op) {
+        case D_SPAWN_CLOSE:
+            files[a.fd] = SpawnFile{};
+            break;
+        case D_SPAWN_DUP2:
+        case D_SPAWN_INHERIT: {
+            int dest = a.op == D_SPAWN_DUP2 ? a.newfd : a.fd;
+            if (dest < 0 || dest > 16383) return -D_EBADF;
+            SpawnFile file = source(a.fd);
+            if (file.error) return file.error;
+            file.pass = true;
+            files[dest] = file;
+            break;
+        }
+        case D_SPAWN_OPEN: {
+            SpawnFile file;
+            const char *path = GP<char>((A)a.path);
+            // A relative path after addchdir must not open a parent's file.
+            if (!cwd.empty() && path && path[0] != '/') return -45;
+            file.error = host_spawn_open(path, a.oflag, file.handle, file.flags);
+            if (file.error) return file.error;
+            held.handles.push_back(file.handle);
+            file.pass = true;
+            files[a.fd] = file;
+            break;
+        }
+        case D_SPAWN_CHDIR:
+            if (!a.path) return -D_EFAULT;
+            cwd = darwin_to_win(GP<char>((A)a.path), D_AT_FDCWD);
+            if (cwd.empty()) return -D_ENOENT;
+            break;
+        default: return -D_EINVAL;
+        }
+    }
+    std::lock_guard<std::mutex> guard(g_pmu);
+    SpawnHandles granted;
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    HANDLE *stdio[3] = {&si.StartupInfo.hStdInput,&si.StartupInfo.hStdOutput,&si.StartupInfo.hStdError};
+    std::string map = "SCION_SPAWN_FDS=v1;";
+    for (const auto &[fd, file] : files) {
+        if (!file.pass) continue;
+        if (fd > 2 && !macho) return -45; // ENOTSUP, no Darwin fd table in a PE program
+        HANDLE h = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &h,
+                             0, TRUE, DUPLICATE_SAME_ACCESS)) return werr();
+        granted.handles.push_back(h);
+        if (fd < 3) *stdio[fd] = h;
+        if (macho) {
+            map += std::to_string(fd) + ":" + std::to_string((uintptr_t)h) + ":" +
+                   std::to_string(file.flags) + ";";
+            if (map.size() >= 32767) return -D_EMFILE;
+        }
+    }
+    if (macho) env.push_back(map);
+    std::stable_sort(env.begin(), env.end(), [](const auto &a, const auto &b) {
+        return _stricmp(a.c_str(), b.c_str()) < 0;
+    });
+    std::wstring block;
+    for (const auto &kv : env) {
+        if (kv.empty() || kv.find('=') == std::string::npos) return -D_EINVAL;
+        block += wide(kv); block += L'\0';
+    }
+    block += L'\0';
+    std::vector<unsigned char> storage;
+    const BOOL inherit = !granted.handles.empty();
+    if (inherit) {
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        if (!size) return werr();
+        storage.resize(size);
+        si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)storage.data();
+        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size)) return werr();
+        if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                granted.handles.data(), granted.handles.size()*sizeof(HANDLE), nullptr, nullptr)) {
+            A rc = werr();
+            DeleteProcThreadAttributeList(si.lpAttributeList);
+            return rc;
+        }
+    }
+    PROCESS_INFORMATION pi{};
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
+                  (GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
+    BOOL ok = CreateProcessW(app.empty() ? nullptr : app.c_str(), cmd.data(), nullptr, nullptr,
+                             inherit, flags, block.data(), cwd.empty() ? nullptr : cwd.c_str(),
+                             &si.StartupInfo, &pi);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
+    if (!ok) return werr(error);
+    CloseHandle(pi.hThread);
+    g_children[pi.dwProcessId] = pi.hProcess;
+    return pi.dwProcessId;
+}
+#endif
+
 static A proc_spawn(dspawn *s) {
     std::string path = GP<char>(s->path) ? GP<char>(s->path) : "";
     std::vector<std::string> args = strings(s->argv), env = strings(s->envp);
     if (path.empty()) return -D_ENOENT;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    // Only proc_spawn may populate this private startup channel.
+    env.erase(std::remove_if(env.begin(), env.end(), [](const auto &kv) {
+        return !_strnicmp(kv.c_str(),"SCION_RAW_ARGS=",15) || !_strnicmp(kv.c_str(),"SCION_SPAWN_FDS=",16);
+    }), env.end());
+#endif
     std::wstring app, cmd, cwd;
     bool macho = false;
     size_t slash = path.find_last_of('/');
@@ -124,6 +301,7 @@ static A proc_spawn(dspawn *s) {
         if (cmd.empty()) quote(cmd, app);
     } else app.clear();
 
+#ifndef SCION_WINDOWS_ARM64_NATIVE
     /* the descriptors after the file actions: only 0-2 reach the child */
     std::map<int, HANDLE> fds;
     std::vector<int> opened;
@@ -146,12 +324,18 @@ static A proc_spawn(dspawn *s) {
         case D_SPAWN_CHDIR: cwd = darwin_to_win(GP<char>((A)a.path), D_AT_FDCWD); break;
         }
     }
+#endif
     /* what Windows programs (scion among them) cannot start without, when the guest's environment lacks it */
     for (const char *k : {"SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}) {
         bool have = false;
         for (auto &kv : env) if (!_strnicmp(kv.c_str(), k, strlen(k)) && kv[strlen(k)] == '=') have = true;
         if (const char *v = getenv(k)) if (!have) env.push_back(std::string(k) + "=" + v);
     }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    A result = spawn_arm64(s, app, cmd, env, macho);
+    TRACE("posix_spawn %s -> %ld\n", path.c_str(), (long)result);
+    return result;
+#else
     std::wstring block;
     for (auto &kv : env) { block += wide(kv); block += L'\0'; }
     block += L'\0';
@@ -178,6 +362,7 @@ static A proc_spawn(dspawn *s) {
     for (int fd : opened) g_hc[HC_close](fd, 0, 0, 0, 0, 0);
     TRACE("posix_spawn %s -> %ld\n", path.c_str(), rc ? (long)rc : (long)pid);
     return rc ? rc : (A)pid;
+#endif
 }
 
 enum : DWORD { KILLED = 0xC5C10000 };   /* exit code of a process kill() ended: KILLED | signal */

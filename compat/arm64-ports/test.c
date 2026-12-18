@@ -1,19 +1,23 @@
 /* Same-process guest rights, reference counts, invalid calls and reuse. */
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/notify.h>
 #include <mach/semaphore.h>
 #include <mach/sync_policy.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <errno.h>
+#include "bridge.h"
 extern mach_port_t bootstrap_port;
 extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
 extern kern_return_t bootstrap_check_in(mach_port_t, const char *, mach_port_t *);
+extern kern_return_t bootstrap_register(mach_port_t, const char *, mach_port_t);
 extern const char *bootstrap_strerror(kern_return_t);
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -24,6 +28,61 @@ static mach_msg_return_t signal_port(mach_port_t port, mach_msg_id_t id, mach_ms
     int rc = mach_msg(&msg, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg), 0, 0, ms, 0);
     if (rc == MACH_SEND_TIMED_OUT) mach_msg_destroy(&msg);
     return rc;
+}
+
+static int cfEvents, dispatchEvents, deadEvents;
+static void on_cf(unsigned name, int dead) {
+    if (!name) return;
+    if (dead) ++deadEvents; else ++cfEvents;
+}
+static void on_dispatch(unsigned name, int dead) {
+    if (!name) return;
+    if (dead) ++deadEvents; else ++dispatchEvents;
+}
+
+static int test_bootstrap(void) {
+    mach_port_t task = mach_task_self(), bp = bootstrap_port, port, client, other;
+    mach_port_type_t type;
+    mach_port_urefs_t refs;
+    char service[128], oversized[129];
+    snprintf(service, sizeof(service), "org.example.ScopedService.%d", getpid());
+    memset(oversized, 'a', sizeof(oversized)-1); oversized[128] = 0;
+    CHECK(bootstrap_check_in(bp, oversized, &port) == KERN_INVALID_ARGUMENT && !port);
+    CHECK(bootstrap_check_in(bp, "", &port) == KERN_INVALID_ARGUMENT && !port);
+    CHECK(bootstrap_check_in(bp + 1, service, &port) == 1100 && !port);
+    CHECK(bootstrap_check_in(bp, "org.example.External.9999999999", &port) == 1102 && !port);
+    CHECK(bootstrap_look_up(bp, service, &port) == 1102 && !port);
+    CHECK(!bootstrap_check_in(bp, service, &port) && port);
+    CHECK(!mach_port_type(task,port,&type) && type == MACH_PORT_TYPE_RECEIVE);
+    CHECK(bootstrap_check_in(bp, service, &other) == 1103 && !other);
+    CHECK(bootstrap_register(bp, "alias", port) == KERN_INVALID_RIGHT);
+    CHECK(!bootstrap_look_up(bp, service, &client) && client == port);
+    CHECK(!bootstrap_register(bp, "alias", port));
+    CHECK(bootstrap_register(bp, "alias", port) == 1101);
+    CHECK(!bootstrap_look_up(bp, "alias", &other) && other == port);
+    CHECK(!mach_port_get_refs(task, port, MACH_PORT_RIGHT_SEND, &refs) && refs == 2);
+    CHECK(!scion_port_watch(port, on_cf) && !scion_dispatch_port_watch(port, on_dispatch));
+    CHECK(!signal_port(client, 74, 0) && !signal_port(other, 75, 0));
+    CHECK(cfEvents == 2 && dispatchEvents == 2);
+    mach_msg_empty_rcv_t msg;
+    CHECK(!mach_msg(&msg.header, MACH_RCV_MSG|MACH_RCV_TIMEOUT, 0, sizeof(msg), port, 0, 0));
+    CHECK(msg.header.msgh_id == 74 && cfEvents == 2 && dispatchEvents == 3);
+    CHECK(!mach_msg(&msg.header, MACH_RCV_MSG|MACH_RCV_TIMEOUT, 0, sizeof(msg), port, 0, 0));
+    CHECK(msg.header.msgh_id == 75 && dispatchEvents == 3);
+    CHECK(!mach_port_deallocate(task, other));
+    CHECK(!mach_port_mod_refs(task,port,MACH_PORT_RIGHT_RECEIVE,-1));
+    CHECK(deadEvents == 2);
+    CHECK(bootstrap_look_up(bp, service, &other) == 1102 && !other);
+    CHECK(bootstrap_look_up(bp, "alias", &other) == 1102 && !other);
+    CHECK(!mach_port_type(task,client,&type) && type == MACH_PORT_TYPE_DEAD_NAME);
+    CHECK(!bootstrap_check_in(bp, service, &port) && port != client);
+    CHECK(!mach_port_deallocate(task, client));
+    CHECK(!bootstrap_register(bp, service, MACH_PORT_NULL));
+    CHECK(bootstrap_look_up(bp, service, &other) == 1102 && !other);
+    CHECK(!mach_port_type(task,port,&type) && type == MACH_PORT_TYPE_RECEIVE);
+    CHECK(!mach_port_destroy(task,port));
+    puts("BOOTSTRAP OK: local service check-in, rights, watchers, teardown and reuse");
+    return 0;
 }
 
 typedef struct { mach_port_t port; int mode, rc; } Operation;
@@ -339,7 +398,96 @@ static void *churn(void *token) {
     }
     return token;
 }
+static int expect_notice(mach_port_t port, int id, uint32_t value) {
+    mach_dead_name_notification_t msg = {0};
+    int rc = mach_msg(&msg.not_header,MACH_RCV_MSG|MACH_RCV_TIMEOUT,0,sizeof msg,port,0,0);
+    if (!id) { CHECK(rc == MACH_RCV_TIMED_OUT); return 0; }
+    CHECK(!rc && msg.not_header.msgh_id == id && msg.not_header.msgh_local_port == port);
+    CHECK(!msg.not_header.msgh_remote_port &&
+          MACH_MSGH_BITS_LOCAL(msg.not_header.msgh_bits) == MACH_MSG_TYPE_PORT_SEND_ONCE);
+    if (id == MACH_NOTIFY_SEND_ONCE) {
+        CHECK(msg.not_header.msgh_size == sizeof(mach_msg_header_t));
+    } else {
+        CHECK(msg.not_header.msgh_size == offsetof(mach_dead_name_notification_t,trailer));
+        CHECK(!memcmp(&msg.NDR,&NDR_record,sizeof NDR_record) && msg.not_port == value);
+    }
+    return 0;
+}
+
+static int test_notifications(void) {
+    mach_port_t task = mach_task_self(), watched, sink, old;
+    mach_port_options_t options = {.flags=MPO_INSERT_SEND_RIGHT|MPO_QLIMIT, .mpl.mpl_qlimit=1};
+    CHECK(!mach_port_construct(task,&options,0,&sink));
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_RECEIVE,&watched));
+    const unsigned make = MACH_MSG_TYPE_MAKE_SEND_ONCE, move = MACH_MSG_TYPE_MOVE_SEND_ONCE;
+    CHECK(mach_port_request_notification(task,watched,MACH_NOTIFY_SEND_ONCE,0,sink,make,&old)
+          == KERN_INVALID_VALUE);
+    CHECK(mach_port_request_notification(task,watched,MACH_NOTIFY_PORT_DESTROYED,0,sink,make,&old)
+          == KERN_NOT_SUPPORTED);
+    CHECK(mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,0,sink,move,&old)
+          == KERN_INVALID_RIGHT);
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_NO_SENDERS,1,sink,make,&old) && !old);
+    CHECK(!expect_notice(sink,0,0));
+    CHECK(!mach_port_insert_right(task,watched,watched,MACH_MSG_TYPE_MAKE_SEND));
+    CHECK(!mach_port_insert_right(task,watched,watched,MACH_MSG_TYPE_COPY_SEND));
+    CHECK(!mach_port_deallocate(task,watched) && !expect_notice(sink,0,0));
+    CHECK(!mach_port_mod_refs(task,watched,MACH_PORT_RIGHT_SEND,-1));
+    CHECK(!expect_notice(sink,MACH_NOTIFY_NO_SENDERS,1));
+    /* An immediate notification must survive an already full user queue. */
+    CHECK(!signal_port(sink,987,0));
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_NO_SENDERS,1,sink,make,&old) && !old);
+    mach_msg_empty_rcv_t msg;
+    CHECK(!mach_msg(&msg.header,MACH_RCV_MSG|MACH_RCV_TIMEOUT,0,sizeof msg,sink,0,0));
+    CHECK(msg.header.msgh_id == 987 && !expect_notice(sink,MACH_NOTIFY_NO_SENDERS,1));
+
+    /* Replace, then abandon, the original send-once right. The second
+     * registration survives. Cancel it and transfer the returned right. */
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,0,sink,make,&old) && !old);
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,0,sink,make,&old) && old);
+    mach_port_type_t type;
+    CHECK(!mach_port_type(task,old,&type) && type == MACH_PORT_TYPE_SEND_ONCE);
+    CHECK(!mach_port_deallocate(task,old) && !expect_notice(sink,MACH_NOTIFY_SEND_ONCE,0));
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,0,0,move,&old) && old);
+    mach_port_t saved = old;
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,0,saved,move,&old) && !old);
+    CHECK(mach_port_type(task,saved,&type) == KERN_INVALID_NAME);
+    CHECK(!mach_port_insert_right(task,watched,watched,MACH_MSG_TYPE_MAKE_SEND));
+    CHECK(!mach_port_mod_refs(task,watched,MACH_PORT_RIGHT_RECEIVE,-1));
+    CHECK(!expect_notice(sink,MACH_NOTIFY_DEAD_NAME,watched));
+    mach_port_urefs_t refs;
+    CHECK(!mach_port_get_refs(task,watched,MACH_PORT_RIGHT_DEAD_NAME,&refs) && refs == 2);
+    CHECK(mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,0,sink,make,&old)
+          == KERN_INVALID_ARGUMENT);
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,1,sink,make,&old));
+    CHECK(!expect_notice(sink,MACH_NOTIFY_DEAD_NAME,watched));
+    CHECK(!mach_port_get_refs(task,watched,MACH_PORT_RIGHT_DEAD_NAME,&refs) && refs == 3);
+    CHECK(!mach_port_mod_refs(task,watched,MACH_PORT_RIGHT_DEAD_NAME,-3));
+
+    /* A receive right destroyed without remaining sends loses its name. */
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_RECEIVE,&watched));
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_DEAD_NAME,0,sink,make,&old));
+    CHECK(!mach_port_request_notification(task,watched,MACH_NOTIFY_NO_SENDERS,1,sink,make,&old));
+    CHECK(!mach_port_destroy(task,watched));
+    CHECK(!expect_notice(sink,MACH_NOTIFY_PORT_DELETED,watched));
+    CHECK(!expect_notice(sink,MACH_NOTIFY_SEND_ONCE,0));
+    mach_msg_type_name_t disposition;
+    CHECK(!mach_port_extract_right(task,sink,make,&saved,&disposition));
+    CHECK(disposition == MACH_MSG_TYPE_PORT_SEND_ONCE);
+    mach_msg_header_t h = {.msgh_bits=MACH_MSGH_BITS(move,0),.msgh_remote_port=saved,
+                           .msgh_size=sizeof(h),.msgh_id=321};
+    CHECK(!mach_msg_send(&h) && mach_msg_send(&h) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!mach_msg(&msg.header,MACH_RCV_MSG|MACH_RCV_TIMEOUT,0,sizeof msg,sink,0,0));
+    CHECK(msg.header.msgh_local_port == sink && msg.header.msgh_id == 321 && !expect_notice(sink,0,0));
+    CHECK(!mach_port_extract_right(task,sink,make,&saved,&disposition));
+    CHECK(!mach_port_destroy(task,sink));
+    CHECK(!mach_port_type(task,saved,&type) && type == MACH_PORT_TYPE_DEAD_NAME);
+    CHECK(!mach_port_deallocate(task,saved));
+    puts("NOTIFICATIONS OK: dead-name references, no-senders, send-once, replacement and cancellation");
+    return 0;
+}
+
 int main(void) {
+    CHECK(!test_notifications());
     CHECK(!check_pump());
     CHECK(!check_pipe_pump());
     CHECK(!check_semaphores());
@@ -395,6 +543,7 @@ int main(void) {
     CHECK(bootstrap_look_up(bootstrap_port,"unavailable",&port) == 1102 && port == 0);
     CHECK(bootstrap_check_in(bootstrap_port,"unavailable",&port) == 1102 && port == 0);
     CHECK(!strcmp(bootstrap_strerror(1102), "Unknown service"));
+    CHECK(!test_bootstrap());
     puts("PORT VALIDATION OK: local transfers, membership, invalid task and absent service");
     pthread_t workers[8];
     int tokens[8];

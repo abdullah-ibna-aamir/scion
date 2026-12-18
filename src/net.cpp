@@ -14,6 +14,7 @@
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include <afunix.h>
 #include <iphlpapi.h>
+#include "arm64_platform.h"
 #endif
 typedef SOCKET Sock;
 #define BAD_SOCK INVALID_SOCKET
@@ -173,6 +174,102 @@ static void sa_out(const sockaddr *h, socklen_t hl, uint8_t *d, uint32_t *len) {
     if (len) *len = n;
 }
 
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+// Use short POSIX names for the lifetime of each Windows interface index.
+// Darwin IFNAMSIZ is 16. No host adapter names or hardware addresses are
+// copied into guest structures.
+struct GuestIfaddr {
+    GuestIfaddr *next;
+    char *name;
+    unsigned flags;
+    uint8_t *address, *mask, *destination;
+    void *data;
+    char label[16];
+    uint8_t addr_storage[32], mask_storage[32], dest_storage[32];
+};
+static_assert(offsetof(GuestIfaddr,label) == 56);
+static void adapter_label(char *name, unsigned index, unsigned type) {
+    if (type == IF_TYPE_SOFTWARE_LOOPBACK) strcpy(name,"lo0");
+    else snprintf(name,16,type == IF_TYPE_TUNNEL ? "utun%u" : "en%u",index);
+}
+static char *index_name(unsigned index, char *name) {
+    MIB_IF_ROW2 row{};
+    row.InterfaceIndex = index;
+    if (!name || !index || GetIfEntry2(&row)) {
+        native_platform::guest_error(6);
+        return nullptr;
+    }
+    adapter_label(name,index,row.Type);
+    return name;
+}
+static unsigned name_index(const char *name) {
+    MIB_IF_TABLE2 *table = nullptr;
+    if (!name || GetIfTable2(&table)) return 0;
+    unsigned index = 0;
+    for (ULONG i=0;i<table->NumEntries;++i) {
+        char label[16];
+        const auto &r = table->Table[i];
+        adapter_label(label,r.InterfaceIndex,r.Type);
+        if (!strcmp(label,name)) { index = r.InterfaceIndex; break; }
+    }
+    FreeMibTable(table);
+    if (!index) native_platform::guest_error(6);
+    return index;
+}
+static int list_addresses(GuestIfaddr **out) {
+    if (!out) return native_platform::guest_error(D_EINVAL);
+    *out = nullptr;
+    MIB_UNICASTIPADDRESS_TABLE *table = nullptr;
+    if (GetUnicastIpAddressTable(AF_UNSPEC,&table)) return native_platform::guest_error(D_EIO);
+    GuestIfaddr *list = (GuestIfaddr *)calloc(table->NumEntries,sizeof(GuestIfaddr));
+    if (!list && table->NumEntries) {
+        FreeMibTable(table);
+        return native_platform::guest_error(D_ENOMEM);
+    }
+    unsigned count = 0;
+    for (ULONG i=0;i<table->NumEntries;++i) {
+        const auto &r = table->Table[i];
+        bool v4 = r.Address.si_family == AF_INET;
+        if (!v4 && r.Address.si_family != AF_INET6) continue;
+        MIB_IF_ROW2 row{};
+        row.InterfaceIndex = r.InterfaceIndex;
+        if (GetIfEntry2(&row)) continue;
+        GuestIfaddr &p = list[count++];
+        p.name = p.label;
+        adapter_label(p.label,row.InterfaceIndex,row.Type);
+        bool loopback = row.Type == IF_TYPE_SOFTWARE_LOOPBACK;
+        if (row.OperStatus == IfOperStatusUp) p.flags |= 0x41;
+        if (loopback) p.flags |= 8;
+        else if (row.Type != IF_TYPE_TUNNEL) p.flags |= 0x8000;
+        uint32_t len = sizeof p.addr_storage;
+        p.address = p.addr_storage;
+        sa_out((const sockaddr *)&r.Address,v4 ? 16 : 28,p.address,&len);
+        p.mask = p.mask_storage;
+        p.mask[0] = p.address[0]; p.mask[1] = p.address[1];
+        for (int bit=0;bit<std::min<int>(r.OnLinkPrefixLength,v4 ? 32 : 128);++bit)
+            p.mask[(v4 ? 4 : 8)+bit/8] |= 0x80 >> (bit%8);
+        if (!loopback && v4 && r.OnLinkPrefixLength < 31 && row.Type != IF_TYPE_TUNNEL) {
+            p.flags |= 2;
+            p.destination = p.dest_storage;
+            memcpy(p.destination,p.address,len);
+            for (int j=4;j<8;++j) p.destination[j] |= ~p.mask[j];
+        }
+        if (count > 1) list[count-2].next = &p;
+    }
+    FreeMibTable(table);
+    if (count) *out = list;
+    else free(list);
+    return 0;
+}
+static void release_addresses(GuestIfaddr *p) { free(p); }
+void scion_install_addresses() {
+    auto &s = g_libsys->syms;
+    s.emplace("_getifaddrs",(uint64_t)&list_addresses);
+    s.emplace("_freeifaddrs",(uint64_t)&release_addresses);
+    s.emplace("_if_nametoindex",(uint64_t)&name_index);
+    s.emplace("_if_indextoname",(uint64_t)&index_name);
+}
+#endif
 static int msg_flags(int f) {
     int h = 0;
     if (f & 1) h |= MSG_OOB;

@@ -83,9 +83,10 @@ function New-Guest {
 
 function Invoke-GuestTest {
     param([string]$Name, [string]$Expected, [int]$ExitCode = 0,
-          [string]$TestDir = $run, [string]$Program = "$TestDir\$Name", [string[]]$Parameters = @())
+          [string]$TestDir = $run, [string]$Program = "$TestDir\$Name", [string[]]$Parameters = @(),
+          [string]$Launcher = $hostPath)
     $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $hostPath
+    $start.FileName = $Launcher
     $start.WorkingDirectory = $TestDir
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -157,20 +158,26 @@ if ($Supplements) {
     # Link only against the libraries shipped next to the host being tested.
     # The compat build scripts would otherwise rebuild the libraries as well.
     $suppDir = [IO.Directory]::CreateDirectory("$run\supplements").FullName
+    & "$repo\compat\arm64-spawn\build.ps1" -LlvmBin (Split-Path -Parent $cc) -GuestLib $lib -Out $run
     $fixtures = @(
         @{ Name='ports';    Source='ports\test.c';           Libs=@('Ports');           Expected='PORTS OK: 8192 lifetimes on 8 threads' }
-        @{ Name='runloop';  Source='runloop\test.m';         Libs=@('RunLoop');         Expected='(?s)SOURCE OK:.*RUNLOOP OK:' }
+        @{ Name='dispatch'; Source='ports\dispatch-test.c'; Libs=@('Ports');           Expected='DISPATCH OK:' }
+        @{ Name='runloop';  Source='runloop\test.m';         Libs=@('RunLoop');         Expected='(?s)SOURCE OK:.*OBSERVER OK:.*RUNLOOP OK:' }
+        @{ Name='reachability'; Source='runloop\reachability-test.m'; Libs=@('RunLoop'); Expected='REACHABILITY OK:' }
         @{ Name='power';    Source='runloop\power-test.m';   Libs=@('RunLoop');         Expected='POWER REGISTER OK:' }
         @{ Name='machport'; Source='runloop\machport-test.m';Libs=@('RunLoop','Ports'); Expected='(?s)CFMACHPORT OK:.*CFMACHPORT LIFETIME OK:' }
         @{ Name='cf';       Source='cf\test.m';              Libs=@('CF');              Expected='PASS ARM64 CF:'; Freestanding=$true }
         @{ Name='zones';    Source='zones\test.c';           Libs=@('Zones');           Expected='PASS ARM64 malloc zones:'; Freestanding=$true }
+        @{ Name='darwin';   Source='zones\darwin-test.c';    Libs=@('Zones');           Expected='DARWIN OK:'; Freestanding=$true }
         @{ Name='bundle';   Source='bundle\test.m';          Libs=@('Bundle');          Expected='PASS bundle'; Freestanding=$true }
+        @{ Name='system_config'; Source='bundle\system-configuration-test.m'; Libs=@('Bundle','RunLoop'); Expected='(?s)PASS SystemConfiguration interface.*PASS SystemConfiguration local'; Freestanding=$true; Link=@('-U','_if_nametoindex') }
     )
     foreach ($f in $fixtures) {
         $kind = if ($f.Freestanding) { 'Freestanding' } else { 'Supplement' }
-        $extra = foreach ($library in $f.Libs) {
+        $extra = @(foreach ($library in $f.Libs) {
             (Resolve-Path -LiteralPath "$lib\libScion$library.dylib").Path
-        }
+        })
+        if ($f.Link) { $extra += $f.Link }
         New-Guest $f.Name "$repo\compat\arm64-$($f.Source)" -Extra $extra -Kind $kind -Destination $suppDir
     }
 }
@@ -188,6 +195,9 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
+    New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
+    New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
+    New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
 }
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
@@ -202,6 +212,7 @@ if ($MachMemory) { Invoke-GuestTest memory 'MEMORY OK: 64 live alias cycles' }
 if ($Pages) { Invoke-GuestTest pages 'PAGES OK: 16 KiB rounding, protection, partial release, fixed mappings, hints' }
 if ($Supplements) {
     foreach ($f in $fixtures) { Invoke-GuestTest $f.Name $f.Expected -TestDir $suppDir }
+    Invoke-GuestTest spawn '(?s)HANDLE FILTER OK:.*SPAWN OK:.*INHERITANCE OK:' -Launcher "$run\handle-test.exe" -Program $hostPath -Parameters "$run\spawn-test"
 }
 foreach ($name in 'stress','stress_chained') {
     Invoke-GuestTest $name 'TLS OK 64 threads,.*\r?\nABI OK unsigned 128-bit input and double return'
@@ -217,6 +228,9 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
+    Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
+    Invoke-GuestTest eventpump 'EVENT PUMP OK'
+    Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
 }
 if ($HexFiend) {
     [IO.File]::WriteAllBytes("$run\sample.bin",[byte[]](0..255))

@@ -34,6 +34,7 @@ static std::mutex g_fdmu;
 enum FdKind { FD_FREE, FD_FILE, FD_DIR, FD_KQ, FD_SOCK };
 struct Fd {
     bool write_only = false;
+    bool borrowed = false; // Original standard handles are owned by the host CRT.
     FdKind kind = FD_FREE; HANDLE h = INVALID_HANDLE_VALUE; std::wstring path; bool append = false;
     int dev = 0; /* reads from /dev/zero (1) or /dev/random, /dev/urandom (2): writes go to NUL */
     HANDLE find = INVALID_HANDLE_VALUE; bool find_done = false; WIN32_FIND_DATAW fd{};
@@ -242,14 +243,15 @@ static A hc_pread(A fd, A buf, A n, A off, A, A) {
     if (!ok) return error == ERROR_HANDLE_EOF ? 0 : err_from_win(error);
     return r;
 }
-static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
+static A open_file(A dirfd, A path, A flags, Fd &result) {
     const char *dp = (const char *)path;
     int dev = !strcmp(dp, "/dev/zero") ? 1 : !strcmp(dp, "/dev/random") || !strcmp(dp, "/dev/urandom") ? 2 : 0;
     if (dev) {
         HANDLE h = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return err_from_win();
         Fd f; f.kind = FD_FILE; f.h = h; f.path = L"NUL"; f.dev = dev;
-        return fd_alloc(std::move(f));
+        result = std::move(f);
+        return 0;
     }
     std::wstring wp = darwin_to_win((const char *)path, (int)dirfd);
     DWORD attrs = GetFileAttributesW(wp.c_str());
@@ -264,7 +266,8 @@ static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
         wchar_t full[MAX_PATH * 4]; DWORD fl = GetFullPathNameW(wp.c_str(), MAX_PATH * 4, full, nullptr);
         Fd f; f.kind = FD_DIR; f.h = h; f.path = fl && fl < MAX_PATH * 4 ? std::wstring(full, fl) : wp;
         while (f.path.size() > 3 && f.path.back() == L'\\') f.path.pop_back();
-        return fd_alloc(std::move(f));
+        result = std::move(f);
+        return 0;
     }
     DWORD acc = (flags & D_O_RDWR) ? GENERIC_READ | GENERIC_WRITE : (flags & D_O_WRONLY) ? GENERIC_WRITE : GENERIC_READ;
     DWORD disp = OPEN_EXISTING;
@@ -276,8 +279,85 @@ static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
     Fd f; f.kind = FD_FILE; f.h = h; f.path = wp; f.append = flags & D_O_APPEND;
     f.write_only = acc == GENERIC_WRITE;
     TRACE("open %s -> ok\n", (const char *)path);
-    return fd_alloc(std::move(f));
+    result = std::move(f);
+    return 0;
 }
+static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
+    Fd file;
+    A rc = open_file(dirfd, path, flags, file);
+    return rc ? rc : fd_alloc(std::move(file));
+}
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+// A spawn action gets its own non-inheritable reference. Never borrow a
+// HANDLE after unlocking the table or add a temporary open to the parent.
+static unsigned spawn_flags(const Fd &f) {
+    return (unsigned)f.append | ((unsigned)f.write_only << 1) | ((unsigned)f.dev << 2);
+}
+A host_spawn_copy(int fd, HANDLE &copy, unsigned &flags) {
+    std::lock_guard<std::mutex> l(g_fdmu);
+    if (fd < 0 || fd >= (int)g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
+    const Fd &file = g_fds[fd];
+    if (file.kind != FD_FILE) return -45; // sockets and kqueues require a different transport
+    if (!file.h || file.h == INVALID_HANDLE_VALUE) return -D_EBADF;
+    if (!DuplicateHandle(GetCurrentProcess(), file.h, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return err_from_win();
+    flags = spawn_flags(file);
+    return 0;
+}
+A host_spawn_open(const char *path, int oflag, HANDLE &copy, unsigned &flags) {
+    if (!path) return -D_EFAULT;
+    Fd file;
+    A rc = open_file(D_AT_FDCWD, (A)path, oflag, file);
+    if (rc) return rc;
+    if (file.kind != FD_FILE) { CloseHandle(file.h); return -45; }
+    copy = file.h;
+    flags = spawn_flags(file);
+    return 0;
+}
+// The map is consumed before any guest initializer runs. The values only
+// identify this child's handles, explicitly granted by the parent at spawn.
+static bool import_spawn_files(const char *map, const DWORD stdh[3]) {
+    if (strncmp(map, "v1;", 3)) return false;
+    map += 3;
+    std::set<HANDLE> seen;
+    auto number = [&](char term, uintptr_t limit, uintptr_t &value) {
+        if (*map < '0' || *map > '9') return false;
+        value = 0;
+        while (*map >= '0' && *map <= '9') {
+            unsigned digit = (unsigned)(*map++ - '0');
+            if (digit > limit || value > (limit-digit)/10) return false;
+            value = value*10 + digit;
+        }
+        return *map++ == term;
+    };
+    while (*map) {
+        uintptr_t fd, raw, flags;
+        if (!number(':', 16383, fd) || !number(':', UINTPTR_MAX, raw) || !number(';', 11, flags)) return false;
+        HANDLE h = (HANDLE)raw;
+        DWORD info;
+        if (!h || h == INVALID_HANDLE_VALUE || !seen.insert(h).second ||
+            (fd < 3 && GetStdHandle(stdh[fd]) != h) ||
+            !GetHandleInformation(h, &info) || !(info & HANDLE_FLAG_INHERIT) ||
+            GetFileType(h) == FILE_TYPE_UNKNOWN || !SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0)) return false;
+        if (fd >= g_fds.size()) g_fds.resize(fd+1);
+        Fd &f = g_fds[fd];
+        if (f.kind != FD_FREE) return false;
+        f.kind = FD_FILE; f.h = h;
+        f.append = flags & 1; f.write_only = flags & 2; f.dev = (int)(flags >> 2);
+        if (f.dev) f.path = L"NUL";
+        else if (GetFileType(h) == FILE_TYPE_DISK) {
+            wchar_t path[4096];
+            DWORD n = GetFinalPathNameByHandleW(h, path, 4096, FILE_NAME_NORMALIZED);
+            if (n && n < 4096) {
+                f.path.assign(path, n);
+                if (f.path.rfind(L"\\\\?\\",0) == 0 && f.path.size() > 5 && f.path[5] == L':')
+                    f.path.erase(0,4);
+            }
+        }
+    }
+    return true;
+}
+#endif
 static A hc_close(A fd, A, A, A, A, A) {
     std::shared_ptr<void> sock;   /* closed (the last reference) outside the table's lock */
     {
@@ -285,7 +365,7 @@ static A hc_close(A fd, A, A, A, A, A) {
         if (fd < 0 || fd >= (A)g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
         Fd &f = g_fds[fd];
         if (f.find != INVALID_HANDLE_VALUE) FindClose(f.find);
-        if (f.h != INVALID_HANDLE_VALUE && fd > 2) CloseHandle(f.h);
+        if (f.h != INVALID_HANDLE_VALUE && !f.borrowed) CloseHandle(f.h);
         sock = std::move(f.sock_owner);
         f = Fd();
     }
@@ -342,7 +422,7 @@ static A hc_stat(A dirfd, A path, A stp, A flags, A, A) {
 }
 static A hc_dup(A fd, A want, A, A, A, A) {
     Fd *f = fd_get(fd); if (!f) return -D_EBADF;
-    Fd n = *f; n.find = INVALID_HANDLE_VALUE;
+    Fd n = *f; n.find = INVALID_HANDLE_VALUE; n.borrowed = false;
     if (f->kind == FD_KQ) return -D_EBADF;   /* ponytail: kqueue state is per descriptor (net.cpp) */
     if (f->kind != FD_SOCK && !DuplicateHandle(GetCurrentProcess(), f->h, GetCurrentProcess(), &n.h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return err_from_win();
     if (want >= 0) hc_close(want, 0, 0, 0, 0, 0);
@@ -1505,7 +1585,9 @@ int wmain(int wargc, wchar_t **wargv) {
         return 2;
     }
     { int rc; if (mw_subcommand(wargc, wargv, &rc)) return rc; }
-    g_trace = getenv("SCION_TRACE") != nullptr;
+    // Keep traces from child processes from interleaving import names.
+    const char *trace_mode = getenv("SCION_TRACE");
+    g_trace = trace_mode && (strcmp(trace_mode, "parent") || !getenv("SCION_RAW_ARGS"));
     if (getenv("SCION_PROF")) prof_start();
     /* sharp windows on scaled screens: sizes are real pixels, AppKit converts to points with the screen's scale */
     typedef BOOL(WINAPI * dpictx_t)(HANDLE);
@@ -1525,7 +1607,16 @@ int wmain(int wargc, wchar_t **wargv) {
     CreateDirectoryA(g_root.c_str(), nullptr);
     g_fds.resize(3);
     DWORD stdh[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    for (int i = 0; i < 3; i++) { g_fds[i].kind = FD_FILE; g_fds[i].h = GetStdHandle(stdh[i]); }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (const char *map = getenv("SCION_SPAWN_FDS")) {
+        if (wargc < 3 || !getenv("SCION_RAW_ARGS") || !import_spawn_files(map, stdh))
+            die("Invalid child file descriptor map");
+        _putenv_s("SCION_SPAWN_FDS", "");
+    } else
+#endif
+    for (int i = 0; i < 3; i++) {
+        g_fds[i].kind = FD_FILE; g_fds[i].h = GetStdHandle(stdh[i]); g_fds[i].borrowed = true;
+    }
     /* macOS tools write UTF-8 and ANSI colors */
     SetConsoleOutputCP(CP_UTF8);
     /* Sleep() and timed waits round up to the system timer tick (15.6 ms by default), so a program pacing its threads
@@ -1583,7 +1674,8 @@ int wmain(int wargc, wchar_t **wargv) {
     wchar_t *env = GetEnvironmentStringsW();
     for (wchar_t *e = env; *e; e += wcslen(e) + 1) {
         std::string kv = narrow(e);
-        if (kv[0] == '=' || kv.rfind("SCION_RAW_ARGS=", 0) == 0) continue;
+        if (kv[0] == '=' || !_strnicmp(kv.c_str(), "SCION_RAW_ARGS=", 15) ||
+            !_strnicmp(kv.c_str(), "SCION_SPAWN_FDS=", 16)) continue;
         std::string k = kv.substr(0, kv.find('='));
         if (k == "USERPROFILE") s.envp.push_back("HOME=" + win_to_darwin(kv.substr(k.size() + 1)));
         if (k == "TEMP") s.envp.push_back("TMPDIR=" + win_to_darwin(kv.substr(k.size() + 1)));

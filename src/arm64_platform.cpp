@@ -10,6 +10,10 @@ extern A hc_ui(A,A,A,A,A,A);
 extern uint64_t scion_kqueue_generation(int fd);
 extern int64_t scion_pipe_readable(int fd);
 extern int scion_route_reachable(const uint8_t *address);
+extern uint64_t scion_child_watch_open(uint32_t pid);
+extern int scion_child_watch_check(uint64_t id);
+extern void scion_child_watch_close(uint64_t id);
+extern void scion_install_addresses();
 namespace native_platform {
 uint64_t power_open();
 int power_wait(uint64_t id);
@@ -25,6 +29,15 @@ static void *unavailable_task(void *) {
 }
 static uint64_t continuous_ns() {
     return (uint64_t)hc_clock(1, 0, 0, 0, 0, 0);
+}
+// The current Windows session supplies an aggregate last-input tick.
+// Specific device histories and private synthetic sources are unavailable.
+static double input_idle_seconds(int32_t state, uint32_t event) {
+    LASTINPUTINFO info{sizeof(LASTINPUTINFO), 0};
+    if ((state != 0 && state != 1) || event != 0xffffffffu || !GetLastInputInfo(&info)) return 0;
+    // Both timestamps wrap modulo 2^32.
+    DWORD elapsed = GetTickCount() - info.dwTime;
+    return double(elapsed) / 1000.0;
 }
 static int clock_time(unsigned clock, uint32_t *ts) {
     if (!ts) return 4;
@@ -47,6 +60,12 @@ static int parent_pid() {
     } while (Process32NextW(snap,&e));
     CloseHandle(snap);
     return pid;
+}
+// LaunchServices assigns no other guest application to this process.
+// No attribution is available for unrelated Windows processes.
+static int responsible_pid(int pid) {
+    if (pid == (int)GetCurrentProcessId()) return pid;
+    return -1;
 }
 static int hostname(char *buf, size_t len) {
     if (!buf || !len) return -1;
@@ -182,6 +201,16 @@ static int unavailable_csr_config(uint32_t *) {
     return guest_error(78);
 }
 static int unavailable_csops(int, unsigned, void *, size_t) { return guest_error(78); }
+// The guest can use getaddrinfo through Winsock. There is no BIND 9
+// resolver state for applications to inspect. Leave configuration with
+// the Windows DNS client instead of inventing a fallback DNS server.
+static int resolver_init(void *) { return guest_error(45); }
+static void resolver_destroy(void *) {}
+static int resolver_servers(void *, void *, int) { return guest_error(45); }
+static int trust_unavailable(void *,void *,void **result) {
+    if (result) *result = nullptr;
+    return -25291;
+}
 struct DarwinFenv { uint64_t fpsr, fpcr; };
 static const DarwinFenv default_env{};
 static int set_environment(const DarwinFenv *env) {
@@ -469,14 +498,44 @@ static int builtin_display(unsigned display) {
     }
     return 0;
 }
+static size_t configuration_path(int key,char *out,size_t cap) {
+    std::string value;
+    if (key == 1) value = "/usr/bin:/bin:/usr/sbin:/sbin";
+    else if (key == 65537) value = "/tmp/";
+    else if (key == 65536 || key == 65538) {
+        const char *base = getenv("LOCALAPPDATA");
+        if (!base || !*base) { guest_error(2); return 0; }
+        value = win_to_darwin(base) + (key == 65536 ? "/scion/user/" : "/scion/cache/");
+        auto path = darwin_to_win(value.substr(0,value.size()-1).c_str(),-1);
+        if (!private_directory(path.c_str()) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            guest_error(D_EACCES);
+            return 0;
+        }
+    } else { guest_error(22); return 0; }
+    if (out && cap) {
+        size_t copied = std::min(cap-1,value.size());
+        memcpy(out,value.data(),copied);
+        out[copied] = 0;
+    }
+    return value.size()+1;
+}
 void install() {
+    scion_install_addresses();
     auto &s = g_libsys->syms;
+    s["_confstr"] = (uint64_t)&configuration_path;
     s.emplace("_CGDisplayRotation",(uint64_t)&rotation);
     s.emplace("_CGDisplayIsBuiltin",(uint64_t)&builtin_display);
     s.emplace("_GetProcessInformation",(uint64_t)&process_information);
     s.emplace("_scion_kqueue_generation",(uint64_t)&scion_kqueue_generation);
     s.emplace("_scion_pipe_readable",(uint64_t)&scion_pipe_readable);
+    s.emplace("_res_9_ninit",(uint64_t)&resolver_init);
+    s.emplace("_res_9_ndestroy",(uint64_t)&resolver_destroy);
+    s.emplace("_res_9_getservers",(uint64_t)&resolver_servers);
+    s["_SecTrustCreateWithCertificates"] = (uint64_t)&trust_unavailable;
     s.emplace("_scion_route_reachable",(uint64_t)&scion_route_reachable);
+    s.emplace("_scion_child_watch_open",(uint64_t)&scion_child_watch_open);
+    s.emplace("_scion_child_watch_check",(uint64_t)&scion_child_watch_check);
+    s.emplace("_scion_child_watch_close",(uint64_t)&scion_child_watch_close);
     s.emplace("_scion_power_open",(uint64_t)&power_open);
     s.emplace("_scion_power_wait",(uint64_t)&power_wait);
     s.emplace("_scion_power_close",(uint64_t)&power_close);
@@ -529,9 +588,11 @@ void install() {
     s.emplace("_pthread_atfork", (uint64_t)&atfork);
     s.emplace("_difftime", (uint64_t)&elapsed);
     s.emplace("_SecTaskCreateFromSelf", (uint64_t)&unavailable_task);
+    s.emplace("_CGEventSourceSecondsSinceLastEventType", (uint64_t)&input_idle_seconds);
     s.emplace("_mach_continuous_time", (uint64_t)&continuous_ns);
     s.emplace("_clock_get_time", (uint64_t)&clock_time);
     s.emplace("_getppid", (uint64_t)&parent_pid);
+    s.emplace("_responsibility_get_pid_responsible_for_pid",(uint64_t)&responsible_pid);
     s.emplace("_gethostname", (uint64_t)&hostname);
     s.emplace("_os_signpost_enabled", (uint64_t)&signposts_enabled);
     if (s.count("_getgid")) s.emplace("_getegid", s.at("_getgid"));

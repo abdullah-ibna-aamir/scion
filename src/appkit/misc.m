@@ -3,6 +3,23 @@
  * NSUserDefaultsController and NSController, a WebView that shows nothing, segmented controls from nibs, and the
  * pasteboard, workspace and binding constants. */
 #import "internal.h"
+
+/* Browser-side registration only. No AuthenticationServices requests
+ * originate on this host. No tokens, login or external URL activation. */
+@interface ASWebAuthenticationSessionWebBrowserSessionManager : NSObject
+@property(nonatomic, assign) id sessionHandler;
+@end
+@implementation ASWebAuthenticationSessionWebBrowserSessionManager
++ (instancetype)sharedManager {
+    static id manager;
+    @synchronized (self) {
+        if (!manager) manager = [self new];
+        return manager;
+    }
+}
+- (BOOL)wasLaunchedByAuthenticationServices { return NO; }
+@end
+
 #include <string.h>
 #include <unistd.h>
 @interface NSView (MWNibDecode) - (void)_mwDecodeNib:(NSCoder *)c; @end

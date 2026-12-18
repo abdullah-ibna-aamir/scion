@@ -242,6 +242,14 @@ Image *load_all(const std::string &main_path) {
             if (!ports->syms.count(symbol)) die("incompatible libScionPorts");
             g_libsys->syms[symbol] = ports->syms.at(symbol);
         }
+        for (auto suffix : {"create", "cancel"}) {
+            std::string base = std::string("_dispatch_source_") + suffix;
+            auto impl = ports->syms.find("_scion" + base);
+            if (impl == ports->syms.end()) continue;
+            if (!g_libsys->syms.count(base)) die("incompatible libSystem dispatch");
+            g_libsys->syms[std::string("_scion_dispatch_original_") + suffix] = g_libsys->syms.at(base);
+            g_libsys->syms[base] = impl->second;
+        }
     }
     if (file_exists(zone_path)) {
         Image *zones = load_rec(zone_path, cpu);

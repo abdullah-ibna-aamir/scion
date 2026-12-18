@@ -1,18 +1,21 @@
 /* A process-local name and rights table for the ARM64 guest.
  * No capability crosses a process boundary, and no Windows handles are
  * exposed. The task and thread names outside this table belong to Scion's
- * libSystem. Mach RPC, kernel notifications and launchd are unavailable.
+ * libSystem. Notifications never cross the local name table.
  */
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/notify.h>
 #include <mach/semaphore.h>
 #include <mach/sync_policy.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <unistd.h>
 #include "bridge.h"
 
 enum { COUNT = SCION_PORT_SLOTS, MAX_REFS = 65535, MAX_MESSAGE = 1024*1024, MAX_BUFFER = 16*1024*1024 };
@@ -30,12 +33,15 @@ typedef struct {
     mach_port_name_t set;
     uint32_t refs, makes, qlimit, flags;
     uint64_t context;
-    enum { RECEIVE, SET, DEAD, SEMAPHORE } kind;
+    enum { RECEIVE, SET, DEAD, SEMAPHORE, SEND_ONCE } kind;
     Message *head, *tail;
     uint32_t queued, sequence;
     Waiter *first, *last;
     uint32_t tokens;
-    ScionPortEvent wake;
+    ScionPortEvent wake, dispatchWake;
+    unsigned registrations;
+    Message *death, *noSenders, *once;
+    unsigned reservations;
 } Port;
 
 static Port ports[COUNT];
@@ -43,6 +49,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static size_t buffered;
 static void kq_notify(mach_port_name_t name, mach_port_name_t set);
+static void unpublish_locked(mach_port_name_t name);
 static uint32_t next = 0x50000000u;  /* distinct from Scion thread names */
 
 /* The host owns memory entries and their lifetime. Explicitly reject
@@ -73,8 +80,15 @@ int scion_port_watch(unsigned name, ScionPortEvent event) {
     RETURN((int)p->queued);
 }
 
-static kern_return_t create(mach_port_name_t *name, Port value) {
+int scion_dispatch_port_watch(unsigned name, ScionPortEvent event) {
     pthread_mutex_lock(&lock);
+    Port *p = lookup(name);
+    if (!p || p->kind != RECEIVE) RETURN(-1);
+    p->dispatchWake = event;
+    RETURN((int)p->queued);
+}
+
+static kern_return_t create_locked(mach_port_name_t *name, Port value) {
     for (size_t i = 0; i < COUNT; ++i) {
         uint32_t n = next++;
         if (next == 0x60000000u) next = 0x50000000u;
@@ -83,9 +97,13 @@ static kern_return_t create(mach_port_name_t *name, Port value) {
         value.name = n;
         *p = value;
         *name = n;
-        RETURN(KERN_SUCCESS);
+        return KERN_SUCCESS;
     }
-    RETURN(KERN_RESOURCE_SHORTAGE);
+    return KERN_RESOURCE_SHORTAGE;
+}
+static kern_return_t create(mach_port_name_t *name, Port value) {
+    pthread_mutex_lock(&lock);
+    RETURN(create_locked(name, value));
 }
 
 kern_return_t mach_port_construct(ipc_space_t task, mach_port_options_ptr_t opt,
@@ -119,8 +137,10 @@ kern_return_t mach_port_allocate(ipc_space_t task, mach_port_right_t right, mach
 static uint32_t rights(const Port *p) {
     if (p->kind == SET) return MACH_PORT_TYPE_PORT_SET;
     if (p->kind == SEMAPHORE) return MACH_PORT_TYPE_SEND;
+    if (p->kind == SEND_ONCE) return MACH_PORT_TYPE_SEND_ONCE;
     if (p->kind == DEAD) return MACH_PORT_TYPE_DEAD_NAME;
-    return MACH_PORT_TYPE_RECEIVE | (p->refs ? MACH_PORT_TYPE_SEND : 0);
+    return MACH_PORT_TYPE_RECEIVE | (p->refs ? MACH_PORT_TYPE_SEND : 0) |
+           (p->death ? MACH_PORT_TYPE_DNREQUEST : 0);
 }
 
 kern_return_t mach_port_type(ipc_space_t task, mach_port_name_t name, mach_port_type_t *type) {
@@ -148,10 +168,15 @@ static void dequeue(Port *p) {
     free(m);
 }
 
+#include "notifications.inc"
+
 /* Removing the receiver turns outstanding send references into dead names. */
 static void remove_receive(Port *p) {
-    ScionPortEvent wake = p->wake;
+    ScionPortEvent wake = p->wake, dispatchWake = p->dispatchWake;
     unsigned name = p->name;
+    orphan_locked(p);
+    Message *death = p->death, *noSenders = p->noSenders;
+    if (p->registrations) unpublish_locked(name);
     if (p->kind == RECEIVE || p->kind == SET) kq_notify(name,p->set);
     if (p->kind == SET) {
         for (size_t i = 0; i < COUNT; ++i)
@@ -159,12 +184,31 @@ static void remove_receive(Port *p) {
     }
     while (p->head) dequeue(p);
     *p = p->refs ? (Port){.kind=DEAD, .name=p->name, .refs=p->refs} : (Port){0};
+    /* A dead-name notification grants its recipient one extra user
+     * reference. Destroying the entire name instead reports deletion. */
+    if (p->refs && p->refs < MAX_REFS && destination_locked(death)) ++p->refs;
+    Wake died = notify_locked(&death, p->refs ? MACH_NOTIFY_DEAD_NAME : MACH_NOTIFY_PORT_DELETED, name);
+    Wake unused = notify_locked(&noSenders, MACH_NOTIFY_SEND_ONCE, 0);
     pthread_cond_broadcast(&changed);
-    if (wake) {
+    if (wake || dispatchWake || died.name || unused.name) {
         pthread_mutex_unlock(&lock);
-        wake(name, 1);
+        if (wake) wake(name, 1);
+        if (dispatchWake) dispatchWake(name, 1);
+        signal_observers(died);
+        signal_observers(unused);
         pthread_mutex_lock(&lock);
     }
+}
+
+static kern_return_t drop_last_locked(Port *p) {
+    Wake wake = {0};
+    if (p->kind == SEND_ONCE) wake = abandon_once_locked(p);
+    else if (p->kind == RECEIVE) wake = last_sender_locked(p);
+    else *p = (Port){0};
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+    signal_observers(wake);
+    return KERN_SUCCESS;
 }
 
 kern_return_t mach_port_mod_refs(ipc_space_t task, mach_port_name_t name, mach_port_right_t right,
@@ -181,12 +225,12 @@ kern_return_t mach_port_mod_refs(ipc_space_t task, mach_port_name_t name, mach_p
         if (p->flags & MPO_CONTEXT_AS_GUARD) RETURN(KERN_PROTECTION_FAILURE);
         remove_receive(p);
     } else {
+        if (p->kind == SEND_ONCE && delta != 0 && delta != -1) RETURN(KERN_INVALID_VALUE);
         int64_t n = (int64_t)p->refs + delta;
         if (n < 0) RETURN(KERN_INVALID_VALUE);
         if (n > MAX_REFS) RETURN(KERN_UREFS_OVERFLOW);
         p->refs = (uint32_t)n;
-        if (!n && (p->kind == DEAD || p->kind == SEMAPHORE)) *p = (Port){0};
-        if (!n) pthread_cond_broadcast(&changed);
+        if (!n) return drop_last_locked(p);
     }
     RETURN(KERN_SUCCESS);
 }
@@ -200,13 +244,13 @@ kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name) {
         name == mach_thread_self() || name == 0x404) return KERN_SUCCESS;
     LOOKUP();
     if (!p->refs) RETURN(KERN_INVALID_RIGHT);
-    if (!--p->refs && (p->kind == DEAD || p->kind == SEMAPHORE)) *p = (Port){0};
-    if (!p->refs) pthread_cond_broadcast(&changed);
+    if (!--p->refs) return drop_last_locked(p);
     RETURN(KERN_SUCCESS);
 }
 
 kern_return_t mach_port_destroy(ipc_space_t task, mach_port_name_t name) {
     LOOKUP();
+    if (p->kind == SEND_ONCE) return drop_last_locked(p);
     if (p->flags & MPO_CONTEXT_AS_GUARD) RETURN(KERN_PROTECTION_FAILURE);
     p->refs = 0;
     remove_receive(p);
@@ -283,6 +327,12 @@ kern_return_t mach_port_extract_right(ipc_space_t task, mach_port_name_t name,
                                      mach_msg_type_name_t *type) {
     if (!poly || !type) return KERN_INVALID_ARGUMENT;
     LOOKUP();
+    if (disposition == MACH_MSG_TYPE_MAKE_SEND_ONCE) {
+        RECEIVE_ONLY();
+        int result = make_once_locked(p, poly);
+        if (!result) *type = MACH_MSG_TYPE_PORT_SEND_ONCE;
+        RETURN(result);
+    }
     int r = transfer_send(p, disposition);
     if (!r) { *poly = p->name; *type = MACH_MSG_TYPE_PORT_SEND; }
     RETURN(r);
@@ -308,7 +358,8 @@ kern_return_t mach_port_get_attributes(ipc_space_read_t task, mach_port_name_t n
         if (*count < MACH_PORT_RECEIVE_STATUS_COUNT) RETURN(KERN_INVALID_ARGUMENT);
         mach_port_status_t status = {.mps_qlimit = p->qlimit, .mps_mscount = p->makes,
                                      .mps_msgcount = p->queued, .mps_seqno = p->sequence,
-                                     .mps_pset = !!p->set, .mps_srights = !!p->refs};
+                                     .mps_pset = !!p->set, .mps_srights = !!p->refs,
+                                     .mps_sorights = p->reservations, .mps_nsrequest = !!p->noSenders};
         if (p->flags & MPO_TEMPOWNER) status.mps_flags |= MACH_PORT_STATUS_FLAG_TEMPOWNER;
         if (p->flags & MPO_CONTEXT_AS_GUARD) status.mps_flags |= MACH_PORT_STATUS_FLAG_GUARDED;
         if (p->flags & MPO_STRICT) status.mps_flags |= MACH_PORT_STATUS_FLAG_STRICT_GUARD;
@@ -350,14 +401,6 @@ kern_return_t mach_port_extract_member(ipc_space_t task, mach_port_name_t name, 
     RETURN(KERN_SUCCESS);
 }
 
-kern_return_t mach_port_request_notification(ipc_space_t task, mach_port_name_t name, mach_msg_id_t msgid,
-                                            mach_port_mscount_t sync, mach_port_t notify,
-                                            mach_msg_type_name_t type, mach_port_t *previous) {
-    (void)msgid; (void)sync; (void)notify; (void)type;
-    if (previous) *previous = MACH_PORT_NULL;
-    LOOKUP();
-    RETURN(KERN_NOT_SUPPORTED);
-}
 /* This guest can provide sequence numbers. Sender credentials, audit
  * tokens and other privileged trailer fields are unavailable. */
 static unsigned trailer_size(uint32_t flags) {
@@ -501,22 +544,29 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     if (MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits)) return MACH_SEND_INVALID_TYPE;
     if (h->msgh_voucher_port || MACH_MSGH_BITS_HAS_VOUCHER(h->msgh_bits)) return MACH_SEND_INVALID_VOUCHER;
     if (h->msgh_local_port || MACH_MSGH_BITS_HAS_LOCAL(h->msgh_bits)) return MACH_SEND_INVALID_REPLY;
-    int once = disp == MACH_MSG_TYPE_MAKE_SEND_ONCE;
+    int move_once = disp == MACH_MSG_TYPE_MOVE_SEND_ONCE;
+    int once = move_once || disp == MACH_MSG_TYPE_MAKE_SEND_ONCE;
     if (!once && disp != MACH_MSG_TYPE_COPY_SEND && disp != MACH_MSG_TYPE_MOVE_SEND &&
         disp != MACH_MSG_TYPE_MAKE_SEND) return MACH_SEND_INVALID_RIGHT;
     mach_port_name_t dest = h->msgh_remote_port;
     uint64_t deadline = deadline_for(opt & MACH_SEND_TIMEOUT, ms);
     pthread_mutex_lock(&lock);
-    Port *p;
+    Port *p, *right = NULL;
     for (;;) {
         p = lookup(dest);
+        if (move_once) {
+            if (!p || p->kind != SEND_ONCE) RETURN(MACH_SEND_INVALID_RIGHT);
+            right = p;
+            p = destination_locked(right->once);
+        }
         if (!p || p->kind != RECEIVE || (!once && disp != MACH_MSG_TYPE_MAKE_SEND && !p->refs))
             RETURN(MACH_SEND_INVALID_DEST);
         if (once) {
-            if (p->queued >= MACH_PORT_QLIMIT_MAX) RETURN(MACH_SEND_NO_BUFFER);
+            if (!move_once && p->queued + p->reservations >= MACH_PORT_QLIMIT_MAX)
+                RETURN(MACH_SEND_NO_BUFFER);
             break;
         }
-        if (p->queued < p->qlimit) break;
+        if (p->queued < p->qlimit && p->queued + p->reservations < MACH_PORT_QLIMIT_MAX) break;
         if (!wait_for_change(deadline)) RETURN(MACH_SEND_TIMED_OUT);
     }
     if (sizeof(Message) + size > MAX_BUFFER - buffered) RETURN(MACH_SEND_NO_BUFFER);
@@ -532,15 +582,16 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     copy->msgh_bits = MACH_MSGH_BITS(0, once ? MACH_MSG_TYPE_PORT_SEND_ONCE : MACH_MSG_TYPE_PORT_SEND);
     if (disp == MACH_MSG_TYPE_MOVE_SEND) --p->refs;
     if (disp == MACH_MSG_TYPE_MAKE_SEND) ++p->makes;
+    if (right) {
+        notify_locked(&right->once, 0, 0);
+        *right = (Port){0};
+    }
     buffered += sizeof(*m) + size;
-    if (p->tail) p->tail->next = m; else p->head = m;
-    p->tail = m;
-    ++p->queued;
-    kq_notify(p->name,p->set);
-    pthread_cond_broadcast(&changed);
-    ScionPortEvent wake = p->wake;
+    Wake sent = enqueue_locked(p,m);
+    Wake exhausted = once ? (Wake){0} : last_sender_locked(p);
     pthread_mutex_unlock(&lock);
-    if (wake) wake(dest, 0);
+    signal_observers(sent);
+    signal_observers(exhausted);
     return KERN_SUCCESS;
 }
 
@@ -592,7 +643,12 @@ static mach_msg_return_t receive_inline(mach_msg_header_t *h, mach_msg_size_t si
         if (!wait_for_change(deadline)) RETURN(MACH_RCV_TIMED_OUT);
         waited = 1;
     }
-    RETURN(deliver_locked(p,h,size,opt,ts));
+    mach_msg_return_t result = deliver_locked(p,h,size,opt,ts);
+    ScionPortEvent rearm = (!result && p->head) ? p->dispatchWake : NULL;
+    mach_port_name_t receiver = p->name;
+    pthread_mutex_unlock(&lock);
+    if (rearm) rearm(receiver, 0);
+    return result;
 }
 
 mach_msg_return_t mach_msg_overwrite(mach_msg_header_t *msg, mach_msg_option_t opt,
@@ -626,7 +682,8 @@ void mach_msg_destroy(mach_msg_header_t *h) {
     /* A failed COPY_SEND never acquired a user reference here. Received
      * inline messages carry no owned rights. Drop an unsent MOVE_SEND. */
     if (h && !MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits) &&
-        MACH_MSGH_BITS_REMOTE(h->msgh_bits) == MACH_MSG_TYPE_MOVE_SEND && h->msgh_remote_port) {
+        (MACH_MSGH_BITS_REMOTE(h->msgh_bits) == MACH_MSG_TYPE_MOVE_SEND ||
+         MACH_MSGH_BITS_REMOTE(h->msgh_bits) == MACH_MSG_TYPE_MOVE_SEND_ONCE) && h->msgh_remote_port) {
         mach_port_deallocate(mach_task_self(), h->msgh_remote_port);
         h->msgh_remote_port = MACH_PORT_NULL;
     }
@@ -634,17 +691,117 @@ void mach_msg_destroy(mach_msg_header_t *h) {
 
 #include "kqueue.inc"
 
-/* The emulated namespace has no launchd. Report an absent service explicitly. */
-#define BOOTSTRAP_UNKNOWN_SERVICE 1102
+/* Guest-local bootstrap names. The namespace can grant a send right while
+ * the receive right exists, but owns no user references of its own. No
+ * system launchd, foreign namespace or predeclared service is implied. */
+enum { BOOTSTRAP_NOT_PRIVILEGED=1100, BOOTSTRAP_NAME_IN_USE=1101,
+       BOOTSTRAP_UNKNOWN_SERVICE=1102, BOOTSTRAP_SERVICE_ACTIVE=1103,
+       BOOTSTRAP_NO_MEMORY=1105, BOOTSTRAP_MAX_NAME_LEN=128 };
+typedef struct {
+    mach_port_t target;
+    char service[BOOTSTRAP_MAX_NAME_LEN];
+} Binding;
+static Binding bindings[COUNT];
 mach_port_t bootstrap_port = MACH_PORT_NULL;
+
+static void unpublish_locked(mach_port_name_t name) {
+    for (size_t i = 0; i < COUNT; ++i)
+        if (bindings[i].target == name) bindings[i] = (Binding){0};
+}
+static Binding *binding_locked(const char *service) {
+    Binding *empty = NULL;
+    for (size_t i = 0; i < COUNT; ++i) {
+        if (!bindings[i].target) {
+            if (!empty) empty = &bindings[i];
+        } else if (!strcmp(service,bindings[i].service)) return &bindings[i];
+    }
+    return empty;
+}
+static void publish_locked(Binding *b, const char *service, Port *p) {
+    b->target = p->name;
+    strcpy(b->service, service);
+    ++p->registrations;
+}
+static kern_return_t service_name(mach_port_t port, const char *service, char *copy) {
+    if (port != bootstrap_port) return BOOTSTRAP_NOT_PRIVILEGED;
+    if (!service || !*service) return KERN_INVALID_ARGUMENT;
+    for (size_t i = 0; i < BOOTSTRAP_MAX_NAME_LEN; ++i)
+        if (!(copy[i] = service[i])) return KERN_SUCCESS;
+    return KERN_INVALID_ARGUMENT;
+}
+/* With no launchd job manifest, check-in can create only a service
+ * qualified with this process's own decimal pid (<name>.<pid>). */
+static int process_qualified(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name || dot[1] < '1' || dot[1] > '9') return 0;
+    uint64_t id = 0;
+    for (const char *s = dot + 1; *s; ++s) {
+        if (*s < '0' || *s > '9') return 0;
+        id = id * 10 + (unsigned)(*s - '0');
+        if (id > INT32_MAX) return 0;
+    }
+    return (pid_t)id == getpid();
+}
 kern_return_t bootstrap_look_up(mach_port_t port, const char *service, mach_port_t *out) {
-    (void)port; (void)service;
-    if (out) *out = MACH_PORT_NULL;
-    return BOOTSTRAP_UNKNOWN_SERVICE;
+    if (!out) return KERN_INVALID_ARGUMENT;
+    *out = MACH_PORT_NULL;
+    char key[BOOTSTRAP_MAX_NAME_LEN];
+    kern_return_t kr = service_name(port, service, key);
+    if (kr) return kr;
+    pthread_mutex_lock(&lock);
+    Binding *b = binding_locked(key);
+    Port *p = b ? lookup(b->target) : NULL;
+    if (!p || p->kind != RECEIVE) RETURN(BOOTSTRAP_UNKNOWN_SERVICE);
+    kr = transfer_send(p, MACH_MSG_TYPE_MAKE_SEND);
+    if (!kr) *out = p->name;
+    RETURN(kr);
 }
 kern_return_t bootstrap_check_in(mach_port_t port, const char *service, mach_port_t *out) {
-    return bootstrap_look_up(port, service, out);
+    if (!out) return KERN_INVALID_ARGUMENT;
+    *out = MACH_PORT_NULL;
+    char key[BOOTSTRAP_MAX_NAME_LEN];
+    kern_return_t kr = service_name(port, service, key);
+    if (kr) return kr;
+    int dynamic = process_qualified(key);
+    pthread_mutex_lock(&lock);
+    Binding *b = binding_locked(key);
+    if (b && b->target) RETURN(BOOTSTRAP_SERVICE_ACTIVE);
+    if (!dynamic) RETURN(BOOTSTRAP_UNKNOWN_SERVICE);
+    if (!b) RETURN(BOOTSTRAP_NO_MEMORY);
+    kr = create_locked(out, (Port){.kind=RECEIVE, .qlimit=MACH_PORT_QLIMIT_DEFAULT});
+    if (kr) RETURN(BOOTSTRAP_NO_MEMORY);
+    publish_locked(b, key, lookup(*out));
+    RETURN(KERN_SUCCESS);
+}
+kern_return_t bootstrap_register(mach_port_t port, const char *service, mach_port_t target) {
+    char key[BOOTSTRAP_MAX_NAME_LEN];
+    kern_return_t kr = service_name(port, service, key);
+    if (kr) return kr;
+    pthread_mutex_lock(&lock);
+    Binding *b = binding_locked(key);
+    if (!target) {
+        if (!b || !b->target) RETURN(BOOTSTRAP_UNKNOWN_SERVICE);
+        Port *p = lookup(b->target);
+        if (p && p->registrations) --p->registrations;
+        *b = (Binding){0};
+        RETURN(KERN_SUCCESS);
+    }
+    if (!b) RETURN(BOOTSTRAP_NO_MEMORY);
+    if (b->target) RETURN(BOOTSTRAP_NAME_IN_USE);
+    Port *p = lookup(target);
+    if (!p || p->kind != RECEIVE || !p->refs) RETURN(KERN_INVALID_RIGHT);
+    publish_locked(b, key, p);
+    RETURN(KERN_SUCCESS);
 }
 const char *bootstrap_strerror(kern_return_t code) {
-    return code == BOOTSTRAP_UNKNOWN_SERVICE ? "Unknown service" : "Bootstrap service unavailable";
+    switch (code) {
+    case KERN_SUCCESS: return "Success";
+    case KERN_INVALID_ARGUMENT: return "Invalid argument";
+    case BOOTSTRAP_NOT_PRIVILEGED: return "Not privileged";
+    case BOOTSTRAP_NAME_IN_USE: return "Name already in use";
+    case BOOTSTRAP_UNKNOWN_SERVICE: return "Unknown service";
+    case BOOTSTRAP_SERVICE_ACTIVE: return "Service already active";
+    case BOOTSTRAP_NO_MEMORY: return "No memory";
+    default: return "Bootstrap service unavailable";
+    }
 }

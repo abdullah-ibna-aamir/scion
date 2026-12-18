@@ -355,6 +355,10 @@ NSString *const NSURLUbiquitousItemDownloadingStatusCurrent = @"NSURLUbiquitousI
 #define S_IFDIR 0040000
 static BOOL fail(NSError **e, NSString *p) { if (e) *e = mw_posix_error(errno, p); return NO; }
 @implementation NSFileManager
+// No iCloud account is associated with the guest's local user.
+- (id)ubiquityIdentityToken { return nil; }
+- (BOOL)isUbiquitousItemAtURL:(NSURL *)url { (void)url; return NO; }
+- (NSURL *)URLForUbiquityContainerIdentifier:(NSString *)name { (void)name; return nil; }
 + (NSFileManager *)defaultManager { static NSFileManager *m; if (!m) m = [[NSFileManager alloc] init]; return m; }
 - (BOOL)fileExistsAtPath:(NSString *)p { return [self fileExistsAtPath:p isDirectory:0]; }
 - (BOOL)fileExistsAtPath:(NSString *)p isDirectory:(BOOL *)d {

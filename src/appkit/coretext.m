@@ -9,6 +9,7 @@
 
 /* ======================================================================= attribute names */
 #define K(n, v) const CFStringRef n = (CFStringRef)@v;
+K(kCTFontManagerRegisteredFontsChangedNotification, "CTFontManagerRegisteredFontsChangedNotification")
 K(kCTFontAttributeName, "NSFont") K(kCTForegroundColorAttributeName, "CTForegroundColor")
 K(kCTForegroundColorFromContextAttributeName, "CTForegroundColorFromContext") K(kCTBackgroundColorAttributeName, "CTBackgroundColor")
 K(kCTParagraphStyleAttributeName, "NSParagraphStyle") K(kCTKernAttributeName, "NSKern") K(kCTTrackingAttributeName, "CTTracking")
@@ -21,6 +22,13 @@ K(kCTFontStyleNameAttribute, "NSFontFaceAttribute") K(kCTFontTraitsAttribute, "N
 K(kCTFontMatrixAttribute, "NSFontMatrixAttribute") K(kCTFontURLAttribute, "NSCTFontFileURLAttribute") K(kCTFontFeatureSettingsAttribute, "NSCTFontFeatureSettingsAttribute")
 K(kCTFontSymbolicTrait, "NSCTFontSymbolicTrait") K(kCTFontWeightTrait, "NSCTFontWeightTrait") K(kCTFontWidthTrait, "NSCTFontProportionTrait")
 K(kCTFontSlantTrait, "NSCTFontSlantTrait")
+K(kCTFontCollectionRemoveDuplicatesOption, "CTFontCollectionRemoveDuplicatesOption")
+K(kCTFontCascadeListAttribute, "NSCTFontCascadeListAttribute") K(kCTFontFormatAttribute, "NSCTFontFormatAttribute")
+K(kCTFontVariationAttribute, "NSCTFontVariationAttribute") K(kCTFontVariationAxesAttribute, "NSCTFontVariationAxesAttribute")
+K(kCTFontVariationAxisIdentifierKey, "CTFontVariationAxisIdentifier")
+K(kCTFontVariationAxisDefaultValueKey, "CTFontVariationAxisDefaultValue")
+K(kCTFontVariationAxisMaximumValueKey, "CTFontVariationAxisMaximumValue")
+K(kCTFontVariationAxisMinimumValueKey, "CTFontVariationAxisMinimumValue")
 K(kCTFontCopyrightNameKey, "CTFontCopyrightName") K(kCTFontFamilyNameKey, "CTFontFamilyName") K(kCTFontSubFamilyNameKey, "CTFontSubFamilyName")
 K(kCTFontStyleNameKey, "CTFontStyleName") K(kCTFontUniqueNameKey, "CTFontUniqueName") K(kCTFontFullNameKey, "CTFontFullName")
 K(kCTFontVersionNameKey, "CTFontVersionName") K(kCTFontPostScriptNameKey, "CTFontPostScriptName")
@@ -666,6 +674,23 @@ CTFontRef CTFontCreateCopyWithFamily(CTFontRef f, CGFloat size, const CGAffineTr
     return (CTFontRef)[[NSFont fontWithDescriptor:d size:size > 0 ? size : ((NSFont *)f).pointSize] retain];
 }
 CTFontDescriptorRef CTFontCopyFontDescriptor(CTFontRef f) { return (CTFontDescriptorRef)[[(NSFont *)f fontDescriptor] retain]; }
+CTFontRef CTFontCreateForStringWithLanguage(CTFontRef f, CFStringRef s, CFRange range, CFStringRef language) {
+    /* Scion delegates script shaping and fallback to the Windows renderer. */
+    if (!f || !s || range.location < 0 || range.length < 0) return NULL;
+    CFIndex length = (CFIndex)[(NSString *)s length];
+    if (range.location > length || range.length > length - range.location) return NULL;
+    return CTFontCreateForString(f, s, range);
+}
+static NSString *font_family(NSString *name) {
+    /* Same family/face convention as the host registration list. */
+    return [[name componentsSeparatedByString:@"-"] firstObject];
+}
+static NSString *font_face(NSString *name) {
+    if (![name length]) return nil;
+    NSArray *parts = [name componentsSeparatedByString:@"-"];
+    if (parts.count > 1) return parts.lastObject;
+    return [name isEqualToString:@".AppleSystemUIFontBold"] ? @"Bold" : @"Regular";
+}
 CGAffineTransform CTFontGetMatrix(CTFontRef f) { return CGAffineTransformIdentity; }
 CTFontSymbolicTraits CTFontGetSymbolicTraits(CTFontRef f) {
     NSFont *nf = (NSFont *)f; NSString *n = nf.fontName;
@@ -681,19 +706,25 @@ CFDictionaryRef CTFontCopyTraits(CTFontRef f) {
                                (id)kCTFontWidthTrait: @0, (id)kCTFontSlantTrait: @((t & kCTFontTraitItalic) ? 0.07 : 0)} copy];
 }
 CFTypeRef CTFontCopyAttribute(CTFontRef f, CFStringRef k) {
+    if (!f || !k) return NULL;
     NSFont *nf = (NSFont *)f; NSString *key = (NSString *)k;
-    id v = [key isEqualToString:(id)kCTFontNameAttribute] ? nf.fontName : [key isEqualToString:(id)kCTFontFamilyNameAttribute] ? nf.familyName
+    id v = [key isEqualToString:(id)kCTFontNameAttribute] ? nf.fontName : [key isEqualToString:(id)kCTFontFamilyNameAttribute] ? font_family(nf.fontName)
+         : [key isEqualToString:(id)kCTFontStyleNameAttribute] ? font_face(nf.fontName)
          : [key isEqualToString:(id)kCTFontDisplayNameAttribute] ? nf.displayName : [key isEqualToString:(id)kCTFontSizeAttribute] ? @(nf.pointSize)
-         : [key isEqualToString:(id)kCTFontTraitsAttribute] ? [(id)CTFontCopyTraits(f) autorelease] : nil;
+         : [key isEqualToString:(id)kCTFontTraitsAttribute] ? [(id)CTFontCopyTraits(f) autorelease] : [nf.fontDescriptor objectForKey:key];
     return [v retain];
 }
 CFStringRef CTFontCopyName(CTFontRef f, CFStringRef k) {
+    if (!f || !k) return NULL;
     NSFont *nf = (NSFont *)f; NSString *key = (NSString *)k;
-    NSArray *parts = [nf.fontName componentsSeparatedByString:@"-"];
     id v = [key isEqualToString:(id)kCTFontPostScriptNameKey] || [key isEqualToString:(id)kCTFontUniqueNameKey] ? nf.fontName
-         : [key isEqualToString:(id)kCTFontFamilyNameKey] ? nf.familyName : [key isEqualToString:(id)kCTFontFullNameKey] ? nf.displayName
-         : [key isEqualToString:(id)kCTFontStyleNameKey] || [key isEqualToString:(id)kCTFontSubFamilyNameKey] ? (parts.count > 1 ? parts.lastObject : @"Regular") : nil;
+         : [key isEqualToString:(id)kCTFontFamilyNameKey] ? font_family(nf.fontName) : [key isEqualToString:(id)kCTFontFullNameKey] ? nf.displayName
+         : [key isEqualToString:(id)kCTFontStyleNameKey] || [key isEqualToString:(id)kCTFontSubFamilyNameKey] ? font_face(nf.fontName) : nil;
     return (CFStringRef)[v copy];
+}
+CFStringRef CTFontCopyLocalizedName(CTFontRef f, CFStringRef key, CFStringRef *language) {
+    if (language) *language = NULL; /* no language-specific name table */
+    return CTFontCopyName(f, key);
 }
 unsigned CTFontGetUnitsPerEm(CTFontRef f) { return 2048; }
 CFIndex CTFontGetGlyphCount(CTFontRef f) { return 65535; }
@@ -710,7 +741,34 @@ CTFontDescriptorRef CTFontDescriptorCreateCopyWithSymbolicTraits(CTFontDescripto
     NSFontDescriptor *fd = (NSFontDescriptor *)d;
     return (CTFontDescriptorRef)[[fd fontDescriptorWithSymbolicTraits:(fd.symbolicTraits & ~m) | (v & m)] retain];
 }
-CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef d, CFStringRef k) { return [[(NSFontDescriptor *)d objectForKey:(NSString *)k] retain]; }
+CFTypeID CTFontDescriptorGetTypeID(void) {
+    /* Match the type assigned to bridged descriptors by guest Foundation. */
+    return CFGetTypeID((CFTypeRef)[NSFontDescriptor fontDescriptorWithName:@"Helvetica" size:0]);
+}
+bool CTFontDescriptorIsSystemUIFont(CTFontDescriptorRef d) {
+    NSFontDescriptor *fd = (NSFontDescriptor *)d;
+    return [fd.postscriptName hasPrefix:@".AppleSystemUIFont"] ||
+           (fd.symbolicTraits & kCTFontTraitUIOptimized) != 0;
+}
+CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef d, CFStringRef k) {
+    if (!d || !k) return NULL;
+    NSFontDescriptor *fd = (NSFontDescriptor *)d;
+    NSString *key = (NSString *)k;
+    id value = [fd objectForKey:key];
+    if (!value) {
+        NSString *name = fd.postscriptName;
+        if ([key isEqualToString:NSFontFamilyAttribute]) value = font_family(name);
+        else if ([key isEqualToString:NSFontFaceAttribute]) value = font_face(name);
+        else if ([key isEqualToString:NSFontVisibleNameAttribute]) value = name ?: [fd objectForKey:NSFontFamilyAttribute];
+        else if ([key isEqualToString:NSFontTraitsAttribute] && name)
+            return CTFontCopyTraits((CTFontRef)[NSFont fontWithDescriptor:fd size:0]);
+    }
+    return [value retain];
+}
+CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef d, CFStringRef k, CFStringRef *language) {
+    if (language) *language = NULL;
+    return CTFontDescriptorCopyAttribute(d, k);
+}
 CFDictionaryRef CTFontDescriptorCopyAttributes(CTFontDescriptorRef d) { return (CFDictionaryRef)[[(NSFontDescriptor *)d fontAttributes] copy]; }
 CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef d, CFSetRef m) { return (CFArrayRef)[@[(id)d] retain]; }
 CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(CTFontDescriptorRef d, CFSetRef m) { return (CTFontDescriptorRef)[(id)d retain]; }
@@ -729,12 +787,59 @@ CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void) {
     }
     return (CFArrayRef)a;
 }
-CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef o) { return (CTFontCollectionRef)CTFontManagerCopyAvailablePostScriptNames(); }
-CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef c) {
+CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef o) {
+    /* CTFontManagerCopyAvailablePostScriptNames already removes duplicates. */
+    return (CTFontCollectionRef)CTFontManagerCopyAvailablePostScriptNames();
+}
+static CFArrayRef matching_descriptors(CTFontCollectionRef c, NSString *family, NSDictionary *options) {
+    if (!c) return NULL;
+    BOOL unique = [options[(id)kCTFontCollectionRemoveDuplicatesOption] boolValue];
     NSMutableArray *a = [[NSMutableArray alloc] init];
-    for (NSString *n in (NSArray *)c) [a addObject:[NSFontDescriptor fontDescriptorWithName:n size:0]];
+    for (NSString *n in (NSArray *)c) {
+        if (family && [font_family(n) caseInsensitiveCompare:family] != NSOrderedSame) continue;
+        NSFontDescriptor *d = [NSFontDescriptor fontDescriptorWithName:n size:0];
+        if (!unique || ![a containsObject:d]) [a addObject:d];
+    }
     return (CFArrayRef)a;
 }
+CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef c) {
+    return matching_descriptors(c, nil, nil);
+}
+CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CTFontCollectionRef c, CFStringRef family, CFDictionaryRef options) {
+    return matching_descriptors(c, (NSString *)family, (NSDictionary *)options);
+}
+CFArrayRef CTFontCopyDefaultCascadeListForLanguages(CTFontRef f, CFArrayRef languages) {
+    if (!f) return NULL;
+    /* Only expose Scion's UI fallback. The host chooses per-script faces. */
+    NSFont *fallback = [NSFont systemFontOfSize:CTFontGetSize(f)];
+    if ([fallback.fontName isEqualToString:((NSFont *)f).fontName]) return (CFArrayRef)[[NSArray alloc] init];
+    return (CFArrayRef)[@[fallback.fontDescriptor] retain];
+}
+CFDictionaryRef CTFontCopyVariation(CTFontRef f) {
+    return (CFDictionaryRef)CTFontCopyAttribute(f, kCTFontVariationAttribute);
+}
+CFArrayRef CTFontCopyVariationAxes(CTFontRef f) {
+    return (CFArrayRef)CTFontCopyAttribute(f, kCTFontVariationAxesAttribute);
+}
+CFArrayRef CTFontCopyVariationAxesInternal(CTFontRef f) { return CTFontCopyVariationAxes(f); }
+
+/* CT and CG font references share Scion's NSFont. The host exposes names
+ * and metrics, but no backing SFNT bytes or stream-based font registration. */
+typedef const struct _MWCGFont *CGFontRef;
+CGFontRef CTFontCopyGraphicsFont(CTFontRef f, CTFontDescriptorRef *attributes) {
+    if (attributes) *attributes = CTFontCopyFontDescriptor(f);
+    return (CGFontRef)[(NSFont *)f retain];
+}
+CGFontRef CGFontRetain(CGFontRef f) { return (CGFontRef)[(NSFont *)f retain]; }
+void CGFontRelease(CGFontRef f) { [(NSFont *)f release]; }
+CGGlyph CGFontGetGlyphWithGlyphName(CGFontRef f, CFStringRef name) {
+    return f ? CTFontGetGlyphWithName((CTFontRef)f, name) : 0;
+}
+CTFontDescriptorRef CTFontManagerCreateFontDescriptorFromData(CFDataRef data) { return NULL; }
+CGFontRef CGFontCreateWithDataProvider(CGDataProviderRef provider) { return NULL; }
+CFArrayRef CTFontCopyAvailableTables(CTFontRef f, uint32_t options) { return NULL; }
+CFDataRef CTFontCopyTable(CTFontRef f, uint32_t tag, uint32_t options) { return NULL; }
+CFDataRef CGFontCopyTableForTag(CGFontRef f, uint32_t tag) { return CTFontCopyTable((CTFontRef)f, tag, 0); }
 
 /* font files: the host takes them (UI_FONT_ADD) and tells their PostScript names */
 static NSArray *register_file(NSURL *u, NSError **e) {
