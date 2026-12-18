@@ -23,9 +23,15 @@ Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/sandbox.c",'-o',"$Out/sandbox.o"
 Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/locks.c",'-o',"$Out/locks.o"))
 Invoke-ZoneTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionZones.dylib','-o',"$Out/libScionZones.dylib",
     "$Out/zones.o","$Out/darwin.o","$Out/sandbox.o","$Out/locks.o",'-U','_scion_file_lock','-U','_scion_original_fcntl',
-    '-U','_scion_original_ioctl','-U','_scion_fd_cloexec',$libsys))
+    '-U','_scion_original_ioctl','-U','_scion_fd_cloexec','-U','_scion_depressed_yield',
+    '-U','_scion_policy_prepare','-U','_scion_policy_enforce',$libsys))
 if ($Test) {
     $sdk = Join-Path $PSScriptRoot '../../sdk'
+    Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/darwin-test.c",'-o',"$Out/darwin-test.o"))
+    Invoke-ZoneTool $ld ($lflags + @('-o',"$Out/darwin-test","$Out/darwin-test.o","$Out/libScionZones.dylib",$libsys))
+    Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/policy-test.c",'-o',"$Out/policy-test.o"))
+    Invoke-ZoneTool $ld ($lflags + @('-o',"$Out/policy-test","$Out/policy-test.o",
+        '-U','_scion_policy_prepare','-U','_scion_policy_enforce',$libsys))
     Invoke-ZoneTool $cc ($cflags + @('-isysroot',"$sdk/darwin",'-isystem',"$sdk/include",
         "$PSScriptRoot/locks-test.c",'-o',"$Out/locks-test.o"))
     Invoke-ZoneTool $ld ($lflags + @('-o',"$Out/locks-test","$Out/locks-test.o","$Out/libScionZones.dylib",$libsys))

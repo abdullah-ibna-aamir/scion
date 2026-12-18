@@ -10,6 +10,16 @@
 
 int main(void) {
     int pair[2], pending = -1, on = 1, off = 0;
+    /* The Windows harness drains stdout and stderr concurrently. Exercise
+     * the pending-reader case that Node's uv_pipe_open encounters. */
+    int output = dup(2);
+    CHECK(output >= 0);
+    CHECK(!ioctl(output, FIONBIO, &on));
+    CHECK(fcntl(2, F_GETFL) & O_NONBLOCK);
+    CHECK(write(output, "pipe test\n", 10) == 10);
+    CHECK(!ioctl(2, FIONBIO, &off));
+    CHECK(!(fcntl(output, F_GETFL) & O_NONBLOCK));
+    CHECK(!close(output));
     char buf[8];
     CHECK(!pipe(pair));
     int reader = dup(pair[0]), writer = dup(pair[1]);

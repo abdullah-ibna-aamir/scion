@@ -46,6 +46,11 @@ CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef, CFAbsoluteTime, CFTimeInt
 CFRunLoopTimerRef CFRunLoopTimerCreateWithHandler(CFAllocatorRef, CFAbsoluteTime, CFTimeInterval,
                                                  CFOptionFlags, CFIndex, void (^)(CFRunLoopTimerRef));
 void CFRunLoopAddTimer(CFRunLoopRef, CFRunLoopTimerRef, CFRunLoopMode);
+void CFRunLoopRemoveTimer(CFRunLoopRef, CFRunLoopTimerRef, CFRunLoopMode);
+Boolean CFRunLoopContainsTimer(CFRunLoopRef, CFRunLoopTimerRef, CFRunLoopMode);
+CFAbsoluteTime CFRunLoopGetNextTimerFireDate(CFRunLoopRef, CFRunLoopMode);
+CFIndex CFRunLoopTimerGetOrder(CFRunLoopTimerRef);
+void CFRunLoopTimerGetContext(CFRunLoopTimerRef, CFRunLoopTimerContext *);
 CFAbsoluteTime CFRunLoopTimerGetNextFireDate(CFRunLoopTimerRef);
 void CFRunLoopTimerSetNextFireDate(CFRunLoopTimerRef, CFAbsoluteTime);
 void CFRunLoopTimerSetTolerance(CFRunLoopTimerRef, CFTimeInterval);

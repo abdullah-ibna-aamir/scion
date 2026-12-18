@@ -33,6 +33,8 @@ Invoke-RunLoopTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionR
 if ($Test) {
     Invoke-RunLoopTool $cc ($cflags + @("$PSScriptRoot/test.m",'-o',"$Out/runloop-test.o"))
     Invoke-RunLoopTool $ld ($lflags + @('-o',"$Out/runloop-test","$Out/runloop-test.o",$dylib) + $libs)
+    Invoke-RunLoopTool $cc ($cflags + @("$PSScriptRoot/timer-race-test.m",'-o',"$Out/timer-race-test.o"))
+    Invoke-RunLoopTool $ld ($lflags + @('-o',"$Out/timer-race-test","$Out/timer-race-test.o",$dylib) + $libs)
     Invoke-RunLoopTool $cc ($cflags + @("$PSScriptRoot/power-test.m",'-o',"$Out/power-test.o"))
     Invoke-RunLoopTool $ld ($lflags + @('-o',"$Out/power-test","$Out/power-test.o",$dylib) + $libs)
     Invoke-RunLoopTool $cc ($cflags + @('-DSCION_POWER_EVENTS',"$PSScriptRoot/power-test.m",'-o',"$Out/power-events-test.o"))

@@ -123,9 +123,26 @@ void load_bundle_links(const string &mainpath) {
     path.resize(leaf - subdir.size());
     if (!same(View(path).substr(path.size() - 4), L".app")) return;
 
-    HANDLE file = CreateFileW((path + L".scion-links").c_str(), GENERIC_READ, FILE_SHARE_READ,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
+    // A nested helper's @executable_path can point back through its enclosing
+    // app's Frameworks directory. Extraction writes one manifest beside the
+    // outer .app, not inside each nested helper. Prefer the nearest manifest
+    // and only search enclosing .app/Contents trees if it is absent.
+    HANDLE file;
+    for (;;) {
+        file = CreateFileW((path + L".scion-links").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return;
+        constexpr View parent = L".app\\Contents\\";
+        size_t cut = path.rfind(L'\\');
+        while (cut != wstring::npos && cut >= 7 &&
+               !same(View(path).substr(cut - 4, parent.size()), parent)) {
+            cut = path.rfind(L'\\', cut - 1);
+        }
+        if (cut == wstring::npos || cut < 7) return;
+        path.resize(cut);
+    }
     BY_HANDLE_FILE_INFORMATION info{};
     string bytes;
     DWORD read = 0;

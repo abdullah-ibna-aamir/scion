@@ -64,6 +64,7 @@ static Wake notify_locked(Message **right, mach_msg_id_t id, uint32_t value) {
     n->not_header.msgh_size = m->size;
     n->not_header.msgh_id = id;
     n->not_header.msgh_bits = MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND_ONCE);
+    m->senderPid = (uint32_t)getpid();
     return enqueue_locked(receiver,m);
 }
 static Wake last_sender_locked(Port *p) {
