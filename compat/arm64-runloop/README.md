@@ -14,6 +14,8 @@ Copy-Item "$out/libScionRunLoop.dylib" "$stage/lib" -Force
 & "$stage/scion.exe" (Resolve-Path "$out/machport-test").Path
 & "$stage/scion.exe" (Resolve-Path "$out/power-test").Path
 & "$stage/scion.exe" (Resolve-Path "$out/power-events-test").Path
+& "$stage/scion.exe" (Resolve-Path "$out/reachability-test").Path
+& "$stage/scion.exe" (Resolve-Path "$out/reachability-events-test").Path
 ~~~
 
 The first fixture exercises common and custom modes, repeated signals, cross-thread wakeups, observers, repeating timers, one-shot timers and context ownership. The second covers pre-queued and worker messages, callback-thread identity, invalidation inside the callback, externally destroyed ports and ownership of borrowed names.
@@ -25,6 +27,12 @@ The power-test fixture opens two Windows suspend/resume subscriptions and verifi
 The [IOPMLib](https://github.com/apple-oss-distributions/IOKitUser/blob/main/pwr_mgt.subproj/IOPMLib.h) adapter uses three weak host imports. An open call creates a native subscription. A guest pthread waits for events and signals the registered source. Closing the subscription wakes the worker so that deregistration can join it. Call IODeregisterForSystemPower followed by IONotificationPortDestroy. The existing AppKit implementation provides IOServiceClose.
 
 The adapter reports only [system sleep and completed wake](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/IOKit/IOMessage.h) events. IOAllowPowerChange consumes one acknowledgment token per suspend. Windows controls sleep timing, so acknowledgment does not delay or veto sleep and the callback may run after resume. No early wake, idle-sleep negotiation or hardware control is provided.
+
+## Address reachability
+
+The [SCNetworkReachability](https://github.com/apple-oss-distributions/configd/blob/main/SystemConfiguration.fproj/SCNetworkReachability.h) adapter accepts Darwin IPv4 and IPv6 socket addresses. The weak host import scion_route_reachable consults the local routing table. A route sets the Reachable flag. No route yields a valid zero mask. An unavailable or unsupported query returns false. No packets are sent and route availability alone cannot establish that a service is online.
+
+Scheduling checks the route on the next eligible run-loop turn and every second thereafter. Callbacks run on the scheduled loop for the initial state and subsequent changes. Remove each loop and mode registration before releasing the target. The basic fixture checks IPv4 and IPv6 loopback routes, default-route lookup and callback lifetime. With an older host, pass --unsupported to reachability-test. The separate reachability-events-test supplies deterministic route status changes without touching Windows routing configuration.
 
 ## Limits
 

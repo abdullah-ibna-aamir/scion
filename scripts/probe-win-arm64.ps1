@@ -38,7 +38,7 @@ foreach ($key in 'SystemRoot','windir','SystemDrive','NUMBER_OF_PROCESSORS','PRO
 $start.Environment['PATH'] = "$env:windir\System32"
 foreach ($key in 'HOME','USERPROFILE','LOCALAPPDATA','APPDATA') { $start.Environment[$key] = $profileRoot }
 foreach ($key in 'TMP','TEMP') { $start.Environment[$key] = $tmp }
-$start.Environment['SCION_TRACE'] = '1'
+$start.Environment['SCION_TRACE'] = 'parent'
 $start.Environment['SCION_TEST_GUI'] = '3'
 $start.Environment['SCION_ARCH'] = 'arm64'
 $start.RedirectStandardOutput = $true
@@ -86,8 +86,13 @@ $report = [ordered]@{
     reported_visible_windows = $visible
     window_test_passed = ($rc -eq 0 -and $visible -gt 0 -and !$timedOut)
     unresolved_import_count = $missing.Count
+    import_scope = 'main process'
+    spawned_children = @([regex]::Matches($err,'(?m)^\[scion\] posix_spawn (.+) -> ([1-9][0-9]*)\s*$') | ForEach-Object {
+        [ordered]@{ name = [IO.Path]::GetFileName($_.Groups[1].Value); pid = [int]$_.Groups[2].Value }
+    })
+    sandbox_diagnostics = @([regex]::Matches($err,'(?im)^.*(?:failed to initialize sandbox|sandbox policy unavailable|sandbox compilation failed).*$') | ForEach-Object { $_.Value.Trim() } | Select-Object -Unique -First 4)
     reached_missing_imports = $encountered
-    fatal = @([regex]::Matches($err,'(?m)^.*(?:FATAL:|scion: guest exception|scion: unsupported ARM64|\[scion\] abort\(\)).*$') | ForEach-Object { $_.Value.Trim() } | Select-Object -Last 5)
+    fatal = @([regex]::Matches($err,'(?m)^.*(?:FATAL:|Terminating app due to uncaught exception|scion: guest exception|scion: unsupported ARM64|\[scion\] abort\(\)).*$') | ForEach-Object { $_.Value.Trim() } | Select-Object -Last 8)
 }
 [IO.File]::WriteAllLines("$run\unresolved.txt",[string[]]$missing)
 $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$run\result.json" -Encoding utf8

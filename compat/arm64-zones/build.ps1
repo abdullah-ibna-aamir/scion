@@ -18,7 +18,9 @@ function Invoke-ZoneTool([string]$Path, [string[]]$Flags) {
 $cflags = @('--no-default-config','--target=arm64-apple-macos11','-ffreestanding','-O2','-fno-stack-protector','-fno-builtin','-Wall','-Wextra','-Werror','-c')
 $lflags = @('-flavor','darwin','-arch','arm64','-platform_version','macos','11.0','11.0')
 Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/zones.c",'-o',"$Out/zones.o"))
-Invoke-ZoneTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionZones.dylib','-o',"$Out/libScionZones.dylib","$Out/zones.o",$libsys))
+Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/darwin.c",'-o',"$Out/darwin.o"))
+Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/sandbox.c",'-o',"$Out/sandbox.o"))
+Invoke-ZoneTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionZones.dylib','-o',"$Out/libScionZones.dylib","$Out/zones.o","$Out/darwin.o","$Out/sandbox.o",$libsys))
 if ($Test) {
     Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/test.c",'-o',"$Out/zone-test.o"))
     Invoke-ZoneTool $ld ($lflags + @('-o',"$Out/zone-test","$Out/zone-test.o","$Out/libScionZones.dylib",$libsys))

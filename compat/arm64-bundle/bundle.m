@@ -22,6 +22,100 @@ NSString * const kMACaptionAppearanceSettingsChangedNotification = @"MACaptionAp
     return nil;
 }
 @end
+
+// CryptoTokenKit depends on a macOS token daemon. An unavailable watcher
+// cannot return a token or claim to have registered a callback.
+@interface TKTokenWatcher : NSObject
+@end
+@implementation TKTokenWatcher
+- (id)init { [self release]; return nil; }
+@end
+
+// Apple-specific keys can appear in dictionaries even when the hardware
+// service isn't present. Fail closed for these operations. Do not consult
+// the user's Windows credentials, infer entitlements, or supply fake keys.
+#define SEC_NAME(symbol) NSString * const symbol = @#symbol
+SEC_NAME(kSecAttrTokenIDSecureEnclave);
+SEC_NAME(kSecAttrTokenID);
+SEC_NAME(kSecAttrAccessControl);
+SEC_NAME(kSecAttrAccessGroup);
+SEC_NAME(kSecAttrAccessible);
+SEC_NAME(kSecAttrAccessibleAfterFirstUnlock);
+SEC_NAME(kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+SEC_NAME(kSecAttrAccessibleWhenUnlockedThisDeviceOnly);
+SEC_NAME(kSecAttrAccount);
+SEC_NAME(kSecAttrApplicationLabel);
+SEC_NAME(kSecAttrApplicationTag);
+SEC_NAME(kSecAttrCanSign);
+SEC_NAME(kSecAttrCreationDate);
+SEC_NAME(kSecAttrIsPermanent);
+SEC_NAME(kSecAttrKeySizeInBits);
+SEC_NAME(kSecAttrKeyType);
+SEC_NAME(kSecAttrKeyTypeECSECPrimeRandom);
+SEC_NAME(kSecAttrLabel);
+SEC_NAME(kSecAttrModificationDate);
+SEC_NAME(kSecAttrService);
+SEC_NAME(kSecAttrSynchronizable);
+SEC_NAME(kSecAttrType);
+SEC_NAME(kSecClass);
+SEC_NAME(kSecClassKey);
+SEC_NAME(kSecClassGenericPassword);
+SEC_NAME(kSecClassIdentity);
+SEC_NAME(kSecClassCertificate);
+SEC_NAME(kSecMatchLimit);
+SEC_NAME(kSecMatchLimitAll);
+SEC_NAME(kSecMatchLimitOne);
+SEC_NAME(kSecPrivateKeyAttrs);
+SEC_NAME(kSecReturnAttributes);
+SEC_NAME(kSecReturnData);
+SEC_NAME(kSecReturnRef);
+SEC_NAME(kSecUseAuthenticationContext);
+SEC_NAME(kSecUseDataProtectionKeychain);
+SEC_NAME(kSecValueData);
+SEC_NAME(kSecValueRef);
+SEC_NAME(kSecPolicyAppleSSL);
+SEC_NAME(kSecPolicyOid);
+#undef SEC_NAME
+enum { sec_unavailable = -25291 };
+static void *missing_provider(NSError **error) {
+    if (error) *error = [[NSError alloc] initWithDomain:@"NSOSStatusErrorDomain" code:sec_unavailable userInfo:nil];
+    return NULL;
+}
+void *SecAccessControlCreateWithFlags(void *alloc,id protection,unsigned long flags,NSError **error) {
+    (void)alloc; (void)protection; (void)flags;
+    return missing_provider(error);
+}
+void *SecKeyCreateRandomKey(id options,NSError **error) { (void)options; return missing_provider(error); }
+int SecItemCopyMatching(id query,void **result) {
+    (void)query;
+    if (result) *result = NULL;
+    return sec_unavailable;
+}
+int SecItemAdd(id attrs,void **result) { return SecItemCopyMatching(attrs,result); }
+int SecItemDelete(id query) { (void)query; return sec_unavailable; }
+int SecItemUpdate(id query,id attrs) { (void)query; (void)attrs; return sec_unavailable; }
+int SecKeychainCopyDefault(void **result) { return SecItemCopyMatching(nil,result); }
+int SecKeychainAddCallback(void *cb,uint32_t mask,void *ctx) {
+    (void)cb; (void)mask; (void)ctx;
+    return sec_unavailable;
+}
+int SecKeychainGetStatus(void *keychain,uint32_t *flags) {
+    (void)keychain;
+    if (flags) *flags = 0;
+    return sec_unavailable;
+}
+// Absence of a Mac trust store must never report successful verification.
+int SecTrustSettingsCopyCertificates(unsigned domain,void **certificates) {
+    (void)domain;
+    return SecItemCopyMatching(nil,certificates);
+}
+int SecTrustSettingsCopyTrustSettings(void *cert,unsigned domain,void **settings) {
+    (void)cert;
+    return SecTrustSettingsCopyCertificates(domain,settings);
+}
+void *SecPolicyCopyProperties(void *policy) { (void)policy; return NULL; }
+unsigned char CGPreflightScreenCaptureAccess(void) { return 0; }
+unsigned char CGRequestScreenCaptureAccess(void) { return 0; }
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
 
