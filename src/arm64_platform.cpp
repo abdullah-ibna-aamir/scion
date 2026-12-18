@@ -1,0 +1,540 @@
+/* Narrow, fixed-arity Darwin entry points for the native Windows ARM64
+ * host. No variadic or Objective-C calls across the host/guest ABI. */
+#include "scion.h"
+#include "arm64_platform.h"
+#include <mutex>
+#include <algorithm>
+#include <tlhelp32.h>
+#include "uibridge.h"
+extern A hc_ui(A,A,A,A,A,A);
+extern uint64_t scion_kqueue_generation(int fd);
+extern int64_t scion_pipe_readable(int fd);
+extern int scion_route_reachable(const uint8_t *address);
+namespace native_platform {
+uint64_t power_open();
+int power_wait(uint64_t id);
+void power_close(uint64_t id);
+// compiler-rt implements the same generic atomics ABI for non-lock-free sizes.
+extern "C" void runtime_load(size_t,const void *,void *,int) asm("__atomic_load");
+extern "C" void runtime_store(size_t,void *,const void *,int) asm("__atomic_store");
+// Windows does not supply a Darwin SecTask or evaluate Apple entitlements.
+// Report absence of that capability. Never fabricate identity or privileges.
+static void *unavailable_task(void *) {
+    TRACE("SecTaskCreateFromSelf: no Darwin signing identity on this host\n");
+    return nullptr;
+}
+static uint64_t continuous_ns() {
+    return (uint64_t)hc_clock(1, 0, 0, 0, 0, 0);
+}
+static int clock_time(unsigned clock, uint32_t *ts) {
+    if (!ts) return 4;
+    uint64_t ns = continuous_ns();
+    ts[0] = (uint32_t)(ns / 1000000000);
+    ts[1] = (uint32_t)(ns % 1000000000);
+    return 0;
+}
+static int parent_pid() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W e{};
+    e.dwSize = sizeof(e);
+    int pid = 0;
+    if (Process32FirstW(snap,&e)) do {
+        if (e.th32ProcessID == GetCurrentProcessId()) {
+            pid = (int)e.th32ParentProcessID;
+            break;
+        }
+    } while (Process32NextW(snap,&e));
+    CloseHandle(snap);
+    return pid;
+}
+static int hostname(char *buf, size_t len) {
+    if (!buf || !len) return -1;
+    DWORD n = (DWORD)std::min<size_t>(len, MAXDWORD);
+    return GetComputerNameExA(ComputerNameDnsHostname,buf,&n) ? 0 : -1;
+}
+static int signposts_enabled(void *) { return 0; }
+// Return Darwin errors when the guest requests kernel scheduling guarantees
+// Windows and the guest's user-space mutex implementation cannot supply.
+static int mutex_protocol(void *attr, int value) {
+    if (!attr || value < 0 || value > 2) return 22;
+    TRACE("pthread_mutexattr_setprotocol(%d)\n",value);
+    return value == 0 ? 0 : 45;
+}
+static int mutex_policy(void *attr, int value) {
+    if (!attr || (value != 1 && value != 3)) return 22;
+    return value == 3 ? 0 : 45;
+}
+static int set_scope(void *attr, int value) {
+    if (!attr || (value != 1 && value != 2)) return 22;
+    return value == 1 ? 0 : 45;
+}
+// Store the callbacks for the lifetime of this guest. fork() is unavailable
+// on Windows. Neither posix_spawn nor CreateProcess runs fork callbacks.
+struct ForkHandler { void *prepare, *parent, *child; };
+static int atfork(void *prepare, void *parent, void *child) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<ForkHandler> handlers;
+    AcquireSRWLockExclusive(&lock);
+    int error = 0;
+    try { handlers.push_back({prepare, parent, child}); } catch (...) { error = 12; }
+    ReleaseSRWLockExclusive(&lock);
+    return error;
+}
+static double elapsed(int64_t a,int64_t b) { return (double)a - (double)b; }
+// VM_REGION_BASIC_INFO_64 from the Darwin SDK, packed to four-byte units.
+#pragma pack(push,4)
+struct BasicRegion {
+    int protection, max_protection, inheritance, shared, reserved;
+    uint64_t offset;
+    int behavior;
+    uint16_t wired, pad;
+};
+#pragma pack(pop)
+static_assert(sizeof(BasicRegion) == 36);
+static uint32_t self_task() {
+    auto it = g_libsys->syms.find("_mach_task_self_");
+    return it == g_libsys->syms.end() ? 0 : *(const uint32_t *)it->second;
+}
+static int region64(uint32_t task, uint64_t *address, uint64_t *length, int flavor,
+                    BasicRegion *info, unsigned *count, uint32_t *object) {
+    if (!task || task != self_task() || !address || !length || !count || !info) return 4;
+    if ((flavor != 9 && flavor != 10) || *count < 9) return 4;
+    uint64_t cursor = *address;
+    MEMORY_BASIC_INFORMATION mi{};
+    while (VirtualQuery((void *)cursor, &mi, sizeof mi)) {
+        uint64_t next = (uint64_t)mi.BaseAddress + mi.RegionSize;
+        if (next <= cursor) break;
+        uint64_t lo, hi;
+        int prot;
+        if (mi.State == MEM_COMMIT && host_mem_query(cursor,&lo,&hi,&prot)) {
+            *address = lo;
+            *length = hi - lo;
+            *info = {prot, prot, 1, mi.Type == MEM_MAPPED, 0,
+                     lo - (uint64_t)mi.AllocationBase, 0, 0, 0};
+            *count = 9;
+            if (object) *object = 0;
+            return 0;
+        }
+        cursor = next;
+    }
+    return 1; // KERN_INVALID_ADDRESS
+}
+struct DarwinName { char os[256], node[256], release[256], version[256], machine[256]; };
+static int guest_uname(DarwinName *info) {
+    if (!info) return -1;
+    // Same Darwin personality as Scion's sysctl and NSProcessInfo.
+    *info = {"Darwin", "localhost", "23.6.0", "Scion compatibility host on Windows ARM64", "arm64"};
+    hostname(info->node, sizeof info->node);
+    return 0;
+}
+using SysByName = int (*)(const char*,void*,size_t*,void*,size_t);
+static SysByName guest_sysbyname;
+int guest_error(int n) {
+    auto it = g_libsys->syms.find("___error");
+    if (it != g_libsys->syms.end()) *reinterpret_cast<int *(*)()>(it->second)() = n;
+    return -1;
+}
+static int sysbyname(const char *key, void *out, size_t *length, void *value, size_t bytes) {
+    if (!key) return guest_error(14);
+    if (!strcmp(key,"kern.hv_vmm_present")) {
+        if (value || bytes) return guest_error(1);
+        if (!length) return guest_error(14);
+        // WHvCapabilityCodeHypervisorPresent = 0. Optional Windows feature.
+        using GetCapability = HRESULT (WINAPI *)(int,void*,UINT32,UINT32*);
+        static const HMODULE library = LoadLibraryExW(L"WinHvPlatform.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static const auto get = library ? (GetCapability)GetProcAddress(library,"WHvGetCapability") : nullptr;
+        BOOL present = FALSE;
+        UINT32 n = 0;
+        if (!get || FAILED(get(0,&present,sizeof present,&n)) || n != sizeof present) return guest_error(45);
+        TRACE("kern.hv_vmm_present: %d from Windows\n",present);
+        if (out && *length < n) return guest_error(12);
+        if (out) memcpy(out,&present,n);
+        *length = n;
+        return 0;
+    }
+    const char *s = !strcmp(key, "kern.osproductversion") ? "14.6.0" :
+                    !strcmp(key, "kern.osversion") ? "23G80" :
+                    !strcmp(key, "kern.ostype") ? "Darwin" :
+                    !strcmp(key, "hw.product") ? "Scion-ARM64" :
+                    !strcmp(key, "hw.machine") || !strcmp(key, "hw.machine_arch") ? "arm64" : nullptr;
+    if (!s) {
+        int status = guest_sysbyname(key,out,length,value,bytes);
+        if (status) TRACE("sysctlbyname: unsupported %s\n",key);
+        return status;
+    }
+    if (value || bytes) return guest_error(1);
+    if (!length) return guest_error(14);
+    size_t n = strlen(s) + 1;
+    if (out && *length < n) return guest_error(12);
+    if (out) memcpy(out,s,n);
+    *length = n;
+    return 0;
+}
+// The Windows process has no Darwin MAC policy module. Never forward a
+// Darwin syscall number to Windows or report policy operations successful.
+static int unsupported_mac_syscall(const char *, int, void *) {
+    TRACE("Darwin MAC syscall unavailable (ENOSYS)\n");
+    return guest_error(78);
+}
+static int unavailable_csr_config(uint32_t *) {
+    // No Apple System Integrity Protection configuration on this host.
+    return guest_error(78);
+}
+static int unavailable_csops(int, unsigned, void *, size_t) { return guest_error(78); }
+struct DarwinFenv { uint64_t fpsr, fpcr; };
+static const DarwinFenv default_env{};
+static int set_environment(const DarwinFenv *env) {
+    if (!env) return -1;
+    asm volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"(env->fpcr), "r"(env->fpsr) : "memory");
+    return 0;
+}
+static int get_environment(DarwinFenv *env) {
+    if (!env) return -1;
+    asm volatile("mrs %0, fpsr\n\tmrs %1, fpcr" : "=r"(env->fpsr), "=r"(env->fpcr) :: "memory");
+    return 0;
+}
+// A memory entry is local to this Scion process. Its Mach name never exposes
+// the Windows HANDLE. Windows views outlive the last sender as on Darwin.
+struct MemoryEntry { HANDLE file; uint64_t size; unsigned refs; int rights; };
+struct SharedView { void *base; uint64_t size; HANDLE file; uint64_t offset; int rights; };
+static std::map<uint32_t, MemoryEntry> entries;
+static std::map<uint64_t, SharedView> views;
+static std::mutex memory_mutex;
+static uint32_t next_name = 0x60000000;
+static int mod_refs(uint32_t task, uint32_t name, unsigned right, int delta) {
+    if (task != self_task()) return 16;
+    if (right != 0) return 17;
+    std::lock_guard<std::mutex> lock(memory_mutex);
+    auto it = entries.find(name);
+    if (it == entries.end()) return 15;
+    auto n = (int64_t)it->second.refs + delta;
+    if (n < 0) return 18;
+    if (n > 65535) return 19;
+    if (n == 0) {
+        CloseHandle(it->second.file);
+        entries.erase(it);
+    } else it->second.refs = (unsigned)n;
+    return 0;
+}
+static int release_memory(uint32_t task, uint32_t name) { return mod_refs(task,name,0,-1); }
+static int memory_entry(uint32_t task, uint64_t *size, uint64_t offset, int permission,
+                        uint32_t *name, uint32_t parent) {
+    if (!name || !size || task != self_task() || !*size || *size > (1ull << 34)) return 4;
+    TRACE("make_memory_entry: size=%llu permission=%x parent=%x offset=%llx\n",*size,permission,parent,offset);
+    if (parent || (permission & ~0x20003) || !(permission & 3)) return 46;
+    uint64_t n = (*size + 16383) & ~16383ull;
+    if (!(permission & 0x20000)) {
+        // A read-only companion to a writable shared view must see live
+        // updates. Duplicate its section with reduced access, never copy it.
+        std::lock_guard<std::mutex> lock(memory_mutex);
+        auto it = views.find(offset);
+        if (it == views.end() || it->second.offset || *size > it->second.size) return 1;
+        auto &v = it->second;
+        if (permission & ~v.rights) return 2;
+        if (next_name == 0x70000000) return 6;
+        HANDLE dup = nullptr, self = GetCurrentProcess();
+        DWORD access = SECTION_QUERY | SECTION_MAP_READ;
+        if (permission & 2) access |= SECTION_MAP_WRITE;
+        if (!DuplicateHandle(self,v.file,self,&dup,access,FALSE,0)) return 6;
+        *size = n;
+        *name = next_name++;
+        entries.emplace(*name, MemoryEntry{dup,n,1,permission});
+        return 0;
+    }
+    if (offset) return 4;
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,
+                                  (DWORD)(n >> 32),(DWORD)n,nullptr);
+    if (!h) return 6;
+    std::lock_guard<std::mutex> lock(memory_mutex);
+    if (next_name == 0x70000000) { CloseHandle(h); return 6; }
+    *size = n;
+    *name = next_name++;
+    entries.emplace(*name, MemoryEntry{h,n,1,permission & 3});
+    return 0;
+}
+// Darwin packs the ninth and tenth 32-bit arguments into one stack slot.
+// Windows expects a full 64-bit stack slot per parameter. Read both together.
+static int map_memory(uint32_t task, uint64_t *addr, uint64_t n, uint64_t mask,
+                      uint32_t flags, uint32_t name, uint64_t off, int copy,
+                      uint64_t protections, int inherit) {
+    int prot = (int)protections;
+    int max_prot = (int)(protections >> 32);
+    if (prot & ~max_prot) return 2;
+    if (mask & off) return 4;
+    TRACE("vm_map: size=%llu flags=%x name=%x offset=%llu protections=%llx\n", n,flags,name,off,protections);
+    if (task != self_task() || !addr || !n || n > (1ull << 34) || (off & 16383)) return 4;
+    if (!(flags & 1) || mask > 65535 || (prot & ~3) || copy) return 46;
+    n = (n + 16383) & ~16383ull;
+    if (!name) {
+        void *base = anonymous_mapping(n,prot);
+        if (!base) return 3;
+        *addr = (uint64_t)base;
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(memory_mutex);
+    auto it = entries.find(name);
+    if (it == entries.end()) return 15;
+    auto &m = it->second;
+    if ((m.rights & prot) != prot || !prot) return 2;
+    if (off > m.size || n > m.size - off) return 4;
+    uint64_t start = off & ~65535ull, extra = off - start;
+    DWORD mode = (prot & 2) ? FILE_MAP_WRITE : FILE_MAP_READ;
+    void *base = MapViewOfFile(m.file,mode,(DWORD)(start >> 32),(DWORD)start,n + extra);
+    if (!base) return 3;
+    HANDLE dup = nullptr, self = GetCurrentProcess();
+    if (!DuplicateHandle(self,m.file,self,&dup,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+        UnmapViewOfFile(base);
+        return 6;
+    }
+    *addr = (uint64_t)base + extra;
+    views.emplace(*addr,SharedView{base,n,dup,off,prot});
+    return 0;
+}
+int unmap_view(uint64_t address, uint64_t length) {
+    std::lock_guard<std::mutex> lock(memory_mutex);
+    auto it = views.lower_bound(address);
+    if (it != views.begin()) {
+        auto prev = std::prev(it);
+        if (address - prev->first < prev->second.size) return -45;
+    }
+    if (it == views.end() || it->first - address >= length) return 0;
+    if (it->first != address || ((length + 16383) & ~16383ull) != it->second.size) return -45;
+    if (!UnmapViewOfFile(it->second.base)) return -D_EINVAL;
+    CloseHandle(it->second.file);
+    views.erase(it);
+    return 1;
+}
+static size_t (*zone_size)(const void *);
+struct GuestZone {
+    void *reserved[6];
+    void (*release)(GuestZone *,void *);
+    void *(*resize)(GuestZone *,void *,size_t);
+};
+static GuestZone *(*zone_owner)(const void *);
+static void (*original_free)(void *);
+static void *(*original_realloc)(void *,size_t);
+static thread_local bool checking_zone = false;
+static GuestZone *owner_of(void *ptr) {
+    if (!ptr || checking_zone) return nullptr;
+    checking_zone = true;
+    auto z = zone_owner(ptr);
+    checking_zone = false;
+    return z;
+}
+static void release_ptr(void *ptr) {
+    if (auto *z = owner_of(ptr); z && z->release) {
+        z->release(z,ptr);
+    } else original_free(ptr);
+}
+static void *resize_ptr(void *ptr, size_t n) {
+    if (auto *z = owner_of(ptr); z && z->resize) return z->resize(z,ptr,n);
+    return original_realloc(ptr,n);
+}
+static size_t allocation_size(const void *p) {
+    if (!p) return 0;
+    static thread_local bool querying = false;
+    if (zone_size && !querying) {
+        querying = true;
+        auto n = zone_size(p);
+        querying = false;
+        if (n) return n;
+    }
+    // See libsystem.c mhdr. External pointers may start on the first byte
+    // of a page, so probe via the OS and validate the size class.
+    struct { uint64_t bytes, cls; } header;
+    auto address = (uintptr_t)p;
+    if (address < 16 || (address & 15) ||
+        !ReadProcessMemory(GetCurrentProcess(),(void *)(address-16),&header,sizeof header,nullptr)) return 0;
+    auto cls = header.cls & ~0x200ull;
+    if (cls > 13 || (cls < 13 && header.bytes > (16ull << cls) - 16)) return 0;
+    if (cls == 13 && header.bytes <= 65536 - 16) return 0;
+    return header.bytes;
+}
+// An ARM64 frame record holds the previous x29 and the saved x30.
+static uintptr_t decode_frame(const uintptr_t *frame, uintptr_t *return_address) {
+    uintptr_t record[2]{};
+    if (!frame || !ReadProcessMemory(GetCurrentProcess(),frame,record,sizeof record,nullptr)) return 0;
+    if (return_address) *return_address = record[1];
+    return record[0];
+}
+// Normal timesharing only. Keep real-time policies unsupported. Use the
+// ordinary Windows priority bands to approximate Darwin's 31 +/- 16 range.
+struct SchedParam { int priority; int quantum; };
+static int get_sched(gthread *t, int *policy, SchedParam *param) {
+    if (!t || !t->handle) return 3;
+    int v = GetThreadPriority((HANDLE)t->handle);
+    if (v == THREAD_PRIORITY_ERROR_RETURN) return 3;
+    if (policy) *policy = 1;
+    if (param) *param = {31 + std::clamp(v,-2,2)*8,0};
+    return 0;
+}
+static int set_sched(gthread *t, int policy, const SchedParam *p) {
+    if (!t || !t->handle) return 3;
+    if (policy != 1) return 45;
+    if (!p || p->priority < 15 || p->priority > 47) return 22;
+    int band = (p->priority-31 + (p->priority >= 31 ? 4 : -4))/8;
+    return SetThreadPriority((HANDLE)t->handle,band) ? 0 : 1;
+}
+static int priority_min(int policy) { return policy >= 1 && policy <= 4 ? 15 : guest_error(22); }
+static int priority_max(int policy) { return policy >= 1 && policy <= 4 ? 47 : guest_error(22); }
+static int attr_policy(void *attr,int policy) {
+    if (!attr) return 22;
+    return policy == 1 ? 0 : 45;
+}
+// Scion models a single guest login (uid 501). Keep it independent of
+// the Windows account and the host's directory services.
+static char *login_name() {
+    static char account[] = "scion";
+    return account;
+}
+using SysCtl = int (*)(const int*,unsigned,void*,size_t*,void*,size_t);
+static SysCtl guest_sysctl;
+static int sysctl(const int *mib,unsigned count,void *out,size_t *n,void *value,size_t bytes) {
+    if (!mib || !count) return guest_error(22);
+    if (count == 2 && mib[0] == 1 && mib[1] == 65)
+        return sysbyname("kern.osversion",out,n,value,bytes);
+    if (count == 2 && mib[0] == 6 && mib[1] == 27)
+        return sysbyname("hw.product",out,n,value,bytes);
+    int result = guest_sysctl(mib,count,out,n,value,bytes);
+    if (result && count >= 2) TRACE("sysctl: unsupported {%d,%d}\n",mib[0],mib[1]);
+    return result;
+}
+// Legacy Carbon Process Manager. Resolve the current guest only. A native
+// Windows parent has no corresponding Carbon serial number.
+#pragma pack(push,2)
+struct SerialNumber { uint32_t high, low; };
+struct ProcessRecord {
+    uint32_t length;
+    uint8_t *name;
+    SerialNumber self;
+    uint32_t type, signature, mode;
+    void *location;
+    uint32_t size, free_memory;
+    SerialNumber launcher;
+    uint32_t launch_date, active_time;
+    void *file_spec;
+};
+#pragma pack(pop)
+static_assert(sizeof(ProcessRecord)==72 && offsetof(ProcessRecord,launcher)==48);
+static int process_information(const SerialNumber *psn, ProcessRecord *out) {
+    if (!psn || !out || out->length < sizeof *out) return -50;
+    DWORD pid = GetCurrentProcessId();
+    if (!(psn->high == 0 && psn->low == 2) && !(psn->high == 1 && psn->low == pid)) return -600;
+    auto *name = out->name;
+    if (out->file_spec) return -4;
+    *out = {};
+    out->length = sizeof *out;
+    out->name = name;
+    out->self = {1,pid};
+    out->type = 0x4150504c; // APPL
+    out->signature = 0x3f3f3f3f;
+    if (name) {
+        auto &path = g_images.front()->path;
+        auto s = path.substr(path.find_last_of("/\\")+1);
+        *name = (uint8_t)std::min<size_t>(s.size(),31);
+        memcpy(name+1,s.data(),*name);
+    }
+    return 0;
+}
+static bool display_name(unsigned display,wchar_t (&name)[64]) {
+    MwScreen info{};
+    if (!display || hc_ui(UI_SCREEN,display-1,(A)&info,0,0,0) < display) return false;
+    return MultiByteToWideChar(CP_UTF8,0,info.name,-1,name,64) != 0;
+}
+static double rotation(unsigned display) {
+    wchar_t name[64]{};
+    DEVMODEW mode{};
+    mode.dmSize = sizeof mode;
+    if (!display_name(display,name) || !EnumDisplaySettingsW(name,ENUM_CURRENT_SETTINGS,&mode)) return 0;
+    return mode.dmDisplayOrientation * 90.;
+}
+static int builtin_display(unsigned display) {
+    wchar_t name[64]{};
+    UINT32 paths=0, modes=0;
+    if (!display_name(display,name) ||
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&paths,&modes) != ERROR_SUCCESS) return 0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> p(paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> m(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&paths,p.data(),&modes,m.data(),nullptr) != ERROR_SUCCESS) return 0;
+    for (UINT32 i=0; i<paths; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,sizeof source,p[i].sourceInfo.adapterId,p[i].sourceInfo.id};
+        if (DisplayConfigGetDeviceInfo(&source.header) || _wcsicmp(name,source.viewGdiDeviceName)) continue;
+        auto technology = p[i].targetInfo.outputTechnology;
+        if (technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
+            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
+            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS ||
+            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED) return 1;
+    }
+    return 0;
+}
+void install() {
+    auto &s = g_libsys->syms;
+    s.emplace("_CGDisplayRotation",(uint64_t)&rotation);
+    s.emplace("_CGDisplayIsBuiltin",(uint64_t)&builtin_display);
+    s.emplace("_GetProcessInformation",(uint64_t)&process_information);
+    s.emplace("_scion_kqueue_generation",(uint64_t)&scion_kqueue_generation);
+    s.emplace("_scion_pipe_readable",(uint64_t)&scion_pipe_readable);
+    s.emplace("_scion_route_reachable",(uint64_t)&scion_route_reachable);
+    s.emplace("_scion_power_open",(uint64_t)&power_open);
+    s.emplace("_scion_power_wait",(uint64_t)&power_wait);
+    s.emplace("_scion_power_close",(uint64_t)&power_close);
+    if (s.count("_sysctl")) {
+        guest_sysctl = (SysCtl)s.at("_sysctl");
+        s["_sysctl"] = (uint64_t)&sysctl;
+    }
+    s.emplace("_getlogin",(uint64_t)&login_name);
+    s.emplace("___atomic_load",(uint64_t)&runtime_load);
+    s.emplace("___atomic_store",(uint64_t)&runtime_store);
+    s.emplace("_pthread_getschedparam",(uint64_t)&get_sched);
+    s.emplace("_pthread_setschedparam",(uint64_t)&set_sched);
+    s.emplace("_sched_get_priority_max",(uint64_t)&priority_max);
+    s.emplace("_sched_get_priority_min",(uint64_t)&priority_min);
+    s.emplace("_pthread_attr_setschedpolicy",(uint64_t)&attr_policy);
+    s.emplace("_pthread_stack_frame_decode_np", (uint64_t)&decode_frame);
+    if (s.count("_scion_zone_size")) zone_size = (decltype(zone_size))s.at("_scion_zone_size");
+    if (s.count("_scion_zone_owner")) {
+        zone_owner = (decltype(zone_owner))s.at("_scion_zone_owner");
+        original_free = (decltype(original_free))s.at("_free");
+        original_realloc = (decltype(original_realloc))s.at("_realloc");
+        s["_free"] = (uint64_t)&release_ptr;
+        s["_realloc"] = (uint64_t)&resize_ptr;
+    }
+    s["_malloc_size"] = (uint64_t)&allocation_size;
+    s["_readlink"] = (uint64_t)&link_target;
+    s.emplace("_mach_make_memory_entry_64", (uint64_t)&memory_entry);
+    s.emplace("_scion_memory_mod_refs", (uint64_t)&mod_refs);
+    s.emplace("_scion_memory_deallocate", (uint64_t)&release_memory);
+    s.emplace("_vm_map", (uint64_t)&map_memory);
+    s.emplace("_mach_vm_map", (uint64_t)&map_memory);
+    s.emplace("__FE_DFL_ENV", (uint64_t)&default_env);
+    s.emplace("_fesetenv", (uint64_t)&set_environment);
+    s.emplace("_fegetenv", (uint64_t)&get_environment);
+    s.emplace("_csr_get_active_config", (uint64_t)&unavailable_csr_config);
+    s.emplace("_csops", (uint64_t)&unavailable_csops);
+    s.emplace("___mac_syscall", (uint64_t)&unsupported_mac_syscall);
+    if (s.count("_sysctlbyname")) {
+        guest_sysbyname = (SysByName)s.at("_sysctlbyname");
+        s["_sysctlbyname"] = (uint64_t)&sysbyname;
+    }
+    s.emplace("_uname", (uint64_t)&guest_uname);
+    if (s.count("_fopen")) s.emplace("_fopen$DARWIN_EXTSN", s.at("_fopen"));
+    s.emplace("_task_self_trap", (uint64_t)&self_task);
+    s.emplace("_vm_region_64", (uint64_t)&region64);
+    s["_mach_vm_region"] = (uint64_t)&region64;
+    s.emplace("_pthread_mutexattr_setprotocol", (uint64_t)&mutex_protocol);
+    s.emplace("_pthread_mutexattr_setpolicy_np", (uint64_t)&mutex_policy);
+    s.emplace("_pthread_attr_setscope", (uint64_t)&set_scope);
+    s.emplace("_pthread_atfork", (uint64_t)&atfork);
+    s.emplace("_difftime", (uint64_t)&elapsed);
+    s.emplace("_SecTaskCreateFromSelf", (uint64_t)&unavailable_task);
+    s.emplace("_mach_continuous_time", (uint64_t)&continuous_ns);
+    s.emplace("_clock_get_time", (uint64_t)&clock_time);
+    s.emplace("_getppid", (uint64_t)&parent_pid);
+    s.emplace("_gethostname", (uint64_t)&hostname);
+    s.emplace("_os_signpost_enabled", (uint64_t)&signposts_enabled);
+    if (s.count("_getgid")) s.emplace("_getegid", s.at("_getgid"));
+    if (s.count("__exit")) s.emplace("__Exit", s.at("__exit"));
+}
+}
