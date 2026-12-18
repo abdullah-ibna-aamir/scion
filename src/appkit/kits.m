@@ -6,6 +6,36 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #include <math.h>
+#include "surface.inc"
+
+/* StoreKit clients register their observers during startup. The host has
+ * no App Store account, payment backend, or transactions to deliver. */
+@interface SKPaymentQueue : NSObject
+@end
+@implementation SKPaymentQueue { NSHashTable *_observers; }
++ (instancetype)defaultQueue {
+    static SKPaymentQueue *queue;
+    @synchronized(self) { if (!queue) queue = [SKPaymentQueue new]; }
+    return queue;
+}
++ (BOOL)canMakePayments { return NO; }
+- (id)init {
+    if ((self = [super init])) _observers = [[NSHashTable weakObjectsHashTable] retain];
+    return self;
+}
+- (void)addTransactionObserver:(id)observer {
+    if (observer) @synchronized(self) { [_observers addObject:observer]; }
+}
+- (void)removeTransactionObserver:(id)observer {
+    if (observer) @synchronized(self) { [_observers removeObject:observer]; }
+}
+- (NSArray *)transactionObservers {
+    @synchronized(self) { return [_observers allObjects]; }
+}
+- (NSArray *)transactions { return [NSArray array]; }
+- (id)storefront { return nil; }
+- (void)dealloc { [_observers release]; [super dealloc]; }
+@end
 
 static char layerMaskKey, autoresizeKey;
 static void resize_axis(CGFloat *start, CGFloat *size, CGFloat before, CGFloat after, unsigned mask) {
@@ -48,6 +78,75 @@ NSString *const kCATransactionDisableActions = @"disableActions";
 NSString *const kCATransactionAnimationDuration = @"animationDuration";
 NSString *const kCAGravityTopLeft = @"topLeft";
 
+void *_Block_copy(const void *);
+void _Block_release(const void *);
+
+/* Scion currently discovers its Metal devices once per process. Expose
+ * that real snapshot and retain an observer until its explicit removal.
+ * With no backend the snapshot is empty and there are no device events. */
+extern NSArray *MTLCopyAllDevices(void);
+NSString *const MTLCommonCounterSetTimestamp = @"timestamp";
+NSString *const MTLCommonCounterTimestamp = @"timestamp";
+@interface MWDeviceObserver : NSObject {
+@public void *handler;
+}
+@end
+@implementation MWDeviceObserver
+- (void)dealloc { if (handler) _Block_release(handler); [super dealloc]; }
+@end
+static NSMutableArray *deviceObservers;
+NSArray *MTLCopyAllDevicesWithObserver(id *observer, void (^change)(id,NSString *)) {
+    if (observer) {
+        *observer = nil;
+        if (change) {
+            MWDeviceObserver *entry = [[MWDeviceObserver new] autorelease];
+            entry->handler = _Block_copy(change);
+            @synchronized([MWDeviceObserver class]) {
+                if (!deviceObservers) deviceObservers = [NSMutableArray new];
+                [deviceObservers addObject:entry];
+                *observer = entry;
+            }
+        }
+    }
+    return MTLCopyAllDevices();
+}
+void MTLRemoveDeviceObserver(id observer) {
+    if (!observer) return;
+    @synchronized([MWDeviceObserver class]) {
+        [deviceObservers removeObjectIdenticalTo:observer];
+    }
+}
+@interface MWCommitHandler : NSObject {
+@public
+    unsigned phase;
+    void (^invoke)(void);
+}
+@end
+@implementation MWCommitHandler
+- (void)dealloc { if (invoke) _Block_release(invoke); [super dealloc]; }
+@end
+static char commitKey;
+static NSMutableArray *handlers(id frame) {
+    return objc_getAssociatedObject(frame, &commitKey);
+}
+/* Snapshot before calling user code. A handler may schedule work for a
+ * later transaction or reenter the run loop. Keep callbacks off the
+ * dictionary so a nested begin inherits settings only. */
+static void finish_frame(NSMutableArray *stack, void (*draw)(void)) {
+    id frame = stack.lastObject;
+    NSArray *pending = [handlers(frame) retain];
+    objc_setAssociatedObject(frame, &commitKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (stack.count > 1) [stack removeLastObject];
+    else [frame removeAllObjects];
+    @try {
+        for (unsigned phase = 0; phase < 3; ++phase) {
+            if (phase == 2 && draw) draw();
+            for (MWCommitHandler *h in pending)
+                if (h->phase == phase) h->invoke();
+        }
+    } @finally { [pending release]; }
+}
+
 /* The bundled Metal shim draws synchronously. Preserve the per-thread
  * transaction state around nested drawing calls in AppKit. */
 static NSMutableArray *transactions(void) {
@@ -68,9 +167,21 @@ static NSMutableArray *transactions(void) {
     [stack addObject:[[stack.lastObject mutableCopy] autorelease]];
 }
 + (void)commit {
-    NSMutableArray *stack = transactions();
-    if (stack.count > 1) [stack removeLastObject];
-    else [stack.lastObject removeAllObjects];
+    finish_frame(transactions(), NULL);
+}
++ (void)addCommitHandler:(void (^)(void))block forPhase:(unsigned)phase {
+    if (!block || phase > 2) return;
+    id frame = transactions().lastObject;
+    NSMutableArray *pending = handlers(frame);
+    if (!pending) {
+        pending = [NSMutableArray array];
+        objc_setAssociatedObject(frame, &commitKey, pending, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    MWCommitHandler *h = [MWCommitHandler new];
+    h->invoke = _Block_copy(block);
+    h->phase = phase;
+    if (h->invoke) [pending addObject:h];
+    [h release];
 }
 + (void)flush { if (transactions().count == 1) [self commit]; }
 + (void)setValue:(id)value forKey:(NSString *)key {
@@ -89,6 +200,13 @@ static NSMutableArray *transactions(void) {
 @end
 #pragma clang diagnostic pop
 
+void mw_transaction_update(void (*draw)(void)) {
+    NSMutableArray *stack = [NSThread currentThread].threadDictionary[@"Scion.CATransaction.stack"];
+    if (stack.count == 1 && ([stack.lastObject count] || [handlers(stack.lastObject) count]))
+        finish_frame(stack, draw);
+    else draw();
+}
+
 /* Keep the layer tree intact. A foreign Core Animation context ID does
  * not grant access to a remote Windows surface. */
 @interface CALayerHost : CALayer
@@ -96,6 +214,40 @@ static NSMutableArray *transactions(void) {
 @end
 @implementation CALayerHost
 @end
+
+/* CGL discovery on a host with no CGL renderer. A Windows HGLRC cannot
+ * serve as a macOS OpenGL context. Return an unavailable format instead
+ * of leaving the application without a framework discovery entry point. */
+enum { CGLBadFormat=10002, CGLBadRenderer=10003, CGLBadContext=10004,
+       CGLBadDisplay=10006, CGLBadAddress=10014 };
+int CGLQueryRendererInfo(unsigned mask, void **info, int *count) {
+    if (!count || !info) return CGLBadAddress;
+    *count = 0; *info = NULL;
+    return CGLBadDisplay;
+}
+int CGLChoosePixelFormat(const int *attributes, void **format, int *count) {
+    if (!format || !count) return CGLBadAddress;
+    *format = NULL; *count = 0;
+    return CGLBadFormat;
+}
+int CGLCreateContext(void *format, void *share, void **context) {
+    if (!context) return CGLBadAddress;
+    *context = NULL;
+    return CGLBadFormat;
+}
+void *CGLGetCurrentContext(void) { return NULL; }
+int CGLSetCurrentContext(void *context) { return context ? CGLBadContext : 0; }
+const char *CGLErrorString(int error) {
+    switch (error) {
+    case 0: return "no error";
+    case CGLBadFormat: return "no supported CGL pixel format";
+    case CGLBadRenderer: return "invalid CGL renderer";
+    case CGLBadContext: return "invalid CGL context";
+    case CGLBadDisplay: return "no CGL display";
+    case CGLBadAddress: return "invalid CGL address";
+    default: return "unknown CGL error";
+    }
+}
 
 /* AVFoundation device discovery. Scion has no camera/microphone capture
  * bridge or TCC grant. A discovery session has no available devices and

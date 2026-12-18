@@ -132,7 +132,7 @@ static int apply_watch(int fd, GuestKq *q, struct kevent64_s c) {
             if (!p || (p->kind != RECEIVE && p->kind != SET)) return ENOENT;
             if (c.fflags && (!(c.fflags & MACH_RCV_MSG) || !trailer_size(c.fflags) ||
                 (c.fflags & ~(MACH_RCV_MSG|MACH_RCV_LARGE|MACH_RCV_LARGE_IDENTITY|
-                              MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_SEQNO))))) return ENOTSUP;
+                              MACH_RCV_TRAILER_MASK)))) return ENOTSUP;
             if ((c.fflags & MACH_RCV_MSG) && (c.ext[1] > UINT32_MAX || (!c.ext[0] && c.ext[1]))) return EINVAL;
         }
     } else if (c.filter == EVFILT_TIMER) {

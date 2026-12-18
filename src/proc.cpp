@@ -14,6 +14,9 @@
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include <winsock2.h>
 #include <memory>
+#include <sddl.h>
+#include "arm64_container.h"
+extern std::string scion_worker_manifest();
 #endif
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -230,6 +233,22 @@ bool import_spawn_sockets(const char *text) {
 }
 static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd,
                      std::vector<std::string> &env, bool macho) {
+    // The isolated probe stages this executable and bundle under a fresh
+    // read/execute ACL. Only the host launcher may opt in. Never retry a
+    // failed restricted launch with the parent's permissions.
+    const char *package = getenv("SCION_PROBE_CONTAINER_SID");
+    if (package && !macho) return -D_EACCES;
+    scion_lpac::Handle job;
+    if (package) {
+        job.value = CreateJobObjectW(nullptr,nullptr);
+        if (!job.value) return werr();
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+                                                  JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        if (!SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))
+            return werr();
+    }
     if (s->nactions < 0 || (s->nactions && !s->actions)) return -D_EINVAL;
     std::wstring cwd;
     SpawnHandles held;
@@ -273,6 +292,7 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
         case D_SPAWN_OPEN: {
             SpawnFile file;
             const char *path = GP<char>((A)a.path);
+            if (package && (!path || strcmp(path,"/dev/null"))) return -D_EACCES;
             // A relative path after addchdir must not open a parent's file.
             if (!cwd.empty() && path && path[0] != '/') {
                 TRACE("spawn rejected relative open after chdir\n");
@@ -295,6 +315,19 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     }
     std::lock_guard<std::mutex> guard(g_pmu);
     SpawnHandles granted;
+    if (package) {
+        HANDLE query = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(),job.value,GetCurrentProcess(),&query,JOB_OBJECT_QUERY,TRUE,0))
+            return werr();
+        granted.handles.push_back(query);
+        env.erase(std::remove_if(env.begin(), env.end(), [](const auto &s) {
+            return !_strnicmp(s.c_str(),"SCION_LPAC_",11) || !_strnicmp(s.c_str(),"SCION_PROBE_CONTAINER_SID=",26);
+        }),env.end());
+        env.push_back("SCION_LPAC_JOB=" + std::to_string((uintptr_t)query));
+        env.push_back(std::string("SCION_LPAC_SID=") + package);
+        auto manifest = scion_worker_manifest();
+        if (!manifest.empty()) env.push_back("SCION_LPAC_POLICY=" + manifest);
+    }
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -318,6 +351,8 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
             return -45;
         }
         if (file.socket) continue;
+        if (package && GetFileType(file.handle) != FILE_TYPE_PIPE &&
+            GetFileType(file.handle) != FILE_TYPE_CHAR) return -D_EACCES;
         HANDLE h = nullptr;
         if (!DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &h,
                              0, TRUE, DUPLICATE_SAME_ACCESS)) return werr();
@@ -363,7 +398,7 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     block += L'\0';
     std::vector<unsigned char> storage;
     const BOOL inherit = !granted.handles.empty();
-    if (inherit) {
+    if (inherit && !package) {
         SIZE_T size = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
         if (!size) return werr();
@@ -380,16 +415,42 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     PROCESS_INFORMATION pi{};
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
                   (GetConsoleWindow() ? 0 : CREATE_NO_WINDOW) | (transfer.view ? CREATE_SUSPENDED : 0);
-    BOOL ok = CreateProcessW(app.empty() ? nullptr : app.c_str(), cmd.data(), nullptr, nullptr,
-                             inherit, flags, block.data(), cwd.empty() ? nullptr : cwd.c_str(),
-                             &si.StartupInfo, &pi);
+    BOOL ok;
+    if (package) {
+        PSID sid = nullptr;
+        if (!ConvertStringSidToSidA(package,&sid)) return -D_EINVAL;
+        std::wstring dir = app.substr(0, app.find_last_of(L"\\/"));
+        ok = scion_launch_isolated(app.c_str(), cmd.data(), si, flags, block.data(),
+                                   cwd.empty() ? dir.c_str() : cwd.c_str(), &pi, sid, granted.handles);
+        DWORD failure = ok ? ERROR_SUCCESS : GetLastError();
+        LocalFree(sid);
+        if (!ok) {
+            TRACE("LPAC launch failed error=%lu\n",failure);
+            return werr(failure);
+        }
+        JOBOBJECT_BASIC_UI_RESTRICTIONS desktop{JOB_OBJECT_UILIMIT_ALL};
+        if (!AssignProcessToJobObject(job.value,pi.hProcess) ||
+            !SetInformationJobObject(job.value,JobObjectBasicUIRestrictions,&desktop,sizeof(desktop))) {
+            DWORD assignment = GetLastError();
+            TerminateProcess(pi.hProcess,70);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            TRACE("LPAC launch failed error=%lu\n",assignment);
+            return werr(assignment);
+        }
+        TRACE("verified LPAC child pid=%lu\n",pi.dwProcessId);
+    } else {
+        ok = CreateProcessW(app.empty() ? nullptr : app.c_str(), cmd.data(), nullptr, nullptr,
+                            inherit, flags, block.data(), cwd.empty() ? nullptr : cwd.c_str(),
+                            &si.StartupInfo, &pi);
+    }
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
     if (!ok) return werr(error);
-    if (transfer.view) {
+    if (transfer.view || package) {
         // This is our own as-yet unstarted child. Never leave a suspended
         // process behind or run it with a partial descriptor table.
-        if (!transfer.fill(pi.dwProcessId) || ResumeThread(pi.hThread) == (DWORD)-1) {
+        if ((transfer.view && !transfer.fill(pi.dwProcessId)) || ResumeThread(pi.hThread) == (DWORD)-1) {
             TerminateProcess(pi.hProcess,70);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
@@ -397,7 +458,7 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
         }
         for (const auto &entry : files)
             if (entry.second.pass && entry.second.socket) host_forwarded_stdio(entry.second.socket);
-        TRACE("spawn transferred %zu socketpair descriptors to Mach-O child\n",transfer.sockets.size());
+        if (transfer.view) TRACE("spawn transferred %zu socketpair descriptors to Mach-O child\n",transfer.sockets.size());
     }
     CloseHandle(pi.hThread);
     g_children[pi.dwProcessId] = pi.hProcess;
@@ -447,7 +508,9 @@ static A proc_spawn(dspawn *s) {
         if (macho) {
             /* this scion runs it; the arguments are passed as they are (SCION_RAW_ARGS), the program by its Windows
              * path and by the Darwin path it is known by */
-            wchar_t self[MAX_PATH * 2]; GetModuleFileNameW(nullptr, self, MAX_PATH * 2);
+            wchar_t self[MAX_PATH * 2];
+            DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH * 2);
+            if (!n || n >= MAX_PATH * 2) return -D_ENAMETOOLONG;
             quote(cmd, self); quote(cmd, app); quote(cmd, wide(path));
             for (size_t i = 1; i < args.size(); i++) quote(cmd, wide(args[i]));
             env.push_back("SCION_RAW_ARGS=1");
@@ -489,6 +552,18 @@ static A proc_spawn(dspawn *s) {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     A result = spawn_arm64(s, app, cmd, env, macho);
     TRACE("posix_spawn %s -> %ld\n", path.c_str(), (long)result);
+    if (g_trace && macho && result > 0) {
+        // Identify the process role without logging arbitrary user arguments.
+        for (const auto &arg : args) {
+            if (arg.rfind("--type=",0) != 0) continue;
+            for (const char *kind : {"renderer","gpu-process","utility","zygote","broker","plugin","crashpad-handler"})
+                if (arg.compare(7,std::string::npos,kind) == 0) {
+                    TRACE("child role pid=%ld type=%s\n",(long)result,kind);
+                    break;
+                }
+            break;
+        }
+    }
     return result;
 #else
     std::wstring block;

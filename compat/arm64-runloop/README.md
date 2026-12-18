@@ -8,6 +8,8 @@ Build and stage libScionPorts.dylib first for the Mach integration test. In Powe
 
 ~~~powershell
 $out = 'out/runloop'
+./scripts/build-foundation-arm64.ps1 -Llvm (Split-Path $llvm) -GuestDir $stage -Output "$out/foundation"
+Copy-Item "$out/foundation/Foundation.dylib" "$stage/lib" -Force
 ./compat/arm64-runloop/build.ps1 -LlvmBin $llvm -GuestLib "$stage/lib" -Out $out -Test
 Copy-Item "$out/libScionRunLoop.dylib" "$stage/lib" -Force
 & "$stage/scion.exe" (Resolve-Path "$out/runloop-test").Path
@@ -19,6 +21,10 @@ Copy-Item "$out/libScionRunLoop.dylib" "$stage/lib" -Force
 ~~~
 
 The first fixture exercises common and custom modes, repeated signals, cross-thread wakeups, observers, repeating timers, one-shot timers and context ownership. The second covers pre-queued and worker messages, callback-thread identity, invalidation inside the callback, externally destroyed ports and ownership of borrowed names.
+
+## Timer scheduling
+
+Foundation and libScionRunLoop share the timer registration table. Rebuild and stage both libraries together. A timer may belong to multiple modes of one loop. Removing its final mode preserves the timer and allows registration on another loop. Invalidation detaches every mode and releases the callback. The fixture checks mode-specific removal, migration between threads, order and context queries, cancellation by an earlier callback and nested run loops. The next-fire-date query excludes manual source tickets.
 
 ## System power notifications
 

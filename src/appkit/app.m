@@ -260,6 +260,7 @@ static void handle(const MwEvent *h) {
     if (h->type == UI_EV_DPI) load_screens();
     if (w) mw_window_event(w, h);
 }
+extern void mw_transaction_update(void (*draw)(void));
 static int pump(void) {
     int n = 0;
     MwEvent h;
@@ -269,7 +270,7 @@ static int pump(void) {
         if (![NSApp keyWindow] && [NSApp isActive]) [NSApp performSelector:@selector(_mwSetActive:) withObject:nil];
     }
     mw_menu_sync();
-    mw_windows_update();
+    mw_transaction_update(mw_windows_update);
     return n;
 }
 static void main_wake(void) { ui(UI_WAKE, 0, 0, 0, 0, 0); }
@@ -280,7 +281,19 @@ void mw_app_activate(void) {
 }
 
 /* ======================================================================= NSResponder */
+/* A responder can supply a Touch Bar model even on a desktop without
+ * Touch Bar hardware. Keep one model per responder and allow replacement. */
+static char touchBarKey;
 @implementation NSResponder
+- (id)makeTouchBar { return nil; }
+- (void)setTouchBar:(id)bar {
+    objc_setAssociatedObject(self, &touchBarKey, bar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (id)touchBar {
+    id bar = objc_getAssociatedObject(self, &touchBarKey);
+    if (!bar) { bar = [self makeTouchBar]; if (bar) [self setTouchBar:bar]; }
+    return bar;
+}
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return YES; }
 - (BOOL)resignFirstResponder { return YES; }

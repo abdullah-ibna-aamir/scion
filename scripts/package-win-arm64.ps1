@@ -155,13 +155,15 @@ try {
         & "$PSScriptRoot\build-win-arm64.ps1" -Llvm $Llvm -Output $stage -CleanBuild
     }
     Assert-Arm64Host "$stage\scion.exe"
+    & "$PSScriptRoot\build-objc-arm64.ps1" -Llvm $Llvm -GuestDir $stage -Output "$temp\objc"
+    Copy-Item -LiteralPath "$temp\objc\libobjc.A.dylib" -Destination "$stage\lib\libobjc.A.dylib" -Force
     foreach ($framework in 'Foundation','AppKit') {
         $dest = "$temp\$framework"
         & "$PSScriptRoot\build-foundation-arm64.ps1" -Llvm $Llvm -GuestDir $stage -Output $dest -AppKit:($framework -eq 'AppKit')
         Copy-Item -LiteralPath "$dest\$framework.dylib" -Destination "$stage\lib\$framework.dylib" -Force
     }
     # Build only runtime modules. arm64-spawn is a host/guest test pair.
-    $modules = foreach ($name in 'bundle','cf','ports','runloop','zones','tls') {
+    $modules = foreach ($name in 'bundle','cf','ports','runloop','zones','tls','fsevents') {
         Get-Item -LiteralPath "$repo\compat\arm64-$name"
     }
     foreach ($module in $modules) {
@@ -176,7 +178,7 @@ try {
             Copy-Item -LiteralPath $product.FullName -Destination "$stage\lib"
         }
     }
-    foreach ($lib in 'Bundle','CF','Ports','RunLoop','Zones','TLS') {
+    foreach ($lib in 'Bundle','CF','Ports','RunLoop','Zones','TLS','FSEvents') {
         if (!(Test-Path -LiteralPath "$stage\lib\libScion$lib.dylib")) { throw "Missing ARM64 $lib supplement" }
     }
     foreach ($library in (Get-ChildItem -LiteralPath "$stage\lib" -File -Filter '*.dylib')) {
@@ -192,6 +194,13 @@ try {
     }
     & "$PSScriptRoot\build-hex-launcher.ps1" -Llvm $Llvm -Output $stage
     Assert-Arm64Host "$stage\Hex Fiend.exe"
+    $testTools = (New-Item -ItemType Directory -Path "$stage\probes").FullName
+    foreach ($file in 'probe-win-arm64.ps1','stage-probe-container.ps1') {
+        Copy-Item -LiteralPath "$PSScriptRoot\$file" -Destination $testTools
+    }
+    foreach ($file in 'verify-zip-bundle.py','probe-electron-cli.ps1') {
+        Copy-Item -LiteralPath "$repo\tests\windows-arm64\$file" -Destination $testTools
+    }
     @"
 Scion for Windows ARM64
 Extract the entire folder before opening Hex Fiend.exe. It starts the bundled
@@ -205,8 +214,26 @@ together. Scion executes guest code with your user permissions. Use trusted
 inputs only. The launcher keeps a profile and failure logs under
 %LOCALAPPDATA%\ScionHexFiend.
 
-Scion guest libraries are based on v0.4.1 with rebuilt Apple Silicon Foundation
-and AppKit and additional compatibility libraries. See LICENSE,
+Electron and VS Code test utilities
+
+The probes folder includes a ZIP verifier for Python 3 and test scripts
+for PowerShell 7. Use only trusted, original ARM64 Mac releases. Electron
+and VS Code are separate downloads. Run the following in this folder after
+extracting the app with verify-zip-bundle.py and its official SHA-256.
+
+.\probes\probe-electron-cli.ps1 -Scion .\scion.exe -App '.\Visual Studio Code.app'
+.\probes\probe-win-arm64.ps1 -Scion .\scion.exe -App '.\Electron.app' -IsolateChildren -ShortProfile -TimeoutSeconds 12 -WindowReportSeconds 8
+
+Desktop support is experimental. A visible or painted window alone does
+not establish that a renderer works. The optional Windows child-only
+isolation probe uses a restricted read-only application copy, a fresh
+package identity without registration and a single-process job. It can
+leave a large scratch copy and local logs in the probe output folder.
+The parent remains fully trusted. The limited worker policy does not
+provide general macOS Seatbelt or network compatibility.
+
+Scion guest libraries are based on v0.4.1 with a rebuilt Apple Silicon
+Objective-C runtime, Foundation, AppKit and additional libraries. See LICENSE,
 THIRD_PARTY_NOTICES.md and licenses. Hex Fiend's notice is in
 licenses/Hex-Fiend.txt. The app's 308 regular files match the original image.
 The adjacent .scion-links file records eight internal framework links from

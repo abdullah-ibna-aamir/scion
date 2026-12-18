@@ -28,6 +28,80 @@ static void perform(void *p) {
 static void on_timer(CFRunLoopTimerRef timer, void *p) {
     if (++((struct Counts *)p)->fired == 2) CFRunLoopTimerInvalidate(timer);
 }
+static void *try_schedule(void *timer) {
+    @autoreleasepool {
+        CFRunLoopRef other = CFRunLoopGetCurrent();
+        CFRunLoopAddTimer(other, timer, kCFRunLoopDefaultMode);
+        int added = CFRunLoopContainsTimer(other, timer, kCFRunLoopDefaultMode);
+        CFRunLoopRemoveTimer(other, timer, kCFRunLoopDefaultMode);
+        return added ? timer : NULL;
+    }
+}
+static int check_timers(CFRunLoopRef rl) {
+    struct Counts c = {0};
+    CFRunLoopMode own=(CFRunLoopMode)@"timerOnly", later=(CFRunLoopMode)@"later";
+    CFRunLoopTimerContext ctx={.info=&c,.retain=keep,.release=drop}, snapshot={0};
+    CFAbsoluteTime date=CFAbsoluteTimeGetCurrent()+100;
+    CFRunLoopTimerRef t=CFRunLoopTimerCreate(NULL,date,1,0,-7,on_timer,&ctx);
+    CHECK(t && c.refs == 1 && CFRunLoopTimerGetOrder(t)==-7);
+    CFRunLoopTimerGetContext(t,&snapshot);
+    CHECK(snapshot.info==&c && snapshot.retain==keep && snapshot.release==drop);
+    CFRunLoopAddTimer(rl,t,own);
+    CFRunLoopAddTimer(rl,t,own);
+    CFRunLoopAddTimer(rl,t,kCFRunLoopCommonModes);
+    CFRunLoopAddCommonMode(rl,later);
+    CHECK(CFRunLoopContainsTimer(rl,t,kCFRunLoopCommonModes));
+    CHECK(CFRunLoopContainsTimer(rl,t,kCFRunLoopDefaultMode));
+    CHECK(CFRunLoopGetNextTimerFireDate(rl,later)==date);
+    CFRunLoopRemoveTimer(rl,t,kCFRunLoopDefaultMode);
+    CHECK(!CFRunLoopContainsTimer(rl,t,kCFRunLoopDefaultMode));
+    CHECK(CFRunLoopContainsTimer(rl,t,later));
+    CFRunLoopRemoveTimer(rl,t,kCFRunLoopCommonModes);
+    CHECK(!CFRunLoopContainsTimer(rl,t,later) && !CFRunLoopGetNextTimerFireDate(rl,later));
+    CHECK(CFRunLoopContainsTimer(rl,t,own) && CFRunLoopTimerIsValid(t));
+    pthread_t worker;
+    void *value=NULL;
+    CHECK(!pthread_create(&worker,NULL,try_schedule,t));
+    CHECK(!pthread_join(worker,&value) && !value && CFRunLoopContainsTimer(rl,t,own));
+    CFRunLoopRemoveTimer(rl,t,own);
+    CHECK(!CFRunLoopContainsTimer(rl,t,own) && c.refs==1);
+    CHECK(!pthread_create(&worker,NULL,try_schedule,t));
+    CHECK(!pthread_join(worker,&value) && value==t);
+    CFRunLoopTimerSetNextFireDate(t,0);
+    CFRunLoopRunInMode(own,0.002,1);
+    CHECK(!c.fired && CFRunLoopTimerIsValid(t));
+    [(NSRunLoop *)rl addTimer:(NSTimer *)t forMode:(NSString *)own];
+    CHECK(CFRunLoopContainsTimer(rl,t,own));
+    CFRunLoopRunInMode(own,0.02,1);
+    CHECK(c.fired==1);
+    CFRunLoopTimerInvalidate(t);
+    CFRunLoopTimerGetContext(t,&snapshot);
+    CHECK(!snapshot.info && !c.refs && !CFRunLoopContainsTimer(rl,t,own));
+    CFRelease(t);
+
+    __block int a=0,b=0;
+    CFRunLoopTimerRef late=CFRunLoopTimerCreateWithHandler(NULL,0,0,0,0,^(CFRunLoopTimerRef self) {
+        if (self && ++b==1) CFRunLoopRunInMode(own,0.001,1);
+    });
+    CFRunLoopTimerRef early=CFRunLoopTimerCreateWithHandler(NULL,0,1,0,0,^(CFRunLoopTimerRef self) {
+        ++a;
+        CFRunLoopRemoveTimer(rl,late,own);
+        CFRunLoopRemoveTimer(rl,self,own);
+    });
+    CFRunLoopAddTimer(rl,early,own);
+    CFRunLoopAddTimer(rl,late,own);
+    CFRunLoopRunInMode(own,0.02,1);
+    CHECK(a==1 && !b && CFRunLoopTimerIsValid(early) && CFRunLoopTimerIsValid(late));
+    CHECK(!CFRunLoopContainsTimer(rl,early,own) && !CFRunLoopContainsTimer(rl,late,own));
+    CFRunLoopAddTimer(rl,late,own);
+    CFRunLoopRunInMode(own,0.02,1);
+    CHECK(b==1 && !CFRunLoopTimerIsValid(late));
+    CFRunLoopTimerInvalidate(early);
+    CFRelease(early);
+    CFRelease(late);
+    puts("TIMER REMOVAL OK: modes, context, migration and removal within a callback");
+    return 0;
+}
 static void on_observer(CFRunLoopObserverRef observer, CFOptionFlags activity, void *p) {
     struct Counts *c = p;
     if (!observer) ++c->badOrder;
@@ -68,6 +142,7 @@ int main(void) {
     @autoreleasepool {
         CFRunLoopRef rl = CFRunLoopGetCurrent();
         CHECK(rl && rl == CFRunLoopGetMain());
+        CHECK(!check_timers(rl));
         CFRunLoopSourceContext ctx = {.info=&c, .retain=keep, .release=drop,
                                        .schedule=schedule, .cancel=cancel, .perform=perform};
         CFRunLoopSourceRef source = CFRunLoopSourceCreate(NULL, 17, &ctx);
@@ -86,6 +161,7 @@ int main(void) {
         CFRunLoopAddCommonMode(rl, custom);
         CFRunLoopRunInMode(custom, 0.05, 1);
         CHECK(c.fired == 1 && c.mode == 1);
+        CHECK(!CFRunLoopGetNextTimerFireDate(rl,custom));
         CFRunLoopSourceSignal(source);
         CFRunLoopSourceSignal(source);
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 1);

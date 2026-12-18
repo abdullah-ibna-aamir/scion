@@ -167,6 +167,7 @@ static std::string locate(const std::string &name, Image *loader) {
         {"libc++abi", "libc++.1"}, {"libc++", "libc++.1"},
         {"libswiftUniformTypeIdentifiers", "UniformTypeIdentifiers"},   /* the Swift overlay ships inside scion's framework */
         {"libswiftIOKit", "AppKit"},
+        {"OpenGL", "AppKit"},
     };
     if (!name.rfind("@rpath/", 0)) {
         std::vector<std::string> rp = loader->rpaths;
@@ -242,6 +243,10 @@ Image *load_all(const std::string &main_path) {
             if (!ports->syms.count(symbol)) die("incompatible libScionPorts");
             g_libsys->syms[symbol] = ports->syms.at(symbol);
         }
+        for (auto symbol : {"_mig_get_reply_port","_mig_put_reply_port","_mig_dealloc_reply_port","_mach_reply_port","_pid_for_task"}) {
+            auto entry = ports->syms.find(symbol);
+            if (entry != ports->syms.end()) g_libsys->syms[symbol] = entry->second;
+        }
         for (auto suffix : {"create", "cancel"}) {
             std::string base = std::string("_dispatch_source_") + suffix;
             auto impl = ports->syms.find("_scion" + base);
@@ -282,7 +287,7 @@ Image *load_all(const std::string &main_path) {
     // The constant literal @{} uses a global object in newer SDKs.
     // Its layout is fixed by NSConstantDictionary in foundation/constlit.m.
     if (Image *foundation = find_image("/Foundation.dylib")) {
-        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib", "libScionTLS.dylib"}) {
+        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib", "libScionTLS.dylib", "libScionFSEvents.dylib"}) {
             auto path = g_lib_dir + "/" + name;
             if (!file_exists(path)) continue;
             Image *extra = load_rec(path, cpu);
@@ -291,7 +296,11 @@ Image *load_all(const std::string &main_path) {
             // placeholders intended for Go command-line tools.
             for (auto &[sym, value] : extra->syms) {
                 if (!sym.rfind("_CF", 0)) foundation->syms.try_emplace(sym, value);
-                if (!sym.rfind("_notify_", 0)) g_libsys->syms[sym] = value;
+                if (sym == "_CFDataCreate" || sym == "_CFDataGetBytePtr" || sym == "_CFDataGetLength")
+                    g_libsys->syms[sym] = value;
+                if (!sym.rfind("_notify_", 0) || !sym.rfind("_FSEvent", 0)) g_libsys->syms[sym] = value;
+                if (!sym.rfind("_TIS", 0) || !sym.rfind("_kTIS", 0) || !sym.rfind("_LMGetKbd", 0)
+                        || sym == "_UCKeyTranslate") g_libsys->syms[sym] = value;
             }
         }
         static uint64_t empty_dict[5]{};

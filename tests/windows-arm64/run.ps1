@@ -1,5 +1,7 @@
 #requires -Version 7.0
 # Cross-compile Darwin ARM64 guests and exercise the native Windows ARM64 host.
+# ZIP tests use the Python 3 standard library. Use -RequireZipVerifier in CI
+# to fail when Python is unavailable, or -Python to supply an interpreter.
 [CmdletBinding()]
 param(
     [string]$Llvm = $env:LLVM_MINGW,
@@ -12,6 +14,9 @@ param(
     [switch]$MachMemory,
     [switch]$Pages,
     [switch]$Supplements,
+    [switch]$Isolation,
+    [switch]$RequireZipVerifier,
+    [string]$Python,
     [ValidateRange(5,600)][int]$TimeoutSec = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -20,6 +25,14 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
 }
 if (!$Llvm) { throw 'Set LLVM_MINGW or pass -Llvm pointing at your extracted LLVM-MinGW folder.' }
 if ($NoGui -and $HexFiend) { throw 'Omit -NoGui when testing Hex Fiend.' }
+if ($Python) {
+    $Python = (Resolve-Path -LiteralPath $Python).Path
+} else {
+    # Avoid invoking an App Installer shortcut on machines without Python.
+    $Python = Get-Command -CommandType Application -Name python.exe,python3.exe -All -ErrorAction SilentlyContinue |
+        Where-Object Source -NotMatch '\\Microsoft\\WindowsApps\\' | Select-Object -First 1 -ExpandProperty Source
+}
+if (!$Python -and $RequireZipVerifier) { throw 'ZIP tests require Python 3. Pass -Python with the interpreter path.' }
 $repo = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 $cc = (Resolve-Path -LiteralPath "$Llvm\bin\clang.exe").Path
 $ld = (Resolve-Path -LiteralPath "$Llvm\bin\ld.lld.exe").Path
@@ -56,10 +69,12 @@ function New-Guest {
     # Keep Scion's tests/build.sh link order. libSystem also exports fallback
     # CFRunLoop symbols, which must not shadow Foundation's implementation.
     $libraries = @()
-    if ($Source.EndsWith('.m')) {
+    if ($Source.EndsWith('.m') -or $Source.EndsWith('.mm')) {
         $flags += @('-fobjc-runtime=macosx-11','-fobjc-exceptions','-fconstant-cfstrings',
                     '-Wno-objc-property-no-attribute','-Wno-protocol')
-        if ($Kind -in 'Freestanding','Supplement') {
+        if ($Kind -eq 'ObjCXX') {
+            $flags += @('-fno-objc-arc','-fno-exceptions','-fno-objc-exceptions')
+        } elseif ($Kind -in 'Freestanding','Supplement') {
             $flags += @('-fno-objc-arc','-funwind-tables','-fno-objc-constant-literals')
         } else {
             $flags += '-fobjc-arc'
@@ -67,7 +82,7 @@ function New-Guest {
         # Older guest Foundation releases lack Clang 23's empty-dictionary object.
         if ($Name -eq 'foundation2') { $flags += '-fno-objc-constant-literals' }
         if ($Kind -eq 'AppKit') { $libraries += "$lib\AppKit.dylib" }
-        if ($Kind -ne 'ObjC') { $libraries += "$lib\Foundation.dylib" }
+        if ($Kind -notin 'ObjC','ObjCXX') { $libraries += "$lib\Foundation.dylib" }
         $libraries += "$lib\libobjc.A.dylib"
     }
     $libraries += "$lib\libSystem.B.dylib"
@@ -84,7 +99,7 @@ function New-Guest {
 function Invoke-GuestTest {
     param([string]$Name, [string]$Expected, [int]$ExitCode = 0,
           [string]$TestDir = $run, [string]$Program = "$TestDir\$Name", [string[]]$Parameters = @(),
-          [string]$Launcher = $hostPath)
+          [string]$Launcher = $hostPath, [string]$ExpectedTrace = '', [switch]$HostTool)
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Launcher
     $start.WorkingDirectory = $TestDir
@@ -100,7 +115,8 @@ function Invoke-GuestTest {
     $start.Environment['SystemRoot'] = [Environment]::GetFolderPath('Windows')
     $start.Environment['windir'] = $start.Environment['SystemRoot']
     $start.Environment['PATH'] = [Environment]::SystemDirectory
-    foreach ($key in 'LOCALAPPDATA','TEMP','TMP','USERPROFILE','APPDATA') {
+    $start.Environment['PATHEXT'] = '.COM;.EXE'
+    foreach ($key in 'HOME','LOCALAPPDATA','TEMP','TMP','USERPROFILE','APPDATA') {
         $start.Environment[$key] = $TestDir
     }
     $start.Environment['SCION_ARCH'] = 'arm64'
@@ -128,17 +144,21 @@ function Invoke-GuestTest {
     }
     [IO.File]::WriteAllText("$TestDir\$Name.stdout.txt",$stdout)
     [IO.File]::WriteAllText("$TestDir\$Name.stderr.txt",$stderr)
-    $native = $stderr -match 'native ARM64 direct execution'
+    $native = if (!$HostTool) { $stderr -match 'native ARM64 direct execution' }
     $matchesOutput = $stdout -cmatch $Expected
-    $passed = !$timeout -and $native -and ($rc -eq $ExitCode) -and $matchesOutput
+    $matchesTrace = !$ExpectedTrace -or $stderr -cmatch $ExpectedTrace
+    $passed = !$timeout -and ($HostTool -or $native) -and ($rc -eq $ExitCode) -and $matchesOutput -and $matchesTrace
     $status = if ($passed) { 'PASS' } elseif ($timeout) { 'TIMEOUT' } else { 'FAIL' }
     $cases.Add([pscustomobject]@{
         test=$Name; status=$status; milliseconds=$timer.ElapsedMilliseconds; native=$native
         actualExit=$rc; expectedExit=$ExitCode; outputMatched=$matchesOutput; outputPattern=$Expected
+        traceMatched=$matchesTrace
     })
     Write-Host ("{0,-7} {1,-17} exit {2,4}  {3,6} ms" -f $status,$Name,$rc,$timer.ElapsedMilliseconds)
     if (!$passed) {
-        Write-Host "  Expected exit $ExitCode and output /$Expected/ with the native trace marker."
+        Write-Host "  Expected exit $ExitCode and output /$Expected/."
+        if (!$HostTool -and !$native) { Write-Host '  Missing direct ARM64 execution marker.' }
+        if (!$matchesTrace) { Write-Host "  Missing trace /$ExpectedTrace/." }
         ($stdout + $stderr).TrimEnd() -split '\r?\n' | Select-Object -Last 4 | ForEach-Object { Write-Host "  $_" }
     }
 }
@@ -146,6 +166,7 @@ function Invoke-GuestTest {
 New-Guest hello "$PSScriptRoot\hello.c" -Extra '-no_fixup_chains'
 New-Guest hello_chained "$PSScriptRoot\hello.c" -Extra '-fixup_chains'
 New-Guest threadio "$PSScriptRoot\threadio.c"
+$nested = & "$PSScriptRoot\test-nested-framework.ps1" -Llvm $Llvm -Scion $hostPath -OutDir $run -BuildOnly
 if ($Pages) {
     New-Guest pages "$PSScriptRoot\pages.c" -Extra @('-U','_mach_make_memory_entry_64','-U','_mach_vm_map')
 }
@@ -163,6 +184,12 @@ if ($Supplements) {
         @{ Name='ports';    Source='ports\test.c';           Libs=@('Ports');           Expected='PORTS OK: 8192 lifetimes on 8 threads' }
         @{ Name='dispatch'; Source='ports\dispatch-test.c'; Libs=@('Ports');           Expected='DISPATCH OK:' }
         @{ Name='parent_ipc'; Source='ports\parent-ipc-test.c'; Libs=@('Ports');       Expected='PARENT IPC OK:' }
+        @{ Name='trailer'; Source='ports\trailer-test.c'; Libs=@('Ports'); Expected='TRAILER OK: verified'; Link=@('-U','_getppid') }
+        @{ Name='fsevents'; Source='fsevents\test.m'; Libs=@('FSEvents'); Expected='FSEVENTS OK:' }
+        @{ Name='timer_race'; Source='runloop\timer-race-test.m'; Libs=@('RunLoop'); Expected='TIMER RACE OK:' }
+        @{ Name='policy'; Source='zones\policy-test.c'; Libs=@(); Freestanding=$true; Expected='POLICY OK:'; Link=@('-U','_scion_policy_prepare','-U','_scion_policy_enforce') }
+        @{ Name='parent_memory'; Source='ports\parent-memory-test.c'; Libs=@('Ports'); Expected='CHILD MEMORY OK:'; Link=@('-U','_getppid','-U','_mach_make_memory_entry_64','-U','_mach_vm_map') }
+        @{ Name='channel'; Source='ports\channel-test.c'; Libs=@('Ports'); Expected='CHANNEL OK:'; Link=@('-U','_getppid','-U','_mach_make_memory_entry_64','-U','_mach_vm_map') }
         @{ Name='runloop';  Source='runloop\test.m';         Libs=@('RunLoop');         Expected='(?s)SOURCE OK:.*OBSERVER OK:.*RUNLOOP OK:' }
         @{ Name='reachability'; Source='runloop\reachability-test.m'; Libs=@('RunLoop'); Expected='REACHABILITY OK:' }
         @{ Name='power';    Source='runloop\power-test.m';   Libs=@('RunLoop');         Expected='POWER REGISTER OK:' }
@@ -192,9 +219,12 @@ New-Guest gcd "$repo\tests\c\gcd.c"
 New-Guest mylib.dylib "$repo\tests\c\dylib\mylib.c" -Extra '-dylib','-install_name','@rpath/mylib.dylib'
 New-Guest tlv "$repo\tests\c\dylib\main.c" -Extra '-rpath','@executable_path',"$run\mylib.dylib"
 New-Guest runtime "$repo\tests\objc\runtime.m" -Kind ObjC
+New-Guest construct "$PSScriptRoot\construct.mm" -Kind ObjCXX
 New-Guest appleevents "$PSScriptRoot\appleevents.m"
 New-Guest proc_exit "$PSScriptRoot\proc_exit.c"
 New-Guest pipes "$PSScriptRoot\pipes.c"
+New-Guest process_limits "$PSScriptRoot\process-limits.c" -Extra @('-U','_task_name_for_pid','-U','_posix_spawnattr_set_csm_np','-U','_task_policy_get','-U','_task_policy_set')
+New-Guest kqueue "$PSScriptRoot\kqueue.c"
 if ($Pages) { New-Guest shared "$PSScriptRoot\shared.c" -Extra @('-U','_msync','-U','_msync$NOCANCEL') }
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     New-Guest $name "$repo\tests\objc\$name.m"
@@ -202,17 +232,29 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
+    New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
     New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
     New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
     New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit -Extra @('-U','_LSSetDefaultHandlerForURLScheme','-U','_LSRegisterURL')
     New-Guest images "$PSScriptRoot\images.m" -Kind AppKit -Extra @("$lib\Metal.dylib")
+    New-Guest surface "$PSScriptRoot\surface.m" -Kind AppKit
     New-Guest spelling "$PSScriptRoot\spelling.m" -Kind AppKit
 }
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
 Invoke-GuestTest hello_chained 'HELLO ARM64 argc=2 result=42 fraction=1\.25' 37 -Parameters 'extra'
 Invoke-GuestTest threadio 'PTHREAD TLS OK\r?\nFILE IO OK'
+foreach ($check in $nested) { Invoke-GuestTest @check }
+if ($Isolation) {
+    Invoke-GuestTest lpac 'LPAC OK: ARM64' -HostTool -Launcher "$PSHOME\pwsh.exe" -Program '-NoProfile' -Parameters @(
+        '-File',"$PSScriptRoot\test-lpac.ps1",'-Llvm',(Resolve-Path -LiteralPath $Llvm).Path,'-Out',"$run\lpac")
+}
+if ($Python) {
+    Invoke-GuestTest zip_bundle '^ZIP BUNDLE OK:' -HostTool -Launcher $Python -Program '-I' -Parameters @('-B',"$PSScriptRoot\test-zip-bundle.py")
+} else {
+    Write-Warning 'SKIP zip_bundle (no Python 3 found). Pass -Python with the interpreter path.'
+}
 if ($Symlinks) {
     Invoke-GuestTest local_socket 'PRIVATE DIRECTORY OK\r?\nLOCAL SOCKET OK\r?\nSYMLINK OK' -Parameters 'links'
 } elseif ($LocalSocket) {
@@ -232,9 +274,12 @@ Invoke-GuestTest atomics 'ATOMICS OK'
 Invoke-GuestTest gcd 'failures=0'
 Invoke-GuestTest tlv 'dylib @rpath OK' 42
 Invoke-GuestTest runtime 'all OK'
+Invoke-GuestTest construct 'CONSTRUCT OK:'
 Invoke-GuestTest appleevents 'APPLE EVENTS OK'
 Invoke-GuestTest proc_exit 'PROC EXIT OK:'
 Invoke-GuestTest pipes 'PIPES OK:'
+Invoke-GuestTest process_limits 'LIMITS OK:'
+Invoke-GuestTest kqueue 'KQUEUE OK:'
 if ($Pages) { Invoke-GuestTest shared '(?s)SHARED FILE OK:.*SHARED CLEANUP OK:' }
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     Invoke-GuestTest $name ($name.ToUpperInvariant() + ' OK')
@@ -242,11 +287,13 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
+    Invoke-GuestTest keyboard 'KEYBOARD OK:'
     Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
     Invoke-GuestTest eventpump 'EVENT PUMP OK'
     Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
     Invoke-GuestTest workspace 'WORKSPACE OK'
     Invoke-GuestTest images 'IMAGES OK'
+    Invoke-GuestTest surface 'SURFACE OK:'
     Invoke-GuestTest spelling 'SPELLING OK'
 }
 if ($HexFiend) {

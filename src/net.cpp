@@ -3,9 +3,9 @@
  * gets Darwin's errnos back; this file translates.
  *
  * kqueue: EVFILT_USER (Go's netpoll wakeup) and EVFILT_READ / EVFILT_WRITE on sockets (on Linux, on anything epoll
- * takes). Linux maps it onto epoll (EV_CLEAR is EPOLLET). Windows has no readiness notification to wait on together
- * with an event, so a kqueue there is a list of registrations polled with WSAPoll, plus a pair of loopback UDP sockets
- * that wake the waiter; EV_CLEAR (edge-triggered) is emulated: a reported registration stays quiet until the guest gets
+ * takes). Linux maps it onto epoll (EV_CLEAR is EPOLLET). On Windows socket-free queues wait on a Win32 event.
+ * Socket registrations use WSAPoll and a lazily opened loopback UDP wake pair. EV_CLEAR (edge-triggered)
+ * is emulated: a reported registration stays quiet until the guest gets
  * EAGAIN on that socket again, which is what code using edge triggering waits for. */
 #include "scion.h"
 #ifdef _WIN32
@@ -677,8 +677,45 @@ struct Kq {
     std::map<std::pair<int, int>, Reg> regs;   /* (fd, filter) */
     uint64_t user_ident = 0, user_udata = 0; uint16_t user_flags = 0; bool user_on = false, user_fired = false;
 #ifdef _WIN32
-    Sock wake_rx = BAD_SOCK, wake_tx = BAD_SOCK; int waiting = 0;
-    void wake() { if (waiting) { char b = 0; send(wake_tx, &b, 1, 0); } }
+    HANDLE event = nullptr;
+    Sock wake_rx = BAD_SOCK, wake_tx = BAD_SOCK;
+    unsigned eventWaiters = 0, socketWaiters = 0;
+    bool closed = false, triedPair = false;
+    ~Kq() {
+        if (event) CloseHandle(event);
+        if (wake_rx != BAD_SOCK) closesocket(wake_rx);
+        if (wake_tx != BAD_SOCK) closesocket(wake_tx);
+    }
+    // Called under mu only when the guest has an actual socket to poll.
+    // Restricted children may have no Winsock access at all.
+    bool preparePair() {
+        if (triedPair) return wake_rx != BAD_SOCK;
+        triedPair = true;
+        net_init();
+        Sock rx = socket(AF_INET, SOCK_DGRAM, 0), tx = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int al = sizeof(addr);
+        u_long one = 1;
+        if (rx == BAD_SOCK || tx == BAD_SOCK || bind(rx, (sockaddr *)&addr, sizeof(addr)) ||
+            getsockname(rx, (sockaddr *)&addr, &al) || connect(tx, (sockaddr *)&addr, sizeof(addr)) ||
+            ioctlsocket(rx, FIONBIO, &one) || ioctlsocket(tx, FIONBIO, &one)) {
+            if (rx != BAD_SOCK) closesocket(rx);
+            if (tx != BAD_SOCK) closesocket(tx);
+            return false;
+        }
+        wake_rx = rx;
+        wake_tx = tx;
+        return true;
+    }
+    void wake() {
+        if (eventWaiters) SetEvent(event);
+        if (socketWaiters && wake_tx != BAD_SOCK) {
+            char byte = 0;
+            send(wake_tx, &byte, 1, 0);
+        }
+    }
 #else
     int ep = -1, evfd = -1;
 #endif
@@ -714,18 +751,12 @@ static void rearm(int fd, int filter) {
 #endif
 
 HCABI A hc_kqueue(A, A, A, A, A, A) {
-    net_init();
     auto k = std::make_shared<Kq>();
 #ifdef _WIN32
-    /* the wakeup: a datagram from wake_tx to wake_rx, both on the loopback interface */
-    k->wake_rx = socket(AF_INET, SOCK_DGRAM, 0); k->wake_tx = socket(AF_INET, SOCK_DGRAM, 0);
-    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); int al = sizeof a;
-    if (k->wake_rx == BAD_SOCK || k->wake_tx == BAD_SOCK || bind(k->wake_rx, (sockaddr *)&a, sizeof a)
-        || getsockname(k->wake_rx, (sockaddr *)&a, &al) || connect(k->wake_tx, (sockaddr *)&a, sizeof a)) {
-        A e = neg(); closesocket(k->wake_rx); closesocket(k->wake_tx); return e;
-    }
-    u_long one = 1; ioctlsocket(k->wake_rx, FIONBIO, &one);
+    k->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!k->event) return -D_ENOMEM;
     int fd = host_fd_add_kqueue();
+    if (fd < 0) return -D_EMFILE;
 #else
     k->ep = epoll_create1(EPOLL_CLOEXEC);
     k->evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -758,7 +789,11 @@ void net_fd_closed(int fd) {
     }
     if (gone) {
 #ifdef _WIN32
-        closesocket(gone->wake_rx); closesocket(gone->wake_tx);
+        // A blocked kevent holds a shared pointer. Signal it now and let
+        // the final reference close the handles after the wait returns.
+        std::lock_guard<std::mutex> l(gone->mu);
+        gone->closed = true;
+        gone->wake();
 #else
         close(gone->evfd);   /* (ep is fd itself: hc_close closes it) */
 #endif
@@ -883,8 +918,10 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
 #ifdef _WIN32
         std::vector<WSAPOLLFD> w;
         std::vector<int> fds;   /* w[i + 1] polls fds[i] */
+        bool havePair = false;
         {
             std::lock_guard<std::mutex> l(k->mu);
+            if (k->closed) return -D_EBADF;
             if (k->user_on && k->user_fired) ms = 0;
 #ifdef SCION_WINDOWS_ARM64_NATIVE
             // WSAPoll can't wait on process handles. Bound the interval
@@ -910,16 +947,36 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
                 if (!fds.empty() && fds.back() == r.first.first) { w.back().events |= rd ? POLLRDNORM : POLLWRNORM; continue; }
                 x.fd = s; x.events = rd ? POLLRDNORM : POLLWRNORM; w.push_back(x); fds.push_back(r.first.first);
             }
-            k->waiting++;
+            if (fds.empty()) {
+                ++k->eventWaiters;
+            } else {
+                havePair = k->preparePair();
+                if (havePair) w[0].fd = k->wake_rx;
+                else if (ms < 0 || ms > 16) ms = 16; // sockets usable, loopback denied
+                ++k->socketWaiters;
+            }
         }
-        int r = WSAPoll(w.data(), (ULONG)w.size(), ms);
+        int r = 0, error = 0;
+        DWORD waited = WAIT_TIMEOUT;
+        if (fds.empty()) {
+            waited = WaitForSingleObject(k->event, ms < 0 ? INFINITE : (DWORD)ms);
+        } else {
+            unsigned skip = havePair ? 0 : 1;
+            r = WSAPoll(w.data() + skip, (ULONG)w.size() - skip, ms);
+            if (r < 0) error = WSAGetLastError();
+        }
         std::lock_guard<std::mutex> l(k->mu);
-        k->waiting--;
+        if (fds.empty()) {
+            --k->eventWaiters;
+            if (waited == WAIT_FAILED) return -D_EIO;
+            if (waited == WAIT_OBJECT_0 && !k->closed) ResetEvent(k->event);
+        } else --k->socketWaiters;
+        if (k->closed) return -D_EBADF;
         if (r < 0) {   /* a socket in the set was closed meanwhile: its registrations are gone, poll again */
-            if (WSAGetLastError() != WSAENOTSOCK) return neg();
+            if (error != WSAENOTSOCK) return -derrno(error);
             continue;
         }
-        if (w[0].revents) { char b[64]; while (recv(k->wake_rx, b, sizeof b, 0) > 0) {} }
+        if (havePair && w[0].revents) { char b[64]; while (recv(k->wake_rx, b, sizeof b, 0) > 0) {} }
 #ifdef SCION_WINDOWS_ARM64_NATIVE
         for (auto it = k->children.begin(); it != k->children.end() && out < nev;) {
             auto &watch = it->second;

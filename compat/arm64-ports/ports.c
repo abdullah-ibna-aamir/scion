@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mig.h>
 #include <mach/notify.h>
 #include <mach/semaphore.h>
 #include <mach/sync_policy.h>
@@ -20,11 +21,12 @@
 enum { COUNT = SCION_PORT_SLOTS, MAX_REFS = 65535, MAX_MESSAGE = 1024*1024, MAX_BUFFER = 16*1024*1024 };
 typedef struct Message {
     struct Message *next;
-    uint64_t reply;
+    uint64_t reply, channelReply;
     struct Message *localOnce;
     mach_port_name_t localReply;
     mach_msg_size_t size;
-    uint8_t data[];
+    uint32_t senderPid;
+    _Alignas(8) uint8_t data[];
 } Message;
 typedef struct Waiter {
     struct Waiter *next;
@@ -35,7 +37,7 @@ typedef struct {
     mach_port_name_t set;
     uint32_t refs, makes, qlimit, flags;
     uint64_t context;
-    enum { RECEIVE, SET, DEAD, SEMAPHORE, SEND_ONCE, REMOTE, REMOTE_ONCE } kind;
+    enum { RECEIVE, SET, DEAD, SEMAPHORE, SEND_ONCE, REMOTE, REMOTE_ONCE, PID_ONLY } kind;
     Message *head, *tail;
     uint32_t queued, sequence;
     Waiter *first, *last;
@@ -46,6 +48,9 @@ typedef struct {
     unsigned reservations, inFlight;
     unsigned published, holdsGrant;
     uint64_t remote, awaiting;
+    uint64_t channel;
+    unsigned channelPending, channelSender;
+    uint32_t foreignPid;
     Message *pending;
 } Port;
 
@@ -62,6 +67,10 @@ static int remote_lookup_locked(const char *service, mach_port_t *out);
 static void export_ipc_locked(const char *service, Port *p);
 static void unexport_ipc_locked(Port *p);
 extern void scion_ipc_close(uint64_t) __attribute__((weak_import));
+extern int64_t scion_ipc_channel(uint64_t,unsigned,uint32_t) __attribute__((weak_import));
+static int transfer_channel_locked(mach_msg_port_descriptor_t *,unsigned);
+static void detach_channel_locked(Port *);
+static void discard_channel_reply_locked(Message *);
 
 /* The host owns memory entries and their lifetime. Explicitly reject
  * foreign names on older hosts without the corresponding entry points. */
@@ -81,7 +90,7 @@ static void unlock_notify(void);
 
 static Port *lookup(mach_port_name_t name) {
     Port *p = &ports[name % COUNT];
-    return name && p->name == name ? p : NULL;
+    return name && p->name == name && !p->channelPending ? p : NULL;
 }
 
 int scion_port_watch(unsigned name, ScionPortEvent event) {
@@ -124,7 +133,8 @@ kern_return_t mach_port_construct(ipc_space_t task, mach_port_options_ptr_t opt,
     if (!opt || !name) return KERN_INVALID_ARGUMENT;
     *name = MACH_PORT_NULL;
     const uint32_t supported = MPO_CONTEXT_AS_GUARD | MPO_QLIMIT | MPO_INSERT_SEND_RIGHT |
-                                MPO_STRICT | MPO_IMMOVABLE_RECEIVE | MPO_TEMPOWNER;
+                                MPO_STRICT | MPO_IMMOVABLE_RECEIVE | MPO_TEMPOWNER |
+                                MPO_IMPORTANCE_RECEIVER;
     if (opt->flags & ~supported) return KERN_NOT_SUPPORTED;
     if ((opt->flags & MPO_STRICT) && !(opt->flags & MPO_CONTEXT_AS_GUARD)) return KERN_INVALID_ARGUMENT;
     uint32_t qlimit = (opt->flags & MPO_QLIMIT) ? opt->mpl.mpl_qlimit : MACH_PORT_QLIMIT_DEFAULT;
@@ -146,9 +156,55 @@ kern_return_t mach_port_allocate(ipc_space_t task, mach_port_right_t right, mach
     }
 }
 
+/* MIG caches an ordinary receive right in thread-specific storage. A
+ * timeout discards that right so a late reply cannot satisfy the next RPC.
+ * Pthread exit must do the same, even if the user never returned the port. */
+static pthread_key_t migKey;
+static int migKeyReady;
+static void release_mig_reply(void *value) {
+    mach_port_name_t name = (mach_port_name_t)(uintptr_t)value;
+    if (name) mach_port_mod_refs(mach_task_self(),name,MACH_PORT_RIGHT_RECEIVE,-1);
+}
+mach_port_name_t mach_reply_port(void) {
+    mach_port_name_t name = MACH_PORT_NULL;
+    mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&name);
+    return name;
+}
+mach_port_t mig_get_reply_port(void) {
+    pthread_mutex_lock(&lock);
+    if (!migKeyReady) {
+        if (pthread_key_create(&migKey,release_mig_reply)) RETURN(MACH_PORT_NULL);
+        migKeyReady = 1;
+    }
+    mach_port_name_t name = (mach_port_name_t)(uintptr_t)pthread_getspecific(migKey);
+    Port *p = lookup(name);
+    if (!p || p->kind != RECEIVE) {
+        if (create_locked(&name,(Port){.kind=RECEIVE,.qlimit=MACH_PORT_QLIMIT_DEFAULT}))
+            RETURN(MACH_PORT_NULL);
+        if (pthread_setspecific(migKey,(void *)(uintptr_t)name)) {
+            *lookup(name) = (Port){0};
+            RETURN(MACH_PORT_NULL);
+        }
+    }
+    RETURN(name);
+}
+void mig_put_reply_port(mach_port_t name) {
+    (void)name; /* A successful RPC preserves the thread's cached right. */
+}
+void mig_dealloc_reply_port(mach_port_t name) {
+    pthread_mutex_lock(&lock);
+    void *cached = migKeyReady ? pthread_getspecific(migKey) : NULL;
+    if (cached) pthread_setspecific(migKey,NULL);
+    pthread_mutex_unlock(&lock);
+    if (cached) {
+        release_mig_reply(cached);
+        if (name != (mach_port_name_t)(uintptr_t)cached) mach_port_deallocate(mach_task_self(),name);
+    }
+}
+
 static uint32_t rights(const Port *p) {
     if (p->kind == SET) return MACH_PORT_TYPE_PORT_SET;
-    if (p->kind == SEMAPHORE) return MACH_PORT_TYPE_SEND;
+    if (p->kind == SEMAPHORE || p->kind == PID_ONLY) return MACH_PORT_TYPE_SEND;
     if (p->kind == SEND_ONCE || p->kind == REMOTE_ONCE) return MACH_PORT_TYPE_SEND_ONCE;
     if (p->kind == REMOTE) return MACH_PORT_TYPE_SEND | (p->death ? MACH_PORT_TYPE_DNREQUEST : 0);
     if (p->kind == DEAD) return MACH_PORT_TYPE_DEAD_NAME;
@@ -176,6 +232,7 @@ kern_return_t mach_port_get_refs(ipc_space_t task, mach_port_name_t name, mach_p
 static void discard_local_reply(Message *);
 static void dequeue(Port *p) {
     Message *m = p->head;
+    if (m->channelReply) discard_channel_reply_locked(m);
     if (m->reply) abandon_remote_reply(m->reply);
     if (m->localReply) discard_local_reply(m);
     mach_msg_header_t *copy = (void *)m->data;
@@ -194,7 +251,8 @@ static void dequeue(Port *p) {
 static void remove_receive(Port *p) {
     ScionPortEvent wake = p->wake, dispatchWake = p->dispatchWake;
     unsigned name = p->name;
-    if (p->remote || p->published || p->awaiting) detach_ipc_locked(p);
+    if (p->channel) detach_channel_locked(p);
+    else if (p->remote || p->published || p->awaiting) detach_ipc_locked(p);
     orphan_locked(p);
     Message *death = p->death, *noSenders = p->noSenders;
     if (p->registrations) unpublish_locked(name);
@@ -222,7 +280,7 @@ static void remove_receive(Port *p) {
 }
 
 static kern_return_t drop_last_locked(Port *p) {
-    if (p->remote) { remove_receive(p); RETURN(KERN_SUCCESS); }
+    if (p->remote || p->kind == PID_ONLY) { remove_receive(p); RETURN(KERN_SUCCESS); }
     Wake wake = {0};
     if (p->kind == SEND_ONCE) wake = abandon_once_locked(p);
     else if (p->kind == RECEIVE) wake = last_sender_locked(p);
@@ -378,8 +436,10 @@ kern_return_t mach_port_get_attributes(ipc_space_read_t task, mach_port_name_t n
         if (*count < MACH_PORT_LIMITS_INFO_COUNT) RETURN(KERN_INVALID_ARGUMENT);
         info[0] = p->qlimit;
         *count = MACH_PORT_LIMITS_INFO_COUNT;
-    } else if (flavor == MACH_PORT_RECEIVE_STATUS) {
-        if (*count < MACH_PORT_RECEIVE_STATUS_COUNT) RETURN(KERN_INVALID_ARGUMENT);
+    } else if (flavor == MACH_PORT_RECEIVE_STATUS || flavor == MACH_PORT_INFO_EXT) {
+        mach_msg_type_number_t required = flavor == MACH_PORT_RECEIVE_STATUS
+                                        ? MACH_PORT_RECEIVE_STATUS_COUNT : MACH_PORT_INFO_EXT_COUNT;
+        if (*count < required) RETURN(KERN_INVALID_ARGUMENT);
         mach_port_status_t status = {.mps_qlimit = p->qlimit, .mps_mscount = p->makes,
                                      .mps_msgcount = p->queued, .mps_seqno = p->sequence,
                                      .mps_pset = !!p->set, .mps_srights = !!(p->refs || p->inFlight),
@@ -388,16 +448,29 @@ kern_return_t mach_port_get_attributes(ipc_space_read_t task, mach_port_name_t n
         if (p->flags & MPO_CONTEXT_AS_GUARD) status.mps_flags |= MACH_PORT_STATUS_FLAG_GUARDED;
         if (p->flags & MPO_STRICT) status.mps_flags |= MACH_PORT_STATUS_FLAG_STRICT_GUARD;
         if (p->flags & MPO_IMMOVABLE_RECEIVE) status.mps_flags |= MACH_PORT_STATUS_FLAG_GUARD_IMMOVABLE_RECEIVE;
-        memcpy(info, &status, sizeof status);
-        *count = MACH_PORT_RECEIVE_STATUS_COUNT;
+        if (p->flags & MPO_IMPORTANCE_RECEIVER) status.mps_flags |= MACH_PORT_STATUS_FLAG_IMP_DONATION;
+        /* No vouchers or kernel importance assertions can be acquired
+         * through this transport. The actual boost count is always zero. */
+        mach_port_info_ext_t ext = {.mpie_status=status};
+        memcpy(info, &ext, required * sizeof(*info));
+        *count = required;
     } else RETURN(KERN_NOT_SUPPORTED);
     RETURN(KERN_SUCCESS);
 }
 kern_return_t mach_port_set_attributes(ipc_space_t task, mach_port_name_t name,
                                       mach_port_flavor_t flavor, mach_port_info_t info,
                                       mach_msg_type_number_t count) {
+    const int donation = flavor == MACH_PORT_IMPORTANCE_RECEIVER || flavor == MACH_PORT_DENAP_RECEIVER;
+    CHECK_TASK();
+    if (donation && !MACH_PORT_VALID(name)) return KERN_INVALID_RIGHT;
     LOOKUP();
     RECEIVE_ONLY();
+    /* Darwin stores both opt-ins on the receive right. The setter takes
+     * no data and does not itself issue a voucher or boost a thread. */
+    if (donation) {
+        p->flags |= MPO_IMPORTANCE_RECEIVER;
+        RETURN(KERN_SUCCESS);
+    }
     if (flavor != MACH_PORT_LIMITS_INFO) RETURN(KERN_NOT_SUPPORTED);
     if (!info || count < MACH_PORT_LIMITS_INFO_COUNT) RETURN(KERN_INVALID_ARGUMENT);
     if (info[0] < 0 || info[0] > MACH_PORT_QLIMIT_MAX) RETURN(KERN_INVALID_VALUE);
@@ -425,14 +498,46 @@ kern_return_t mach_port_extract_member(ipc_space_t task, mach_port_name_t name, 
     RETURN(KERN_SUCCESS);
 }
 
-/* This guest can provide sequence numbers. Sender credentials, audit
- * tokens and other privileged trailer fields are unavailable. */
+/* Darwin's libbsm field readers decode a token supplied by the caller.
+ * They do not authenticate arbitrary input. A receiver must obtain its
+ * token from a real audit trailer to identify the sender. */
+uid_t audit_token_to_auid(audit_token_t token) { return token.val[0]; }
+uid_t audit_token_to_euid(audit_token_t token) { return token.val[1]; }
+gid_t audit_token_to_egid(audit_token_t token) { return token.val[2]; }
+uid_t audit_token_to_ruid(audit_token_t token) { return token.val[3]; }
+gid_t audit_token_to_rgid(audit_token_t token) { return token.val[4]; }
+pid_t audit_token_to_pid(audit_token_t token) { return (pid_t)token.val[5]; }
+int audit_token_to_asid(audit_token_t token) { return (int)token.val[6]; }
+int audit_token_to_pidversion(audit_token_t token) { return (int)token.val[7]; }
+
+/* These are Scion namespace values, never an Apple kernel identity.
+ * Keep only a verified sender PID in the queue. Guest uid/gid are fixed
+ * across Scion processes (libsystem.c), and there is no BSM audit session.
+ * Field layout follows XNU's proc_calc_audit_token in bsd/kern/kern_prot.c. */
 static unsigned trailer_size(uint32_t flags) {
     switch (flags >> 24) {
     case MACH_RCV_TRAILER_NULL: return sizeof(mach_msg_trailer_t);
     case MACH_RCV_TRAILER_SEQNO: return sizeof(mach_msg_seqno_trailer_t);
+    case MACH_RCV_TRAILER_SENDER: return sizeof(mach_msg_security_trailer_t);
+    case MACH_RCV_TRAILER_AUDIT: return sizeof(mach_msg_audit_trailer_t);
+    case MACH_RCV_TRAILER_CTX: return sizeof(mach_msg_context_trailer_t);
     default: return 0;
     }
+}
+static int make_trailer(mach_msg_context_trailer_t *t, const Message *m, const Port *p,
+                        unsigned bytes, mach_port_seqno_t seq) {
+    *t = (mach_msg_context_trailer_t){.msgh_trailer_type=MACH_MSG_TRAILER_FORMAT_0,
+                                     .msgh_trailer_size=bytes, .msgh_seqno=seq};
+    if (bytes <= sizeof(mach_msg_seqno_trailer_t)) return 1;
+    if (!m->senderPid || m->senderPid > INT32_MAX) return 0;
+    uint32_t uid = getuid(), euid = geteuid(), gid = getgid();
+    if (!uid || !euid || !gid || uid == UINT32_MAX || euid == UINT32_MAX || gid == UINT32_MAX) return 0;
+    t->msgh_sender = (security_token_t){{euid,gid}};
+    /* Unset audit UID, no audit session, no Darwin PID version. Neither
+     * local notifications nor messages may impersonate the kernel. */
+    t->msgh_audit = (audit_token_t){{UINT32_MAX,euid,gid,uid,gid,m->senderPid,0,0}};
+    t->msgh_context = (p->flags & MPO_STRICT) ? 0 : p->context;
+    return 1;
 }
 kern_return_t mach_port_peek(ipc_space_t task, mach_port_name_t name, mach_msg_trailer_type_t type,
                             mach_port_seqno_t *seq, mach_msg_size_t *size, mach_msg_id_t *id,
@@ -448,10 +553,11 @@ kern_return_t mach_port_peek(ipc_space_t task, mach_port_name_t name, mach_msg_t
     if (index >= p->queued) RETURN(KERN_FAILURE);
     Message *m = p->head;
     for (uint32_t i=0; i<index; i++) m = m->next;
+    mach_msg_context_trailer_t t;
+    if (!make_trailer(&t,m,p,ts,p->sequence + index)) RETURN(KERN_NOT_SUPPORTED);
     *size = m->size;
     *seq = p->sequence + index;
     *id = ((mach_msg_header_t *)m->data)->msgh_id;
-    mach_msg_seqno_trailer_t t = {MACH_MSG_TRAILER_FORMAT_0, ts, *seq};
     memcpy(trailer, &t, ts);
     RETURN(KERN_SUCCESS);
 }
@@ -582,7 +688,8 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     pthread_mutex_lock(&lock);
     Port *endpoint = lookup(dest);
     if (endpoint && endpoint->remote) {
-        if (isComplex) RETURN(MACH_SEND_INVALID_TYPE);
+        if (isComplex && ((!endpoint->channel && endpoint->kind != REMOTE_ONCE) || !scion_memory_transfer ||
+                          !scion_ipc_receive_from)) RETURN(MACH_SEND_INVALID_TYPE);
         int result = send_remote_locked(endpoint,h,size,disp,deadline);
         RETURN(result);
     }
@@ -609,9 +716,11 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     if (!m) RETURN(MACH_SEND_NO_BUFFER);
     m->next = NULL;
     m->reply = 0;
+    m->channelReply = 0;
     m->localOnce = NULL;
     m->localReply = 0;
     m->size = size;
+    m->senderPid = (uint32_t)getpid();
     memcpy(m->data, h, size);
     mach_msg_header_t *copy = (mach_msg_header_t *)m->data;
     copy->msgh_size = size;
@@ -652,7 +761,8 @@ static Port *ready(Port *p) {
 static mach_msg_return_t deliver_locked(Port *p, mach_msg_header_t *h, mach_msg_size_t size,
                                         mach_msg_option_t opt, unsigned ts) {
     Message *m = p->head;
-    mach_msg_seqno_trailer_t trailer = {MACH_MSG_TRAILER_FORMAT_0, ts, p->sequence};
+    mach_msg_context_trailer_t trailer;
+    if (!make_trailer(&trailer,m,p,ts,p->sequence)) return MACH_RCV_INVALID_TRAILER;
     int result = KERN_SUCCESS;
     if (size < m->size + ts) {
         if (opt & MACH_RCV_LARGE) {
@@ -666,6 +776,10 @@ static mach_msg_return_t deliver_locked(Port *p, mach_msg_header_t *h, mach_msg_
     } else {
         /* Allocate a local reply right only on actual delivery. A peek
          * or MACH_RCV_LARGE retry cannot duplicate the capability. */
+        if (m->channelReply) {
+            int r = deliver_channel_reply_locked(m);
+            if (r) return r;
+        }
         if (m->reply) {
             mach_port_t reply;
             if (create_locked(&reply,(Port){.kind=REMOTE_ONCE,.refs=1,.remote=m->reply}))

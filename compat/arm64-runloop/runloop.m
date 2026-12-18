@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <mach/mach.h>
 #include <stdlib.h>
+#include <string.h>
 #include "runloop.h"
 #include "../arm64-ports/bridge.h"
 
@@ -16,65 +17,16 @@ CFRunLoopMode CFRunLoopCopyCurrentMode(CFRunLoopRef loop) {
     return (CFRunLoopMode)[[(NSRunLoop *)loop currentMode] copy];
 }
 
-/* Scion knows about default, tracking and modal modes. Retain additional
- * common mode names on the loop and track common members weakly so adding a
- * mode later also schedules previously added objects in the new mode. */
-@interface SCWinCommonModes : NSObject {
-@public NSMutableArray *modes;
-    NSHashTable *members;
-}
+/* Foundation owns the schedule for both Objective-C and CF timers. */
+@interface NSRunLoop (ScionTimerSchedule)
+- (void)_mwAddCommonMode:(NSString *)mode;
+- (void)_mwRemoveTimer:(NSTimer *)timer mode:(NSString *)mode;
+- (BOOL)_mwContainsTimer:(NSTimer *)timer mode:(NSString *)mode;
+- (NSTimeInterval)_mwNextTimerInMode:(NSString *)mode includeSources:(BOOL)sources;
 @end
-@implementation SCWinCommonModes
-- (instancetype)init {
-    if ((self = [super init])) {
-        modes = [NSMutableArray new];
-        members = [[NSHashTable weakObjectsHashTable] retain];
-    }
-    return self;
-}
-- (void)dealloc { [members release]; [modes release]; [super dealloc]; }
-@end
-
-static char modesKey, timerLoopKey;
-static pthread_mutex_t modesLock = PTHREAD_MUTEX_INITIALIZER;
-static SCWinCommonModes *getModes(NSRunLoop *loop) {
-    SCWinCommonModes *state = objc_getAssociatedObject(loop, &modesKey);
-    if (!state) {
-        state = [SCWinCommonModes new];
-        objc_setAssociatedObject(loop, &modesKey, state, OBJC_ASSOCIATION_RETAIN);
-        [state release];
-    }
-    return state;
-}
-static void schedule(NSRunLoop *loop, NSTimer *timer, NSString *mode) {
-    [loop addTimer:timer forMode:mode ?: NSDefaultRunLoopMode];
-    if ([mode isEqualToString:NSRunLoopCommonModes]) {
-        pthread_mutex_lock(&modesLock);
-        SCWinCommonModes *state = getModes(loop);
-        [state->members addObject:timer];
-        NSArray *modes = [state->modes copy];
-        pthread_mutex_unlock(&modesLock);
-        for (NSString *extra in modes) [loop addTimer:timer forMode:extra];
-        [modes release];
-    }
-    CFRunLoopWakeUp((CFRunLoopRef)loop);
-}
 
 void CFRunLoopAddCommonMode(CFRunLoopRef rl, CFRunLoopMode mode) {
-    if (!rl || !mode) return;
-    NSRunLoop *loop = (NSRunLoop *)rl;
-    pthread_mutex_lock(&modesLock);
-    SCWinCommonModes *state = getModes(loop);
-    NSArray *members = nil;
-    if (![state->modes containsObject:(id)mode]) {
-        [state->modes addObject:(id)mode];
-        members = [[state->members allObjects] retain];
-    }
-    pthread_mutex_unlock(&modesLock);
-    for (NSTimer *timer in members)
-        if ([timer isValid]) [loop addTimer:timer forMode:(NSString *)mode];
-    [members release];
-    CFRunLoopWakeUp(rl);
+    [(NSRunLoop *)rl _mwAddCommonMode:(NSString *)mode];
 }
 
 /* A copied block owns this context independently of the caller's stack. */
@@ -111,10 +63,11 @@ CFRunLoopObserverRef CFRunLoopObserverCreate(CFAllocatorRef alloc, CFOptionFlags
     return observer;
 }
 
+static char timerOrderKey, timerContextKey;
 CFRunLoopTimerRef CFRunLoopTimerCreateWithHandler(CFAllocatorRef alloc, CFAbsoluteTime fire,
                                                  CFTimeInterval interval, CFOptionFlags flags,
                                                  CFIndex order, void (^handler)(CFRunLoopTimerRef)) {
-    (void)alloc; (void)flags; (void)order;
+    (void)alloc; (void)flags;
     if (!handler) return NULL;
     NSDate *date = [NSDate dateWithTimeIntervalSinceReferenceDate:fire];
     NSTimer *timer = [[NSTimer alloc] initWithFireDate:date interval:interval repeats:(interval > 0)
@@ -124,6 +77,7 @@ CFRunLoopTimerRef CFRunLoopTimerCreateWithHandler(CFAllocatorRef alloc, CFAbsolu
             hold((CFRunLoopTimerRef)t);
             [hold release];
         }];
+    if (order) objc_setAssociatedObject(timer,&timerOrderKey,@(order),OBJC_ASSOCIATION_RETAIN);
     return (CFRunLoopTimerRef)timer;
 }
 
@@ -134,23 +88,43 @@ CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef alloc, CFAbsoluteTime fire
     SCWinRunContext *box = newContext(ctx);
     CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(alloc, fire, interval, flags, order,
         ^(CFRunLoopTimerRef t) { callback(t, box->info); });
+    if (ctx && timer) {
+        CFRunLoopTimerContext snapshot = *ctx;
+        snapshot.info = box->info; /* held only by the copied callback */
+        objc_setAssociatedObject((id)timer,&timerContextKey,
+            [NSData dataWithBytes:&snapshot length:sizeof(snapshot)],OBJC_ASSOCIATION_RETAIN);
+    }
     [box release];
     return timer;
 }
 
 void CFRunLoopAddTimer(CFRunLoopRef loop, CFRunLoopTimerRef timer, CFRunLoopMode mode) {
-    if (!loop || ![(NSTimer *)timer isValid]) return;
-    objc_setAssociatedObject((id)timer, &timerLoopKey, (id)loop, OBJC_ASSOCIATION_ASSIGN);
-    schedule((NSRunLoop *)loop, (NSTimer *)timer, (NSString *)mode);
+    if (timer && mode) [(NSRunLoop *)loop addTimer:(NSTimer *)timer forMode:(NSString *)mode];
 }
-static void wakeTimerLoop(CFRunLoopTimerRef timer) {
-    CFRunLoopRef loop = (CFRunLoopRef)objc_getAssociatedObject((id)timer, &timerLoopKey);
-    if (loop) CFRunLoopWakeUp(loop);
+void CFRunLoopRemoveTimer(CFRunLoopRef loop, CFRunLoopTimerRef timer, CFRunLoopMode mode) {
+    if (timer && mode) [(NSRunLoop *)loop _mwRemoveTimer:(NSTimer *)timer mode:(NSString *)mode];
+}
+Boolean CFRunLoopContainsTimer(CFRunLoopRef loop, CFRunLoopTimerRef timer, CFRunLoopMode mode) {
+    return timer && mode && [(NSRunLoop *)loop _mwContainsTimer:(NSTimer *)timer mode:(NSString *)mode];
+}
+CFAbsoluteTime CFRunLoopGetNextTimerFireDate(CFRunLoopRef loop, CFRunLoopMode mode) {
+    if (!loop || !mode || [(NSString *)mode isEqualToString:NSRunLoopCommonModes]) return 0;
+    NSTimeInterval next = [(NSRunLoop *)loop _mwNextTimerInMode:(NSString *)mode includeSources:NO];
+    return next >= 1e299 ? 0 : next;
+}
+CFIndex CFRunLoopTimerGetOrder(CFRunLoopTimerRef timer) {
+    return timer ? [objc_getAssociatedObject((id)timer,&timerOrderKey) integerValue] : 0;
+}
+void CFRunLoopTimerGetContext(CFRunLoopTimerRef timer, CFRunLoopTimerContext *ctx) {
+    if (!ctx) return;
+    *ctx = (CFRunLoopTimerContext){0};
+    if (![(NSTimer *)timer isValid]) return;
+    NSData *snapshot = objc_getAssociatedObject((id)timer,&timerContextKey);
+    if (snapshot.length == sizeof(*ctx)) memcpy(ctx,snapshot.bytes,sizeof(*ctx));
 }
 void CFRunLoopTimerSetNextFireDate(CFRunLoopTimerRef timer, CFAbsoluteTime fire) {
     if (![(NSTimer *)timer isValid]) return;
     [(NSTimer *)timer setFireDate:[NSDate dateWithTimeIntervalSinceReferenceDate:fire]];
-    wakeTimerLoop(timer);
 }
 CFAbsoluteTime CFRunLoopTimerGetNextFireDate(CFRunLoopTimerRef t) {
     return [(NSTimer *)t isValid] ? [[(NSTimer *)t fireDate] timeIntervalSinceReferenceDate] : 0;
@@ -158,7 +132,6 @@ CFAbsoluteTime CFRunLoopTimerGetNextFireDate(CFRunLoopTimerRef t) {
 void CFRunLoopTimerInvalidate(CFRunLoopTimerRef t) {
     if (!t) return;
     [(NSTimer *)t invalidate];
-    wakeTimerLoop(t);
 }
 void CFRunLoopTimerSetTolerance(CFRunLoopTimerRef t, CFTimeInterval value) {
     [(NSTimer *)t setTolerance:value > 0 ? value : 0];
@@ -261,7 +234,7 @@ void CFRunLoopAddSource(CFRunLoopRef rl, CFRunLoopSourceRef source, CFRunLoopMod
     pthread_mutex_unlock(&sourceLock);
     if (!t) return;
     if (s->ctx.schedule) s->ctx.schedule(s->ctx.info, rl, mode);
-    if ([t isValid]) schedule(loop, (NSTimer *)t, t->mode);
+    if ([t isValid]) [loop addTimer:(NSTimer *)t forMode:t->mode];
     [t release];
 }
 Boolean CFRunLoopContainsSource(CFRunLoopRef rl, CFRunLoopSourceRef source, CFRunLoopMode mode) {
@@ -272,8 +245,8 @@ Boolean CFRunLoopContainsSource(CFRunLoopRef rl, CFRunLoopSourceRef source, CFRu
     return found;
 }
 static void cancelTicket(SCWinSource *s, SCWinSourceTicket *t) {
+    [t->loop _mwRemoveTimer:(NSTimer *)t mode:nil];
     if (s->ctx.cancel) s->ctx.cancel(s->ctx.info, (CFRunLoopRef)t->loop, (CFRunLoopMode)t->mode);
-    CFRunLoopWakeUp((CFRunLoopRef)t->loop);
     [s release];  // balances the ticket's retain
 }
 void CFRunLoopRemoveSource(CFRunLoopRef rl, CFRunLoopSourceRef source, CFRunLoopMode mode) {

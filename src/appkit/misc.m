@@ -5,6 +5,40 @@
 #import "internal.h"
 #include <unistd.h>
 
+/* Touch Bar identifiers are opaque to applications. Keep the model
+ * usable without advertising a display or simulating touch input. */
+#define TOUCH_ID(name) NSString *const NSTouchBarItemIdentifier##name = @"NSTouchBarItemIdentifier" @#name
+TOUCH_ID(OtherItemsProxy);
+TOUCH_ID(FixedSpaceSmall);
+TOUCH_ID(FixedSpaceLarge);
+TOUCH_ID(FlexibleSpace);
+TOUCH_ID(CharacterPicker);
+TOUCH_ID(CandidateList);
+#undef TOUCH_ID
+@interface NSTouchBar : NSObject
+@property(assign) id delegate;
+@property(copy) NSArray *defaultItemIdentifiers, *customizationAllowedItemIdentifiers, *customizationRequiredItemIdentifiers;
+@property(copy) NSString *principalItemIdentifier, *escapeKeyReplacementItemIdentifier, *customizationIdentifier;
+@property(copy) NSSet *templateItems;
+@end
+@implementation NSTouchBar
+- (BOOL)isVisible { return NO; }
+- (NSArray *)itemIdentifiers { return _defaultItemIdentifiers ?: @[]; }
+- (id)itemForIdentifier:(NSString *)key {
+    if (!key) return nil;
+    for (id item in _templateItems) if ([[item identifier] isEqual:key]) return item;
+    if ([_delegate respondsToSelector:@selector(touchBar:makeItemForIdentifier:)])
+        return [_delegate touchBar:self makeItemForIdentifier:key];
+    return nil;
+}
+- (void)dealloc {
+    [_defaultItemIdentifiers release]; [_customizationAllowedItemIdentifiers release];
+    [_customizationRequiredItemIdentifiers release]; [_principalItemIdentifier release];
+    [_escapeKeyReplacementItemIdentifier release]; [_customizationIdentifier release];
+    [_templateItems release]; [super dealloc];
+}
+@end
+
 /* No platform authenticator is attached to this guest. Never present
  * authentication UI or accept credentials on an unsupported host. */
 NSString *const LAErrorDomain = @"com.apple.LocalAuthentication";
@@ -638,10 +672,35 @@ NSString *const NSFontFeatureSettingsAttribute = @"NSCTFontFeatureSettingsAttrib
     *const NSFontFeatureSelectorIdentifierKey = @"CTFeatureSelectorIdentifier";
 NSString *const NSMultipleValuesPlaceholderBindingOption = @"NSMultipleValuesPlaceholder", *const NSNoSelectionPlaceholderBindingOption = @"NSNoSelectionPlaceholder",
     *const NSNotApplicablePlaceholderBindingOption = @"NSNotApplicablePlaceholder";
-/* accessibility: no screen reader bridge (ponytail: UI Automation) */
+/* Map notifications to the nearest window. This bridge has no provider
+ * for individual guest accessibility elements or rich announcements. */
+#include "accessibility_constants.inc"
 NSString *const NSAccessibilityAnnouncementKey = @"AXAnnouncementKey", *const NSAccessibilityPriorityKey = @"AXPriorityKey",
     *const NSAccessibilityAnnouncementRequestedNotification = @"AXAnnouncementRequested", *const NSAccessibilityButtonRole = @"AXButton";
-void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *n, NSDictionary *info) {}
+void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *n, NSDictionary *info) {
+    if (!element || !n) return;
+    unsigned event;
+    if ([n isEqual:@"AXFocusedUIElementChanged"] || [n isEqual:@"AXFocusedWindowChanged"]) event = UI_AX_FOCUS;
+    else if ([n isEqual:@"AXValueChanged"]) event = UI_AX_VALUE;
+    else if ([n isEqual:@"AXTitleChanged"]) event = UI_AX_NAME;
+    else if ([n isEqual:@"AXLayoutChanged"] || [n isEqual:@"AXRowCountChanged"]) event = UI_AX_LAYOUT;
+    else if ([n isEqual:@"AXMoved"] || [n isEqual:@"AXResized"]) event = UI_AX_LOCATION;
+    else if ([n hasPrefix:@"AXSelected"] && [n hasSuffix:@"Changed"]) event = UI_AX_SELECTION;
+    else return;
+    for (unsigned depth=0; element && depth<128; ++depth) {
+        if ([element isKindOfClass:[NSWindow class]]) {
+            ui(UI_ACCESSIBILITY, [(NSWindow *)element _mwId], event, 0, 0, 0);
+            return;
+        }
+        if ([element isKindOfClass:[NSView class]]) element = [element window];
+        else if ([element isKindOfClass:[NSApplication class]]) element = [element keyWindow];
+        else if ([element respondsToSelector:@selector(accessibilityParent)]) element = [element accessibilityParent];
+        else return;
+    }
+}
+void NSAccessibilityPostNotification(id element, NSString *n) {
+    NSAccessibilityPostNotificationWithUserInfo(element, n, nil);
+}
 
 /* NSDictionaryOfVariableBindings(a, b) -> @{@"a": a, @"b": b} */
 NSDictionary *_NSDictionaryOfVariableBindings(NSString *names, id first, ...) {

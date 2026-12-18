@@ -21,7 +21,19 @@ const CFStringRef kCFRunLoopDefaultMode = (CFStringRef)@"kCFRunLoopDefaultMode",
 static NSTimeInterval now(void) { return [NSDate timeIntervalSinceReferenceDate]; }
 
 /* ================================================================ NSTimer */
-@implementation NSTimer { NSTimeInterval _fire, _interval, _tolerance; BOOL _repeats, _valid; id _target; SEL _sel; id _info; void (^_block)(NSTimer *); }
+static char timerOwnerKey, timerModesKey;
+static pthread_mutex_t timerScheduleLock;
+@interface NSRunLoop (MWTimers)
+- (void)_mwRemoveTimer:(NSTimer *)t mode:(NSString *)mode;
+- (void)_wake;
+@end
+@implementation NSTimer {
+    NSTimeInterval _fire, _interval, _tolerance;
+    BOOL _repeats, _valid, _firing;
+    id _target; SEL _sel; id _info;
+    void (^_block)(NSTimer *);
+    pthread_mutex_t _state;
+}
 + (NSTimer *)timerWithTimeInterval:(NSTimeInterval)t repeats:(BOOL)r block:(void (^)(NSTimer *))b {
     return [[[self alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:t] interval:t repeats:r block:b] autorelease];
 }
@@ -42,32 +54,110 @@ static NSTimeInterval now(void) { return [NSDate timeIntervalSinceReferenceDate]
     _target = [tg retain]; _sel = s; _info = [u retain]; return self;
 }
 - (void)dealloc { [_target release]; [_info release]; if (_block) _Block_release(_block); [super dealloc]; }
+/* The schedule and loop locks may precede _state, never the reverse.
+ * Keep the callback alive during a concurrent invalidate without calling
+ * retain/release on a user-defined target under any of these locks. */
+- (BOOL)_mwClaimFireAt:(NSTimeInterval)t ifDue:(BOOL)due {
+    pthread_mutex_lock(&_state);
+    if (!_valid || _firing || (due && t < _fire)) {
+        pthread_mutex_unlock(&_state);
+        return NO;
+    }
+    _firing = YES;
+    if (due && _repeats) {
+        _fire += _interval;
+        if (_fire <= t) _fire = t + _interval - __builtin_fmod(t - _fire, _interval);
+    }
+    pthread_mutex_unlock(&_state);
+    return YES;
+}
+- (void)_mwFinishCallback:(BOOL)fired {
+    id target = nil;
+    void (^block)(NSTimer *) = nil;
+    pthread_mutex_lock(&_state);
+    if (fired) _firing = NO;
+    if (!_valid && !_firing) {
+        target = _target; _target = nil;
+        block = _block; _block = nil;
+    }
+    pthread_mutex_unlock(&_state);
+    [target release];
+    if (block) _Block_release(block);
+}
+- (void)_mwInvokeClaimedFire {
+    [self retain];
+    @try {
+        if (_block) _block(self);
+        else ((void (*)(id, SEL, id))objc_msgSend)(_target, _sel, self);
+    } @finally {
+        if (!_repeats) [self invalidate];
+        [self _mwFinishCallback:YES];
+        [self release];
+    }
+}
 - (void)fire {
-    if (!_valid) return;
-    [[self retain] autorelease];
-    if (_block) _block(self); else ((id (*)(id, SEL, id))objc_msgSend)(_target, _sel, self);
-    if (!_repeats) [self invalidate];
+    if ([self _mwClaimFireAt:0 ifDue:NO]) [self _mwInvokeClaimedFire];
 }
 - (void)invalidate {
-    if (!_valid) return;
+    [self retain];
+    pthread_mutex_lock(&_state);
+    BOOL wasValid = _valid;
     _valid = NO;
-    id t = _target; _target = nil; [t release];       /* breaks the usual target <-> timer cycle, as on macOS */
-    if (_block) { _Block_release(_block); _block = nil; }
+    pthread_mutex_unlock(&_state);
+    if (wasValid) {
+        /* A concurrent add may already have checked validity. Wait until
+         * it has installed the owner, then detach from every mode. */
+        pthread_mutex_lock(&timerScheduleLock);
+        NSRunLoop *owner = objc_getAssociatedObject(self, &timerOwnerKey);
+        pthread_mutex_unlock(&timerScheduleLock);
+        [owner _mwRemoveTimer:self mode:nil];
+        [self _mwFinishCallback:NO];
+    }
+    [self release];
 }
-- (BOOL)isValid { return _valid; }
-- (NSDate *)fireDate { return [NSDate dateWithTimeIntervalSinceReferenceDate:_fire]; }
-- (void)setFireDate:(NSDate *)d { _fire = [d timeIntervalSinceReferenceDate]; }
+- (BOOL)isValid {
+    pthread_mutex_lock(&_state);
+    BOOL valid = _valid;
+    pthread_mutex_unlock(&_state);
+    return valid;
+}
+- (NSDate *)fireDate {
+    pthread_mutex_lock(&_state);
+    NSTimeInterval date = _fire;
+    pthread_mutex_unlock(&_state);
+    return [NSDate dateWithTimeIntervalSinceReferenceDate:date];
+}
+- (void)setFireDate:(NSDate *)d {
+    NSTimeInterval date = [d timeIntervalSinceReferenceDate];
+    pthread_mutex_lock(&_state);
+    _fire = date;
+    pthread_mutex_unlock(&_state);
+    [(NSRunLoop *)objc_getAssociatedObject(self, &timerOwnerKey) _wake];
+}
 - (NSTimeInterval)timeInterval { return _repeats ? _interval : 0; }
-- (NSTimeInterval)tolerance { return _tolerance; }
-- (void)setTolerance:(NSTimeInterval)t { _tolerance = t; }
+- (NSTimeInterval)tolerance {
+    pthread_mutex_lock(&_state);
+    NSTimeInterval t = _tolerance;
+    pthread_mutex_unlock(&_state);
+    return t;
+}
+- (void)setTolerance:(NSTimeInterval)t {
+    pthread_mutex_lock(&_state);
+    _tolerance = t;
+    pthread_mutex_unlock(&_state);
+}
 - (id)userInfo { return _info; }
-- (id)_mwTimerTarget { return _target; }
-- (NSTimeInterval)_fireTime { return _fire; }
-- (BOOL)_fireIfDue:(NSTimeInterval)t { /* returns YES if it fired */
-    if (!_valid || t < _fire) return NO;
-    if (_repeats) { _fire += _interval; if (_fire <= t) _fire = t + _interval - __builtin_fmod(t - _fire, _interval); }
-    [self fire];
-    return YES;
+- (id)_mwCopyDelayedTarget:(Class)cls {
+    pthread_mutex_lock(&_state);
+    id target = _valid && _target && object_getClass(_target) == cls ? [_target retain] : nil;
+    pthread_mutex_unlock(&_state);
+    return target;
+}
+- (NSTimeInterval)_fireTime {
+    pthread_mutex_lock(&_state);
+    NSTimeInterval date = !_valid || _firing ? 1e300 : _fire;
+    pthread_mutex_unlock(&_state);
+    return date;
 }
 @end
 
@@ -113,12 +203,16 @@ static void main_rl_wake(void) { [main_rl _signal]; }
     @finally { [self release]; }
 }
 @end
-@implementation NSRunLoop { NSMutableArray *_timers, *_blocks, *_observers, *_performs; pthread_mutex_t _m; pthread_cond_t _cv; BOOL _isMain, _stop, _woken, _waiting; NSString *_mode; }
+@implementation NSRunLoop { NSMutableArray *_timers, *_blocks, *_observers, *_performs; NSMutableSet *_commonModes; pthread_mutex_t _m; pthread_cond_t _cv; BOOL _isMain, _stop, _woken, _waiting; NSString *_mode; }
 + (void)_mwSetup {
     pthread_key_create(&rl_key, 0); main_rl = [[NSRunLoop alloc] _initMain:YES]; pthread_setspecific(rl_key, main_rl);
     _scion_main_rl_wake = main_rl_wake;
 }
-- (instancetype)_initMain:(BOOL)m { _timers = [[NSMutableArray alloc] init]; _blocks = [[NSMutableArray alloc] init]; _isMain = m; return self; }
+- (instancetype)_initMain:(BOOL)m {
+    _timers = [NSMutableArray new]; _blocks = [NSMutableArray new]; _isMain = m;
+    _commonModes = [[NSMutableSet alloc] initWithArray:@[NSDefaultRunLoopMode, @"NSModalPanelRunLoopMode", @"NSEventTrackingRunLoopMode"]];
+    return self;
+}
 + (NSRunLoop *)currentRunLoop {
     NSRunLoop *r = pthread_getspecific(rl_key);
     if (!r) { r = [[NSRunLoop alloc] _initMain:NO]; pthread_setspecific(rl_key, r); } /* ponytail: per-thread run loops are never freed */
@@ -133,13 +227,74 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
     if (!m || !modes || [modes containsObject:m]) return YES;
     return [modes containsObject:NSRunLoopCommonModes] && ([m isEqualToString:NSDefaultRunLoopMode] || [m isEqualToString:@"NSModalPanelRunLoopMode"] || [m isEqualToString:@"NSEventTrackingRunLoopMode"]);
 }
+/* A timer can be scheduled in several modes of one loop. Track common
+ * membership separately from the concrete modes it expands into, so a
+ * removal from one concrete mode leaves the others alone. */
 - (void)addTimer:(NSTimer *)t forMode:(NSString *)mode {
+    if (!t) return;
+    if (!mode) mode = NSDefaultRunLoopMode;
+    pthread_mutex_lock(&timerScheduleLock);
+    NSRunLoop *owner = objc_getAssociatedObject(t, &timerOwnerKey);
+    if ((owner && owner != self) || ![t isValid]) { pthread_mutex_unlock(&timerScheduleLock); return; }
     pthread_mutex_lock(&_m);
-    NSSet *old = objc_getAssociatedObject(t, "mw_modes");
-    objc_setAssociatedObject(t, "mw_modes", old ? [old setByAddingObject:mode ?: NSDefaultRunLoopMode] : [NSSet setWithObject:mode ?: NSDefaultRunLoopMode], OBJC_ASSOCIATION_RETAIN);
-    if ([_timers indexOfObjectIdenticalTo:t] == NSNotFound) [_timers addObject:t];
-    _woken = YES; pthread_cond_signal(&_cv); pthread_mutex_unlock(&_m);
-    if (_isMain && _scion_main_wake) _scion_main_wake();
+    NSMutableSet *modes = objc_getAssociatedObject(t, &timerModesKey);
+    if (!owner) {
+        modes = [NSMutableSet set];
+        objc_setAssociatedObject(t, &timerModesKey, modes, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(t, &timerOwnerKey, self, OBJC_ASSOCIATION_ASSIGN);
+        [_timers addObject:t];
+    }
+    [modes addObject:mode];
+    if ([mode isEqualToString:NSRunLoopCommonModes])
+        for (NSString *item in _commonModes) [modes addObject:item];
+    pthread_mutex_unlock(&_m);
+    pthread_mutex_unlock(&timerScheduleLock);
+    [self _wake];
+}
+- (void)_mwAddCommonMode:(NSString *)mode {
+    if (!mode || [mode isEqualToString:NSRunLoopCommonModes]) return;
+    pthread_mutex_lock(&_m);
+    if (![_commonModes containsObject:mode]) {
+        [_commonModes addObject:mode];
+        for (NSTimer *timer in _timers) {
+            NSMutableSet *modes = objc_getAssociatedObject(timer, &timerModesKey);
+            if ([modes containsObject:NSRunLoopCommonModes]) [modes addObject:mode];
+        }
+    }
+    pthread_mutex_unlock(&_m);
+    [self _wake];
+}
+- (void)_mwRemoveTimer:(NSTimer *)t mode:(NSString *)mode {
+    if (!t) return;
+    [t retain]; /* release callback state only after unlocking */
+    pthread_mutex_lock(&timerScheduleLock);
+    BOOL owned = objc_getAssociatedObject(t, &timerOwnerKey) == self;
+    if (owned) {
+        pthread_mutex_lock(&_m);
+        NSMutableSet *modes = objc_getAssociatedObject(t, &timerModesKey);
+        if ([mode isEqualToString:NSRunLoopCommonModes] && [modes containsObject:mode])
+            for (NSString *item in _commonModes) [modes removeObject:item];
+        if (mode) [modes removeObject:mode];
+        if (!mode || !modes.count) {
+            objc_setAssociatedObject(t, &timerOwnerKey, nil, OBJC_ASSOCIATION_ASSIGN);
+            objc_setAssociatedObject(t, &timerModesKey, nil, OBJC_ASSOCIATION_ASSIGN);
+            [_timers removeObjectIdenticalTo:t];
+        }
+        pthread_mutex_unlock(&_m);
+    }
+    pthread_mutex_unlock(&timerScheduleLock);
+    if (owned) [self _wake];
+    [t release];
+}
+static BOOL timer_scheduled(NSRunLoop *loop, NSTimer *timer, NSString *mode) {
+    return timer && objc_getAssociatedObject(timer,&timerOwnerKey) == loop &&
+           (!mode || [objc_getAssociatedObject(timer,&timerModesKey) containsObject:mode]);
+}
+- (BOOL)_mwContainsTimer:(NSTimer *)timer mode:(NSString *)mode {
+    pthread_mutex_lock(&_m);
+    BOOL found = timer_scheduled(self,timer,mode) && [timer isValid];
+    pthread_mutex_unlock(&_m);
+    return found;
 }
 - (void)performBlock:(void (^)(void))b {
     pthread_mutex_lock(&_m); id c = [b copy]; [_blocks addObject:c]; [c release]; _woken = YES; pthread_cond_signal(&_cv); pthread_mutex_unlock(&_m);
@@ -179,16 +334,13 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
     NSArray *snapshot = [_timers copy];
     pthread_mutex_unlock(&_m);
     for (NSTimer *timer in snapshot) {
-        _MWQueuedPerform *q = [timer _mwTimerTarget];
-        if (object_getClass(q) != [_MWQueuedPerform class]) continue;
+        if (![timer isKindOfClass:[NSTimer class]]) continue; /* manual source ticket */
+        _MWQueuedPerform *q = [timer _mwCopyDelayedTarget:[_MWQueuedPerform class]];
+        if (!q) continue;
         /* Matching may run user-defined isEqual:, and releasing a target
          * may call back into the run loop. Keep both outside the lock. */
-        [q retain];
         if ([q matches:s target:t argument:a]) {
             [timer invalidate];
-            pthread_mutex_lock(&_m);
-            [_timers removeObjectIdenticalTo:timer];
-            pthread_mutex_unlock(&_m);
         }
         [q release];
     }
@@ -255,10 +407,17 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
         if (pending) { [q invoke:nil]; ++n; }
     }
     NSTimeInterval t = now();
-    for (NSTimer *x in timers) if (mode_matches(objc_getAssociatedObject(x, "mw_modes"), _mode) && [x _fireIfDue:t]) n++;
-    pthread_mutex_lock(&_m);
-    for (NSInteger i = (NSInteger)[_timers count] - 1; i >= 0; i--) if (![[_timers objectAtIndex:(NSUInteger)i] isValid]) [_timers removeObjectAtIndex:(NSUInteger)i];
-    pthread_mutex_unlock(&_m);
+    /* A preceding callback can remove a timer without invalidating it. */
+    for (NSTimer *x in timers) {
+        if ([x isKindOfClass:[NSTimer class]]) {
+            pthread_mutex_lock(&_m);
+            BOOL claimed = timer_scheduled(self,x,_mode) && [x _mwClaimFireAt:t ifDue:YES];
+            pthread_mutex_unlock(&_m);
+            if (claimed) { [x _mwInvokeClaimedFire]; ++n; }
+        } else if ([self _mwContainsTimer:x mode:_mode] && [x _fireIfDue:t]) ++n;
+        if (![x isValid] && objc_getAssociatedObject(x, &timerOwnerKey) == self)
+            [self _mwRemoveTimer:x mode:nil];
+    }
     if (_isMain) n += _scion_dispatch_drain_main();
     if (_isMain && _scion_ui_pump) n += _scion_ui_pump(); /* AppKit: window events while the app runs the run loop itself */
     return n;
@@ -291,14 +450,18 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
 }
 /* the next fire time of a timer that can fire in mode m (nil: any mode). A due timer of another mode must not count,
  * or a modal loop would spin until the modal session ends. */
-- (NSTimeInterval)_nextTimerInMode:(NSString *)m {
+- (NSTimeInterval)_mwNextTimerInMode:(NSString *)m includeSources:(BOOL)sources {
     NSTimeInterval next = 1e300;
     pthread_mutex_lock(&_m);
-    for (NSTimer *x in _timers)
-        if ([x isValid] && [x _fireTime] < next && (!m || mode_matches(objc_getAssociatedObject(x, "mw_modes"), m))) next = [x _fireTime];
+    for (NSTimer *x in _timers) {
+        if (!sources && ![x isKindOfClass:[NSTimer class]]) continue;
+        if (m && ![objc_getAssociatedObject(x, &timerModesKey) containsObject:m]) continue;
+        if ([x isValid]) { NSTimeInterval date = [x _fireTime]; if (date < next) next = date; }
+    }
     pthread_mutex_unlock(&_m);
     return next;
 }
+- (NSTimeInterval)_nextTimerInMode:(NSString *)m { return [self _mwNextTimerInMode:m includeSources:YES]; }
 - (NSTimeInterval)_nextTimer { return [self _nextTimerInMode:nil]; }
 /* CF callers distinguish a handled source from an idle loop that still has
  * work scheduled for a later date. NSRunLoop's Boolean result conflates them. */

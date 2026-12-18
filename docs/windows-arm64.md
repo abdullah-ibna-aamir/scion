@@ -1,5 +1,7 @@
 # Scion on Windows ARM64
 
+See [Electron and Visual Studio Code](windows-arm64-electron.md) for verified command-line support, desktop limitations and isolated worker probes.
+
 This branch adds a native Windows ARM64 backend to Scion. A Windows ARM64 host loads the arm64 Mach-O slice of a macOS program, binds its imports and runs its instructions on the CPU. The host uses Scion's Objective-C runtime, guest libraries and Windows UI bridge. Intel-only and arm64e-only programs are unsupported.
 
 ## Try a trusted bundle

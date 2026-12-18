@@ -1,5 +1,6 @@
 /* Same-process guest rights, reference counts, invalid calls and reuse. */
 #include <mach/mach.h>
+#include <mach/mig.h>
 #include <mach/mach_time.h>
 #include <mach/notify.h>
 #include <mach/semaphore.h>
@@ -15,6 +16,7 @@
 #include <errno.h>
 #include "bridge.h"
 extern mach_port_t bootstrap_port;
+extern mach_port_name_t mach_reply_port(void);
 extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
 extern kern_return_t bootstrap_check_in(mach_port_t, const char *, mach_port_t *);
 extern kern_return_t bootstrap_register(mach_port_t, const char *, mach_port_t);
@@ -313,7 +315,7 @@ static int check_messages(void) {
     const mach_msg_option_t with_seq = MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_SEQNO);
     CHECK(!mach_port_peek(task,port,with_seq,&seq,&size,&id,(char *)&st,&scount));
     CHECK(st.msgh_seqno == 1 && seq == 1 && id == 777 && scount == sizeof(st));
-    CHECK(mach_msg(&r.header,poll | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
+    CHECK(mach_msg(&r.header,poll | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_LABELS),
                    0,sizeof(r),port,0,0) == MACH_RCV_INVALID_TRAILER);
     struct { mach_msg_header_t header; mach_msg_seqno_trailer_t trailer; } received;
     CHECK(!mach_msg(&received.header,poll | with_seq,0,sizeof(received),port,0,0));
@@ -586,7 +588,87 @@ static int test_notifications(void) {
     return 0;
 }
 
+static void *other_mig_thread(void *unused) {
+    (void)unused;
+    mach_port_t p=mig_get_reply_port();
+    mig_put_reply_port(p);
+    return p==mig_get_reply_port() ? (void *)(uintptr_t)p : NULL;
+}
+static int check_mig(void) {
+    mach_port_t task=mach_task_self(), p=mig_get_reply_port(), single=mach_reply_port();
+    mach_port_type_t type;
+    CHECK(MACH_PORT_VALID(p) && MACH_PORT_VALID(single) && p!=single);
+    CHECK(!mach_port_type(task,p,&type) && type==MACH_PORT_TYPE_RECEIVE);
+    CHECK(!mach_port_destroy(task,single));
+    mig_put_reply_port(p);
+    CHECK(mig_get_reply_port()==p);
+    pthread_t thread;
+    void *result=NULL;
+    CHECK(!pthread_create(&thread,NULL,other_mig_thread,NULL));
+    CHECK(!pthread_join(thread,&result));
+    mach_port_t old=(mach_port_t)(uintptr_t)result;
+    CHECK(MACH_PORT_VALID(old) && old!=p && mach_port_type(task,old,&type)==KERN_INVALID_NAME);
+    CHECK(mig_get_reply_port()==p);
+    mig_dealloc_reply_port(p);
+    CHECK(mach_port_type(task,p,&type)==KERN_INVALID_NAME);
+    single=mig_get_reply_port();
+    CHECK(MACH_PORT_VALID(single) && single!=p);
+    CHECK(!mach_port_destroy(task,single));
+    p=mig_get_reply_port();
+    CHECK(MACH_PORT_VALID(p) && p!=single);
+    mig_dealloc_reply_port(p);
+    puts("MIG OK: per-thread reply cache, timeout replacement and thread-exit cleanup");
+    return 0;
+}
+static int check_importance(void) {
+    mach_port_t task=mach_task_self(), port, set;
+    mach_port_options_t options={.flags=MPO_INSERT_SEND_RIGHT | MPO_QLIMIT,.mpl={.mpl_qlimit=17}};
+    CHECK(!mach_port_construct(task,&options,0,&port));
+    mach_port_status_t status;
+    mach_msg_type_number_t count=MACH_PORT_RECEIVE_STATUS_COUNT;
+    CHECK(!mach_port_get_attributes(task,port,MACH_PORT_RECEIVE_STATUS,(int *)&status,&count));
+    CHECK(!(status.mps_flags & MACH_PORT_STATUS_FLAG_IMP_DONATION));
+    CHECK(mach_port_set_attributes(task+1,port,MACH_PORT_IMPORTANCE_RECEIVER,NULL,0)==KERN_INVALID_TASK);
+    CHECK(mach_port_set_attributes(task,MACH_PORT_NULL,MACH_PORT_IMPORTANCE_RECEIVER,NULL,0)==KERN_INVALID_RIGHT);
+    CHECK(!mach_port_allocate(task,MACH_PORT_RIGHT_PORT_SET,&set));
+    CHECK(mach_port_set_attributes(task,set,MACH_PORT_IMPORTANCE_RECEIVER,NULL,0)==KERN_INVALID_RIGHT);
+    CHECK(!mach_port_destroy(task,set));
+    CHECK(!mach_port_set_attributes(task,port,MACH_PORT_IMPORTANCE_RECEIVER,NULL,0));
+    CHECK(!mach_port_set_attributes(task,port,MACH_PORT_IMPORTANCE_RECEIVER,NULL,0));
+    CHECK(!mach_port_get_attributes(task,port,MACH_PORT_RECEIVE_STATUS,(int *)&status,&count));
+    CHECK(status.mps_flags & MACH_PORT_STATUS_FLAG_IMP_DONATION);
+    CHECK(status.mps_srights && status.mps_qlimit==17 && !status.mps_msgcount);
+    mach_msg_header_t h={.msgh_bits=MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,0),
+                         .msgh_remote_port=port,.msgh_voucher_port=port,.msgh_size=sizeof(h)};
+    CHECK(mach_msg_send(&h)==MACH_SEND_INVALID_VOUCHER);
+    h.msgh_voucher_port=MACH_PORT_NULL;
+    h.msgh_bits|=MACH_MSGH_BITS_RAISEIMP;
+    CHECK(!mach_msg_send(&h));
+    struct { mach_msg_header_t header; mach_msg_trailer_t trailer; } received;
+    CHECK(!mach_msg(&received.header,MACH_RCV_MSG|MACH_RCV_TIMEOUT,0,sizeof(received),port,0,0));
+    CHECK(!(received.header.msgh_bits & MACH_MSGH_BITS_RAISEIMP));
+    mach_port_info_ext_t ext;
+    CHECK(mach_port_get_attributes(task,port,MACH_PORT_INFO_EXT,(int *)&ext,&count)==KERN_INVALID_ARGUMENT);
+    count=MACH_PORT_INFO_EXT_COUNT;
+    CHECK(!mach_port_get_attributes(task,port,MACH_PORT_INFO_EXT,(int *)&ext,&count));
+    CHECK(count==MACH_PORT_INFO_EXT_COUNT && !ext.mpie_boost_cnt && !ext.mpie_status.mps_msgcount);
+    CHECK(ext.mpie_status.mps_flags==status.mps_flags);
+    CHECK(!mach_port_destroy(task,port));
+    CHECK(mach_port_set_attributes(task,port,MACH_PORT_IMPORTANCE_RECEIVER,NULL,0)==KERN_INVALID_NAME);
+    options.flags=MPO_IMPORTANCE_RECEIVER | MPO_CONTEXT_AS_GUARD;
+    CHECK(!mach_port_construct(task,&options,313,&port));
+    CHECK(!mach_port_set_attributes(task,port,MACH_PORT_DENAP_RECEIVER,NULL,0));
+    count=MACH_PORT_RECEIVE_STATUS_COUNT;
+    CHECK(!mach_port_get_attributes(task,port,MACH_PORT_RECEIVE_STATUS,(int *)&status,&count));
+    CHECK((status.mps_flags & MACH_PORT_STATUS_FLAG_IMP_DONATION) && (status.mps_flags & MACH_PORT_STATUS_FLAG_GUARDED));
+    CHECK(!mach_port_destruct(task,port,0,313));
+    puts("IMPORTANCE OK: receive-right attributes, extended status and voucher rejection");
+    return 0;
+}
+
 int main(void) {
+    CHECK(!check_mig());
+    CHECK(!check_importance());
     CHECK(!test_notifications());
     CHECK(!test_local_replies());
     CHECK(!check_pump());

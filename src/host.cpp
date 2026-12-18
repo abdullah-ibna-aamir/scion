@@ -19,6 +19,13 @@
 #include <algorithm>
 #include <map>
 #include <unordered_map>
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include <winternl.h>
+struct RedirectedWriter {
+    std::mutex mutex;
+    std::atomic<bool> local_nowait{false};
+};
+#endif
 #include <stddef.h>
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include "arm64_platform.h"
@@ -30,6 +37,9 @@ extern void net_finish_stdio(uintptr_t);
 
 bool g_trace = false;
 void die(const char *m) { fprintf(stderr, "scion: %s\n", m); ExitProcess(70); }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include "arm64_worker.inc"
+#endif
 
 /* ======================================================================= host state */
 DWORD g_tls_self; static DWORD g_tls_go;
@@ -42,6 +52,7 @@ struct Fd {
     bool read_only = false;
     bool close_on_exec = false;
     std::shared_ptr<void> file_lock;
+    std::shared_ptr<RedirectedWriter> redirected;
 #endif
     bool write_only = false;
     bool borrowed = false; // Original standard handles are owned by the host CRT.
@@ -228,6 +239,24 @@ static A hc_write(A fd, A buf, A n, A, A, A) {
     TRACE("write fd=%lld n=%lld\n", (long long)fd, (long long)n);
     Fd *f = fd_get(fd); if (!f || (f->kind != FD_FILE && f->kind != FD_SOCK)) return -D_EBADF;
     if (f->kind == FD_SOCK) return net_sock_io((int)fd, f->sock, (void *)buf, (size_t)n, true);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    auto writer = f->redirected;
+    std::unique_lock<std::mutex> guard;
+    if (writer && n && writer->local_nowait.load()) {
+        guard = std::unique_lock<std::mutex>(writer->mutex, std::try_to_lock);
+        if (!guard.owns_lock()) return -D_EAGAIN;
+        // A pending read on the host's redirected stream can prevent a
+        // switch to PIPE_NOWAIT. Limit writes to the available buffer.
+        static auto query = reinterpret_cast<decltype(&NtQueryInformationFile)>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile"));
+        FILE_PIPE_LOCAL_INFORMATION pipe{};
+        IO_STATUS_BLOCK ios{};
+        if (!query || query(f->h,&ios,&pipe,sizeof(pipe),FilePipeLocalInformation) < 0)
+            return -D_EPIPE;
+        if (!pipe.WriteQuotaAvailable || (n <= 512 && n > pipe.WriteQuotaAvailable)) return -D_EAGAIN;
+        n = std::min<A>(n, pipe.WriteQuotaAvailable);
+    }
+#endif
     if (f->append) { LARGE_INTEGER z{}; SetFilePointerEx(f->h, z, nullptr, FILE_END); }
     DWORD w = 0;
     if (!WriteFile(f->h, (void *)buf, (DWORD)n, &w, nullptr)) {
@@ -308,6 +337,10 @@ static A open_file(A dirfd, A path, A flags, Fd &result) {
     return 0;
 }
 static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (worker::restricted && (flags & (D_O_WRONLY|D_O_RDWR|D_O_CREAT|D_O_TRUNC)) &&
+        (!path || strcmp((const char *)G(path),"/dev/null"))) return -D_EACCES;
+#endif
     Fd file;
     A rc = open_file(dirfd, path, flags, file);
 #ifdef SCION_WINDOWS_ARM64_NATIVE
@@ -1472,6 +1505,20 @@ hostfn g_hc[HC_COUNT] = {
 #undef HC_IMPL
 };
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+// No outbound services, desktop operations, new processes, disk mutations
+// or sockets in the isolated worker. File reads still require kernel access.
+static A denied_worker_call(A,A,A,A,A,A) { return -D_EACCES; }
+static A worker_ui(A,A,A,A,A,A) { return 0; }
+static A worker_network(A op,A a,A b,A c,A d,A e) {
+    if (op != NET_FLAGS && op != NET_NREAD && op != NET_POLL) return -D_EACCES;
+    return hc_net(op,a,b,c,d,e);
+}
+static void restrict_worker_calls() {
+    for (int index : {HC_mkdir,HC_unlink,HC_ftruncate,HC_rename,HC_link,HC_xattr,HC_proc})
+        g_hc[index] = denied_worker_call;
+    g_hc[HC_ui] = g_hc[HC_metal] = worker_ui;
+    g_hc[HC_net] = worker_network;
+}
 // Opt-in diagnostics for opaque errors from language runtimes. Record
 // just the operation and error number, never pointers or buffer contents.
 static const char *call_names[] = {
@@ -1741,11 +1788,27 @@ int64_t scion_file_flags(int fd, int flags) {
     if (fd < 0 || (size_t)fd >= g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
     auto &f = g_fds[fd];
     if (f.kind != FD_FILE || GetFileType(f.h) != FILE_TYPE_PIPE) return D_O_RDWR;
+    if (f.redirected && f.redirected->local_nowait.load()) {
+        if (flags >= 0 && !(flags & D_O_NONBLOCK)) f.redirected->local_nowait = false;
+        return D_O_WRONLY | (f.redirected->local_nowait ? D_O_NONBLOCK : 0);
+    }
     DWORD mode = 0;
-    if (!GetNamedPipeHandleStateW(f.h, &mode, nullptr, nullptr, nullptr, nullptr, 0)) return err_from_win();
+    if (!GetNamedPipeHandleStateW(f.h, &mode, nullptr, nullptr, nullptr, nullptr, 0)) {
+        DWORD err = GetLastError();
+        TRACE("pipe query fd=%d flags=%d error=%lu\n",fd,flags,err);
+        return err_from_win(err);
+    }
     if (flags >= 0 && !!(flags & D_O_NONBLOCK) != !!(mode & PIPE_NOWAIT)) {
         mode = (mode & PIPE_READMODE_MESSAGE) | ((flags & D_O_NONBLOCK) ? PIPE_NOWAIT : PIPE_WAIT);
-        if (!SetNamedPipeHandleState(f.h, &mode, nullptr, nullptr)) return err_from_win();
+        if (!SetNamedPipeHandleState(f.h, &mode, nullptr, nullptr)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_BUSY && f.redirected && (flags & D_O_NONBLOCK)) {
+                f.redirected->local_nowait = true;
+                return D_O_WRONLY | D_O_NONBLOCK;
+            }
+            TRACE("pipe update fd=%d flags=%d error=%lu\n",fd,flags,err);
+            return err_from_win(err);
+        }
     }
     return (f.write_only ? D_O_WRONLY : 0) | ((mode & PIPE_NOWAIT) ? D_O_NONBLOCK : 0);
 }
@@ -1959,7 +2022,7 @@ int wmain(int wargc, wchar_t **wargv) {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     if (wargc == 2 && !wcscmp(wargv[1], L"--version")) {
-        puts("Scion Windows ARM64 prototype | native arm64 Mach-O | no CPU translator");
+        puts("Scion Windows ARM64 prototype | native arm64 Mach-O | no CPU translator | LPAC probe v1");
         return 0;
     }
 #endif
@@ -1999,6 +2062,8 @@ int wmain(int wargc, wchar_t **wargv) {
             die("Invalid child IPC grant");
         _putenv_s("SCION_SPAWN_IPC", "");
     }
+    worker::initialize(wargc,wargv);
+    if (worker::restricted) restrict_worker_calls();
     if (const char *map = getenv("SCION_SPAWN_FDS")) {
         if (wargc < 3 || !getenv("SCION_RAW_ARGS") || !import_spawn_files(map, stdh))
             die("Invalid child file descriptor map");
@@ -2016,6 +2081,12 @@ int wmain(int wargc, wchar_t **wargv) {
 #endif
     for (int i = 0; i < 3; i++) {
         g_fds[i].kind = FD_FILE; g_fds[i].h = GetStdHandle(stdh[i]); g_fds[i].borrowed = true;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        if (i && GetFileType(g_fds[i].h) == FILE_TYPE_PIPE) {
+            g_fds[i].write_only = true;
+            g_fds[i].redirected = std::make_shared<RedirectedWriter>();
+        }
+#endif
     }
     /* macOS tools write UTF-8 and ANSI colors */
     SetConsoleOutputCP(CP_UTF8);

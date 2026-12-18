@@ -26,7 +26,8 @@ Invoke-PortsTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionPor
                                 "$Out/dispatch.o",'-U','_scion_dispatch_original_create','-U','_scion_dispatch_original_cancel',
                                 '-U','_scion_child_watch_open','-U','_scion_child_watch_check','-U','_scion_child_watch_close',
                                 '-U','_scion_ipc_publish','-U','_scion_ipc_unpublish','-U','_scion_ipc_lookup',
-                                '-U','_scion_ipc_send','-U','_scion_ipc_receive','-U','_scion_ipc_close','-U','_scion_ipc_live',
+                                '-U','_scion_ipc_send','-U','_scion_ipc_receive','-U','_scion_ipc_receive_from',
+                                '-U','_scion_ipc_close','-U','_scion_ipc_live','-U','_scion_ipc_channel',
                                 '-U','_scion_memory_deallocate','-U','_scion_memory_mod_refs','-U','_scion_memory_transfer',
                                 '-U','_scion_kqueue_generation','-U','_scion_pipe_readable',$system))
 if ($Test) {
@@ -34,6 +35,16 @@ if ($Test) {
     Invoke-PortsTool $ld ($lflags + @('-o',"$Out/ports-test","$Out/ports-test.o",$dylib,$system))
     Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/parent-ipc-test.c",'-o',"$Out/parent-ipc-test.o"))
     Invoke-PortsTool $ld ($lflags + @('-o',"$Out/parent-ipc-test","$Out/parent-ipc-test.o",$dylib,$system))
+    Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/trailer-test.c",'-o',"$Out/trailer-test.o"))
+    Invoke-PortsTool $ld ($lflags + @('-o',"$Out/trailer-test","$Out/trailer-test.o",$dylib,$system,'-U','_getppid'))
+    Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/parent-memory-test.c",'-o',"$Out/parent-memory-test.o"))
+    Invoke-PortsTool $ld ($lflags + @('-o',"$Out/parent-memory-test","$Out/parent-memory-test.o",$dylib,$system,
+                                     '-U','_getppid','-U','_mach_make_memory_entry_64','-U','_mach_vm_map'))
+    if (Test-Path -LiteralPath "$PSScriptRoot/channel-test.c") {
+        Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/channel-test.c",'-o',"$Out/channel-test.o"))
+        Invoke-PortsTool $ld ($lflags + @('-o',"$Out/channel-test","$Out/channel-test.o",$dylib,$system,
+                                         '-U','_getppid','-U','_mach_make_memory_entry_64','-U','_mach_vm_map'))
+    }
     if (Test-Path -LiteralPath "$PSScriptRoot/dispatch-test.c") {
         Invoke-PortsTool $cc ($cflags + @('-fblocks',"$PSScriptRoot/dispatch-test.c",'-o',"$Out/dispatch-test.o"))
         Invoke-PortsTool $ld ($lflags + @('-o',"$Out/dispatch-test","$Out/dispatch-test.o",$dylib,$system))

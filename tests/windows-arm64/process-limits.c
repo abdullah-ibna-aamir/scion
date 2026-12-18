@@ -1,0 +1,44 @@
+/* Resource reporting and task-name scope used by Mach-O Node clients. */
+#include <errno.h>
+#include <mach/mach.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"process limits failed at %d\n",__LINE__); return 1; } } while (0)
+int main(void) {
+    struct rlimit value = {0};
+    CHECK(!getrlimit(RLIMIT_AS,&value));
+    CHECK(value.rlim_cur == RLIM_INFINITY && value.rlim_max == RLIM_INFINITY);
+    CHECK(!setrlimit(RLIMIT_AS,&value));
+    value.rlim_cur = 65536;
+    CHECK(setrlimit(RLIMIT_AS,&value) == -1 && errno == ENOTSUP);
+    CHECK(!getrlimit(RLIMIT_AS,&value) && value.rlim_cur == RLIM_INFINITY);
+    CHECK(!getrlimit(RLIMIT_NOFILE,&value) && value.rlim_cur >= 3);
+    mach_port_name_t name = 0;
+    CHECK(!task_name_for_pid(mach_task_self(),getpid(),&name) && name == mach_task_self());
+    CHECK(task_name_for_pid(mach_task_self(),1,&name) != KERN_SUCCESS && name == MACH_PORT_NULL);
+    CHECK(task_name_for_pid(MACH_PORT_NULL,getpid(),&name) != KERN_SUCCESS);
+    integer_t role = 2;
+    mach_msg_type_number_t count = 1;
+    boolean_t defaults = 0;
+    CHECK(task_policy_set(mach_task_self(),1,&role,count)==KERN_SUCCESS);
+    role = 0;
+    CHECK(task_policy_get(mach_task_self(),1,&role,&count,&defaults)==KERN_SUCCESS && role==2);
+    role = 1;
+    CHECK(task_policy_set(mach_task_self(),1,&role,1)==KERN_SUCCESS);
+    integer_t qos[] = {0xff0001,0xfe0001};
+    CHECK(task_policy_set(mach_task_self(),8,qos,1)==KERN_INVALID_ARGUMENT);
+    CHECK(task_policy_set(mach_task_self(),8,qos,2)==KERN_SUCCESS);
+    count = 2;
+    qos[0] = qos[1] = 0;
+    CHECK(task_policy_get(mach_task_self(),8,qos,&count,&defaults)==KERN_SUCCESS);
+    CHECK(qos[0]==0xff0001 && qos[1]==0xfe0001);
+    posix_spawnattr_t attr;
+    CHECK(!posix_spawnattr_init(&attr));
+    CHECK(!posix_spawnattr_set_csm_np(&attr,0));
+    CHECK(posix_spawnattr_set_csm_np(&attr,1) == ENOTSUP);
+    CHECK(!posix_spawnattr_destroy(&attr));
+    puts("LIMITS OK: virtual address space, self-only task lookup and unsupported CPU policy");
+    return 0;
+}

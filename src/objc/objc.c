@@ -571,22 +571,46 @@ void objc_removeAssociatedObjects(id o) {
 }
 
 /* ===================================================================== object lifecycle */
+/* Clang emits one pair of structors for the fields introduced by each
+ * Objective-C++ class. Dispatching just the most derived method leaves
+ * inherited fields uninitialized. Only unwind successfully built levels. */
+static void destroy_fields(id o, Class c) {
+    for (; c; c = c->superclass) {
+        realize(c);
+        if (!c->rw->has_cxx_destruct) continue;
+        IMP d = find_in_class(c, S(".cxx_destruct"), 0);
+        if (d) ((void (*)(id, SEL))d)(o, S(".cxx_destruct"));
+    }
+}
+static id construct_fields(id o, Class c) {
+    if (c->superclass && !construct_fields(o, c->superclass)) return 0;
+    if (c->rw->has_cxx_destruct) {
+        IMP ctor = find_in_class(c, S(".cxx_construct"), 0);
+        if (ctor && !((id (*)(id, SEL))ctor)(o, S(".cxx_construct"))) {
+            destroy_fields(o, c->superclass);
+            return 0;
+        }
+    }
+    return o;
+}
 id class_createInstance(Class c, size_t extra) {
     if (!c) return 0;
     realize(c);
+    if (extra > SIZE_MAX - c->rw->instanceSize) return 0;
     id o = calloc(1, c->rw->instanceSize + extra);
     if (!o) return 0;
     o->isa = c;
     _scion_obj_mark(o);
-    return o;
+    if (construct_fields(o, c)) return o;
+    weak_clear(o);
+    objc_removeAssociatedObjects(o);
+    free(o);
+    return 0;
 }
 id _objc_rootAllocWithZone(Class c, void *zone) { return class_createInstance(c, 0); }
 void *objc_destructInstance(id o) {
     if (!o) return o;
-    for (Class c = o->isa; c; c = c->superclass) { /* ARC: .cxx_destruct releases strong ivars */
-        realize(c);
-        if (c->rw->has_cxx_destruct) { IMP d = find_in_class(c, S(".cxx_destruct"), 0); if (d) ((void (*)(id, SEL))d)(o, S(".cxx_destruct")); }
-    }
+    destroy_fields(o, o->isa);
     weak_clear(o);
     objc_removeAssociatedObjects(o);
     if (!_scion_obj_rc(o)) { struct shard *s = shard_of(o); pthread_mutex_lock(&s->m); pm_del(&s->rc, (uintptr_t)o); pthread_mutex_unlock(&s->m); }
@@ -1047,11 +1071,7 @@ id objc_constructInstance(Class c, void *bytes) {
     if (!c || !bytes) return 0;
     realize(c);
     id o = (id)bytes; o->isa = c;
-    for (Class k = c; k; k = k->superclass) {
-        const struct class_ro_t *ro = RO(k);
-        if (ro->flags & RO_HAS_CXX_STRUCTORS) { IMP ctor = find_in_class(k, S(".cxx_construct"), 0); if (ctor) { ((id (*)(id, SEL))ctor)(o, S(".cxx_construct")); break; } }
-    }
-    return o;
+    return construct_fields(o, c);
 }
 Class class_setSuperclass(Class c, Class sup) {
     lock_rt();

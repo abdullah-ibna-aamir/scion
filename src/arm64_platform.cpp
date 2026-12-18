@@ -19,16 +19,40 @@ extern "C" void scion_ipc_unpublish(uint32_t);
 extern "C" int scion_ipc_lookup(const char *,uint64_t *);
 extern "C" int scion_ipc_send(uint64_t,const void *,uint32_t,uint32_t);
 extern "C" int scion_ipc_receive(uint32_t *,void *,uint32_t,uint64_t *,uint32_t);
+extern "C" int scion_ipc_receive_from(uint32_t *,void *,uint32_t,uint64_t *,uint32_t,uint32_t *);
 extern "C" void scion_ipc_close(uint64_t);
 extern "C" int scion_ipc_live(uint64_t);
+extern "C" int64_t scion_ipc_channel(uint64_t,unsigned,uint32_t);
 extern void scion_install_addresses();
 extern "C" int scion_file_msync(void *, size_t, int);
 extern int scion_file_lock(int, int, void *);
 extern int scion_fd_cloexec(int, int);
 extern int64_t scion_tls(int, uint64_t, void *, size_t, size_t *);
 extern int scion_caption_settings(int32_t *, unsigned);
+extern int64_t scion_fsevents(int, uint64_t, const char *, void *, unsigned);
+extern int scion_list_keyboards(MwKeyLayout *, unsigned);
+extern int scion_policy_prepare(const void *,unsigned);
+extern int scion_policy_enforce(const void *,unsigned);
 extern int scion_spelling(int, const wchar_t *, const wchar_t *, unsigned, wchar_t *, unsigned);
 namespace native_platform {
+// macOS CPU Security Mitigations are not optional scheduling hints.
+// No way to request Apple's NOSMT/TECS policies on a Windows child.
+static int spawn_cpu_security(const void *attr, uint32_t flags) {
+    if (!attr || (flags & ~7u)) return 22;
+    return flags ? 45 : 0;
+}
+// Darwin ends a thread's temporary priority depression on resumption.
+// Limit the change to this thread and never raise a lower-priority caller.
+static int scion_depressed_yield(uint32_t /*timeout_ms*/) {
+    HANDLE t = GetCurrentThread();
+    int old = GetThreadPriority(t);
+    if (old == THREAD_PRIORITY_ERROR_RETURN) return 5;
+    bool lower = old > THREAD_PRIORITY_BELOW_NORMAL;
+    if (lower && !SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL)) return 5;
+    SwitchToThread();
+    if (lower && !SetThreadPriority(t, old)) return 5;
+    return 0;
+}
 uint64_t power_open();
 int power_wait(uint64_t id);
 void power_close(uint64_t id);
@@ -155,6 +179,92 @@ static uint32_t self_task() {
     auto it = g_libsys->syms.find("_mach_task_self_");
     return it == g_libsys->syms.end() ? 0 : *(const uint32_t *)it->second;
 }
+// A guest identity port authenticates a peer's PID only. Older libSystem
+// routines assume every task argument refers to the current process.
+// Refuse a peer name before they can act on the caller's own VM instead.
+template<int Slot,typename... Args> struct LocalTask {
+    using Entry = int (*)(uint32_t,Args...);
+    static inline Entry target = nullptr;
+    static int invoke(uint32_t task,Args... args) {
+        if (!task || task != self_task()) return 16;
+        return target(task,args...);
+    }
+    static void guard(const char *symbol) {
+        auto &symbols = g_libsys->syms;
+        auto slot = symbols.find(symbol);
+        if (slot == symbols.end() || slot->second == (uint64_t)&invoke) return;
+        target = (Entry)slot->second;
+        slot->second = (uint64_t)&invoke;
+    }
+};
+using Remap = int (*)(uint32_t,uint64_t *,uint64_t,uint64_t,int,uint32_t,uint64_t,int,int *,int *,int);
+static Remap original_remap;
+static int local_remap(uint32_t dest,uint64_t *at,uint64_t size,uint64_t mask,int flags,
+                       uint32_t source,uint64_t address,int copy,int *cur,int *maximum,int inherit) {
+    if (!dest || dest != self_task() || source != dest) return 16;
+    return original_remap(dest,at,size,mask,flags,source,address,copy,cur,maximum,inherit);
+}
+// There is no external Darwin task namespace. Return only the caller's
+// existing name, never a Windows handle for an arbitrary PID or parent.
+static int task_name(uint32_t owner, int pid, uint32_t *name) {
+    if (!name) return 4;
+    *name = 0;
+    if (!owner || owner != self_task() || pid <= 0) return 4;
+    if ((DWORD)pid != GetCurrentProcessId()) return 5;
+    *name = owner;
+    return 0;
+}
+// Translate scheduling hints for the current task only. Foreground work
+// runs at normal Windows priority. Lower classes never elevate the process.
+static std::mutex task_policy_mutex;
+static int32_t task_category = 7;
+static uint32_t task_qos[2]{};
+static int set_task_policy(uint32_t task,int flavor,const uint32_t *values,unsigned count) {
+    if (!task || task != self_task() || !values) return 4;
+    std::lock_guard<std::mutex> lock(task_policy_mutex);
+    if (flavor == 1) {
+        if (count != 1) return 4;
+        DWORD level;
+        switch (*values) {
+            case 0: case 1: case 6: case 7: level = NORMAL_PRIORITY_CLASS; break;
+            case 2: case 8: level = BELOW_NORMAL_PRIORITY_CLASS; break;
+            case 5: level = IDLE_PRIORITY_CLASS; break;
+            default: return 46;
+        }
+        if (!SetPriorityClass(GetCurrentProcess(),level)) return 5;
+        task_category = (int32_t)*values;
+        return 0;
+    }
+    if (flavor != 8) return 46;
+    if (count != 2) return 4;
+    for (unsigned i=0; i<2; ++i) {
+        unsigned tier = values[i] & 0xffff;
+        if (values[i] && ((values[i] >> 16) != 0xff - i || tier < 1 || tier > 6)) return 4;
+    }
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    if (values[0] || values[1]) {
+        state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        if ((values[0]&0xffff) >= 5 && (values[1]&0xffff) >= 5)
+            state.StateMask = state.ControlMask;
+    }
+    if (!SetProcessInformation(GetCurrentProcess(),ProcessPowerThrottling,&state,sizeof(state))) return 5;
+    task_qos[0] = values[0]; task_qos[1] = values[1];
+    return 0;
+}
+static int get_task_policy(uint32_t task,int flavor,uint32_t *values,unsigned *count,int *defaults) {
+    if (!task || task != self_task() || !values || !count || !defaults) return 4;
+    std::lock_guard<std::mutex> lock(task_policy_mutex);
+    if (flavor == 1 && *count >= 1) {
+        values[0] = *defaults ? 7u : (uint32_t)task_category;
+        *count = 1;
+    } else if (flavor == 8 && *count >= 2) {
+        values[0] = *defaults ? 0 : task_qos[0];
+        values[1] = *defaults ? 0 : task_qos[1];
+        *count = 2;
+    } else return flavor == 1 || flavor == 8 ? 4 : 46;
+    return 0;
+}
 static int region64(uint32_t task, uint64_t *address, uint64_t *length, int flavor,
                     BasicRegion *info, unsigned *count, uint32_t *object) {
     if (!task || task != self_task() || !address || !length || !count || !info) return 4;
@@ -193,6 +303,29 @@ int guest_error(int n) {
     auto it = g_libsys->syms.find("___error");
     if (it != g_libsys->syms.end()) *reinterpret_cast<int *(*)()>(it->second)() = n;
     return -1;
+}
+struct ResourceLimit { uint64_t current, maximum; };
+static int (*original_get_limit)(int,ResourceLimit *);
+static int (*original_set_limit)(int,const ResourceLimit *);
+static constexpr uint64_t darwin_infinite = 0x7fffffffffffffffULL;
+static int get_limit(int resource, ResourceLimit *out) {
+    if (!out) return guest_error(14);
+    if ((resource & ~0x1000) == 5) {
+        // Darwin RLIMIT_AS describes an imposed limit on virtual address
+        // space. Windows job commit budgets do not limit address reservation.
+        *out = {darwin_infinite,darwin_infinite};
+        return 0;
+    }
+    return original_get_limit(resource,out);
+}
+static int set_limit(int resource, const ResourceLimit *limit) {
+    if (!limit) return guest_error(14);
+    if ((resource & ~0x1000) == 5) {
+        if (limit->current > limit->maximum) return guest_error(22);
+        if (limit->current == darwin_infinite && limit->maximum == darwin_infinite) return 0;
+        return guest_error(45);
+    }
+    return original_set_limit(resource,limit);
 }
 static int sysbyname(const char *key, void *out, size_t *length, void *value, size_t bytes) {
     if (!key) return guest_error(14);
@@ -578,6 +711,28 @@ static bool ax_process_trusted(const void *) { return false; }
 void install() {
     scion_install_addresses();
     auto &s = g_libsys->syms;
+    LocalTask<0,int,int *,uint32_t *>::guard("_task_info");
+    LocalTask<1,uint32_t **,uint32_t *>::guard("_task_threads");
+    LocalTask<2,uint64_t *,uint64_t,int>::guard("_mach_vm_allocate");
+    LocalTask<3,uint64_t,uint64_t>::guard("_mach_vm_deallocate");
+    LocalTask<4,uint64_t,uint64_t,int,int>::guard("_mach_vm_protect");
+    LocalTask<5,uint64_t,uint64_t,uint64_t,uint64_t *>::guard("_mach_vm_read_overwrite");
+    LocalTask<6,uint64_t,uint64_t,uint32_t>::guard("_mach_vm_write");
+    if (!original_remap && s.count("_mach_vm_remap")) {
+        original_remap = (Remap)s.at("_mach_vm_remap");
+        s["_mach_vm_remap"] = (uint64_t)&local_remap;
+    }
+    for (auto op : {"allocate","deallocate","protect","read_overwrite","write","remap"}) {
+        auto legacy = std::string("_vm_") + op;
+        auto current = std::string("_mach_vm_") + op;
+        if (s.count(legacy) && s.count(current)) s[legacy] = s.at(current);
+    }
+    if (s.count("_getrlimit") && s.count("_setrlimit") && !original_get_limit) {
+        original_get_limit = (decltype(original_get_limit))s.at("_getrlimit");
+        original_set_limit = (decltype(original_set_limit))s.at("_setrlimit");
+        s["_getrlimit"] = (uint64_t)&get_limit;
+        s["_setrlimit"] = (uint64_t)&set_limit;
+    }
     s["_confstr"] = (uint64_t)&configuration_path;
     s.emplace("_LSRegisterURL",(uint64_t)&register_bundle_url);
     s.emplace("_LSSetDefaultHandlerForURLScheme",(uint64_t)&set_scheme_handler);
@@ -601,6 +756,14 @@ void install() {
     s.emplace("_scion_ipc_lookup",(uint64_t)&scion_ipc_lookup);
     s.emplace("_scion_ipc_send",(uint64_t)&scion_ipc_send);
     s.emplace("_scion_ipc_receive",(uint64_t)&scion_ipc_receive);
+    s.emplace("_scion_ipc_receive_from",(uint64_t)&scion_ipc_receive_from);
+    s.emplace("_scion_ipc_channel",(uint64_t)&scion_ipc_channel);
+    s.emplace("_scion_depressed_yield",(uint64_t)&scion_depressed_yield);
+    s.emplace("_scion_fsevents",(uint64_t)&scion_fsevents);
+    s.emplace("_scion_list_keyboards",(uint64_t)&scion_list_keyboards);
+    s.emplace("_scion_policy_prepare",(uint64_t)&scion_policy_prepare);
+    s.emplace("_posix_spawnattr_set_csm_np",(uint64_t)&spawn_cpu_security);
+    s.emplace("_scion_policy_enforce",(uint64_t)&scion_policy_enforce);
     s.emplace("_scion_ipc_close",(uint64_t)&scion_ipc_close);
     s.emplace("_scion_ipc_live",(uint64_t)&scion_ipc_live);
     s.emplace("_scion_power_open",(uint64_t)&power_open);
@@ -651,6 +814,9 @@ void install() {
     s.emplace("_uname", (uint64_t)&guest_uname);
     if (s.count("_fopen")) s.emplace("_fopen$DARWIN_EXTSN", s.at("_fopen"));
     s.emplace("_task_self_trap", (uint64_t)&self_task);
+    s.emplace("_task_name_for_pid", (uint64_t)&task_name);
+    s.emplace("_task_policy_set", (uint64_t)&set_task_policy);
+    s.emplace("_task_policy_get", (uint64_t)&get_task_policy);
     s.emplace("_vm_region_64", (uint64_t)&region64);
     s["_mach_vm_region"] = (uint64_t)&region64;
     s.emplace("_pthread_mutexattr_setprotocol", (uint64_t)&mutex_protocol);

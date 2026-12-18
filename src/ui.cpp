@@ -119,7 +119,16 @@ struct Win {
     int clicks = 0; uint64_t last_click = 0; int click_btn = -1, clickx = 0, clicky = 0;
     std::mutex pmu; std::vector<uint32_t> px; int pw = 0, ph = 0; /* UI_PRESENT: what WM_PAINT shows */
     bool layered = false;     /* UI_W_TRANSPARENT: the pixels go to UpdateLayeredWindow instead */
+    bool tracedFrame = false;
 };
+// Keep window diagnostics observable even when a guest aborts before its
+// run-loop report. Do not log titles, pixels, or app-specific content.
+static void trace_presented(Win *w, HWND h) {
+    if (g_trace && !w->tracedFrame && IsWindowVisible(h) && !IsIconic(h)) {
+        w->tracedFrame = true;
+        TRACE("window painted id=%u size=%dx%d\n",w->id,w->pw,w->ph);
+    }
+}
 static std::mutex g_wmu;
 static std::vector<Win *> g_wins;
 static HWND g_msgwnd;
@@ -246,6 +255,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM l) {
     if (!w) return DefWindowProcW(h, m, wp, l);
     switch (m) {
     case WM_CLOSE: push(ev(w, UI_EV_CLOSE_REQUEST)); return 0; /* the guest decides (windowShouldClose:) */
+    case WM_SHOWWINDOW:
+        TRACE("window visibility id=%u shown=%d\n",w->id,(int)!!wp);
+        break;
     case WM_DESTROY: return 0;
     case WM_ACTIVATE: {
         MwEvent e = ev(w, UI_EV_FOCUS);
@@ -366,7 +378,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM l) {
             HGDIOBJ old = SelectObject(mem, bm);
             SIZE sz{w->pw, w->ph}; POINT src{0, 0};
             BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            UpdateLayeredWindow(h, screen, nullptr, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+            if (UpdateLayeredWindow(h, screen, nullptr, &sz, mem, &src, 0, &bf, ULW_ALPHA))
+                trace_presented(w,h);
             SelectObject(mem, old); DeleteObject(bm);
         }
         DeleteDC(mem); ReleaseDC(nullptr, screen);
@@ -377,7 +390,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM l) {
         if (!w->pw) break;
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         BITMAPINFO bi{}; bi.bmiHeader = {sizeof bi.bmiHeader, w->pw, -w->ph, 1, 32, BI_RGB};
-        SetDIBitsToDevice(dc, 0, 0, w->pw, w->ph, 0, 0, 0, w->ph, w->px.data(), &bi, DIB_RGB_COLORS);
+        if (SetDIBitsToDevice(dc, 0, 0, w->pw, w->ph, 0, 0, 0, w->ph, w->px.data(), &bi, DIB_RGB_COLORS) > 0)
+            trace_presented(w,h);
         EndPaint(h, &ps);
         return 0;
     }
@@ -846,6 +860,7 @@ static A ui_thread_op(Req *q) {
                                   nullptr, menu, GetModuleHandleW(nullptr), nullptr);
         if (!w->hwnd) return 0;
         SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, (LONG_PTR)w);
+        TRACE("window created id=%u size=%dx%d\n",w->id,(int)d->w,(int)d->h);
         keep_content_height(w->hwnd, d->h);
         BOOL dark = TRUE;
         DwmSetWindowAttribute(w->hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
@@ -1343,6 +1358,42 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         return on_ui(UI_NOTIFY, a, b, c);
     }
     case UI_DEFAULT_APP: return default_application((const char *)a, b, c);
+    case UI_KEY_LAYOUT: {
+        auto *layout = (MwKeyLayout *)a;
+        if (!layout) return 0;
+        *layout = {};
+        HWND focus = GetForegroundWindow();
+        DWORD owner = 0, thread = focus ? GetWindowThreadProcessId(focus,&owner) : 0;
+        HKL hkl = GetKeyboardLayout(owner == GetCurrentProcessId() ? thread : 0);
+        wchar_t locale[LOCALE_NAME_MAX_LENGTH] = {};
+        if (!hkl || !LCIDToLocaleName(MAKELCID(LOWORD((uintptr_t)hkl), SORT_DEFAULT),
+                locale, LOCALE_NAME_MAX_LENGTH, LOCALE_ALLOW_NEUTRAL_NAMES)) return 0;
+        layout->id_value = (uintptr_t)hkl;
+        if (!WideCharToMultiByte(CP_UTF8,0,locale,-1,layout->locale,sizeof layout->locale,nullptr,nullptr)) return 0;
+        GetLocaleInfoEx(locale, LOCALE_SLOCALIZEDDISPLAYNAME, (wchar_t *)layout->label, 128);
+        return 1;
+    }
+    case UI_KEY_TRANSLATE: {
+        if (!d || b < 0 || b > 127) return 0;
+        HKL hkl = (HKL)a;
+        for (UINT scan = 1; scan <= 0x64; ++scan) {
+            bool ext = mac_key(scan,false) != b;
+            if (ext && mac_key(scan,true) != b) continue;
+            UINT vk = MapVirtualKeyExW(scan | (ext ? 0xe000 : 0), MAPVK_VSC_TO_VK_EX, hkl);
+            if (!vk) return 0;
+            BYTE keys[256] = {};
+            if (c & 2) keys[VK_SHIFT] = 0x80;
+            if (c & 4) keys[VK_CAPITAL] = 1;
+            if (c & 8) {
+                keys[VK_MENU] = keys[VK_RMENU] = 0x80;
+                keys[VK_CONTROL] = 0x80; // AltGr
+            }
+            if (c & 16) keys[VK_CONTROL] = 0x80;
+            keys[VK_NUMLOCK] = 1;
+            return ToUnicodeEx(vk,scan,keys,(wchar_t *)d,8,4,hkl);
+        }
+        return 0;
+    }
     case UI_KEYBOARD_PREF: {
         BOOL enabled = FALSE;
         return SystemParametersInfoW(SPI_GETKEYBOARDPREF,0,&enabled,0) && enabled;
@@ -1393,6 +1444,18 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         return 0;
     }
     case UI_WINDOW_HWND: { Win *w = win_by_id((uint32_t)a); return w ? (A)w->hwnd : 0; }
+    case UI_ACCESSIBILITY: {
+        static const DWORD events[] = {0, EVENT_OBJECT_FOCUS, EVENT_OBJECT_VALUECHANGE,
+            EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_SELECTIONWITHIN};
+        if (!b || (uint64_t)b >= sizeof events / sizeof *events) return 0;
+        Win *w = win_by_id((uint32_t)a);
+        HWND hwnd = w ? w->hwnd : nullptr;
+        DWORD owner = 0;
+        if (!hwnd || !GetWindowThreadProcessId(hwnd, &owner) || owner != GetCurrentProcessId()) return 0;
+        NotifyWinEvent(events[b], hwnd, OBJID_CLIENT, 0);
+        return 1;
+    }
     case UI_SCREEN: {
         std::vector<HMONITOR> mons;
         EnumDisplayMonitors(nullptr, nullptr, enum_mon, (LPARAM)&mons);
@@ -1459,6 +1522,7 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         return mhz;
     }
     case UI_ALERT: {
+        TRACE("modal alert style=%lld buttons=%lld\n", (long long)c, (long long)d);
 #ifdef SCION_WINDOWS_ARM64_NATIVE
         // AppKit passes a synchronous array of UTF-8 titles. Keep the
         // strings alive throughout the modal call and preserve button order.

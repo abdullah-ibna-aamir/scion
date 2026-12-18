@@ -61,8 +61,13 @@ enum {
     UI_DEFAULT_APP,      /* ASCII token, length, kind (0 scheme, 1 extension without dot) -> Darwin executable path
                             (malloc'd, UI_FREE) or 0. Read-only, no launch and no URL or file contents passed. */
     UI_KEYBOARD_PREF,    /* read-only Windows keyboard preference */
+    UI_ACCESSIBILITY,    /* id, UI_AX_* event for this window's client area */
+    UI_KEY_LAYOUT,       /* MwKeyLayout* out */
+    UI_KEY_TRANSLATE,    /* layout, Mac code, modifiers, UTF-16[8] out -> length (-1 for dead key) */
     UI_OP_COUNT
 };
+enum { UI_AX_FOCUS = 1, UI_AX_VALUE, UI_AX_NAME, UI_AX_LAYOUT, UI_AX_LOCATION, UI_AX_SELECTION };
+typedef struct { uint64_t id_value; char locale[96]; uint16_t label[128]; } MwKeyLayout;
 
 /* window style (NSWindowStyleMask values) */
 enum { UI_STYLE_TITLED = 1, UI_STYLE_CLOSABLE = 2, UI_STYLE_MINIATURIZABLE = 4, UI_STYLE_RESIZABLE = 8, UI_STYLE_NOMENU = 16 /* panels and modal windows: no menu bar */ };

@@ -1,6 +1,6 @@
 /* A host grant maps exactly one parent's PID-qualified check-in into a
- * direct Mach-O child's bootstrap namespace. Only an inline body and a
- * message ID cross the transport. Both peers construct their own headers.
+ * direct Mach-O child's bootstrap namespace. Both peers construct their
+ * own headers. A parent may grant named memory in a send-once response.
  * Local names, contexts, kernel capabilities and trailers are never copied. */
 enum { IPC_LIMIT = 65536 };
 _Static_assert(sizeof(mach_msg_header_t) == 24, "inline wire header");
@@ -9,6 +9,8 @@ extern void scion_ipc_unpublish(uint32_t) __attribute__((weak_import));
 extern int scion_ipc_lookup(const char *,uint64_t *) __attribute__((weak_import));
 extern int scion_ipc_send(uint64_t,const void *,uint32_t,uint32_t) __attribute__((weak_import));
 extern int scion_ipc_receive(uint32_t *,void *,uint32_t,uint64_t *,uint32_t) __attribute__((weak_import));
+extern int scion_ipc_receive_from(uint32_t *,void *,uint32_t,uint64_t *,uint32_t,uint32_t *)
+    __attribute__((weak_import));
 extern int scion_ipc_live(uint64_t) __attribute__((weak_import));
 
 static unsigned ipcUsers;
@@ -101,13 +103,81 @@ static void detach_ipc_locked(Port *p) {
     scion_ipc_close(p->remote);
 }
 
+/* A direct child can receive a single unguarded receive right on its
+ * parent-issued reply. Stage the entire existing queue without releasing
+ * any local right. The host commits all ordinary and queued sections in
+ * the same operation. No child-authored descriptor reaches this path. */
+static int send_grants_locked(uint64_t reply, mach_msg_header_t *body,unsigned size) {
+    mach_msg_base_t *base=(void *)body;
+    mach_msg_port_descriptor_t *d=(void *)(base+1), *move=NULL;
+    unsigned count=base->body.msgh_descriptor_count;
+    if (count>64 || count>(size-sizeof(*base))/sizeof(*d)) return -45;
+    for (unsigned i=0;i<count;++i) {
+        if (d[i].type!=MACH_MSG_PORT_DESCRIPTOR) return -45;
+        if (d[i].disposition==MACH_MSG_TYPE_MOVE_RECEIVE) {
+            if (move) return -45;
+            move=&d[i];
+        }
+    }
+    if (!move) return scion_ipc_send(reply,body,size,0);
+    if (!scion_ipc_channel) return -45;
+    Port *p=lookup(move->name), *reverse=NULL;
+    if (!p || p->kind!=RECEIVE || !p->refs || !p->qlimit ||
+        p->flags&(MPO_CONTEXT_AS_GUARD|MPO_IMMOVABLE_RECEIVE|MPO_STRICT) ||
+        p->channel || p->published || p->registrations || p->set || p->awaiting ||
+        p->reservations || p->inFlight || p->noSenders || p->wake || p->dispatchWake) return -22;
+    if (p->queued>8) return -45;
+    for (Message *m=p->head;m;m=m->next) {
+        if (m->reply || m->channelReply || m->localOnce || m->size>IPC_LIMIT ||
+            m->senderPid!=(uint32_t)getpid()) return -45;
+        if (!m->localReply) continue;
+        if (m!=p->head || MACH_MSGH_BITS_IS_COMPLEX(((mach_msg_header_t *)m->data)->msgh_bits))
+            return -45;
+        reverse=lookup(m->localReply);
+        if (!reverse || reverse==p || reverse->kind!=RECEIVE || !reverse->inFlight ||
+            reverse->channel || reverse->awaiting || reverse->published || reverse->registrations)
+            return -22;
+    }
+    int64_t token=scion_ipc_channel(reply,5,reverse ? reverse->name : 0);
+    if (token<=0) return -45;
+    int rc=0;
+    for (Message *m=p->head;m;m=m->next) {
+        mach_msg_header_t *h=(void *)m->data, saved=*h;
+        *h=(mach_msg_header_t){.msgh_bits=saved.msgh_bits&MACH_MSGH_BITS_COMPLEX,
+                               .msgh_size=m->size,.msgh_id=saved.msgh_id};
+        rc=scion_ipc_send(token,h,m->size,m->localReply);
+        *h=saved;
+        if (rc) break;
+    }
+    *move=(mach_msg_port_descriptor_t){.name=p->qlimit,.disposition=MACH_MSG_TYPE_MOVE_RECEIVE};
+    if (!rc) rc=scion_ipc_send(reply,body,size,0);
+    if (rc) { scion_ipc_channel(token,6,0); return rc==-35 ? -45 : rc; }
+    if (reverse) {
+        /* The queued handshake already owns one in-flight send right. */
+        reverse->channel=token;
+        reverse->channelSender=1;
+        ++ipcUsers;
+    }
+    while (p->head) {
+        Message *m=p->head;
+        p->head=m->next;
+        buffered-=sizeof(*m)+m->size;
+        free(m);
+    }
+    *p=(Port){.kind=REMOTE,.name=p->name,.remote=token,.channel=token,
+              .refs=p->refs,.death=p->death};
+    ++ipcUsers;
+    pthread_cond_broadcast(&changed);
+    return 0;
+}
+
 /* The host reserves at most one in-flight transaction per granted link.
  * Waits release the guest table lock. A close or slot reuse during the
  * wait must never grant access to the successor's channel. */
 static int send_remote_locked(Port *endpoint, const mach_msg_header_t *h, uint32_t size,
                               mach_msg_type_name_t disp, uint64_t deadline) {
     if (size > IPC_LIMIT) return MACH_SEND_TOO_LARGE;
-    if (h->msgh_bits & ~(MACH_MSGH_BITS_LOCAL_MASK | MACH_MSGH_BITS_REMOTE_MASK))
+    if (h->msgh_bits & ~(MACH_MSGH_BITS_LOCAL_MASK | MACH_MSGH_BITS_REMOTE_MASK | MACH_MSGH_BITS_COMPLEX))
         return MACH_SEND_INVALID_HEADER;
     int once = endpoint->kind == REMOTE_ONCE;
     if (once ? disp != MACH_MSG_TYPE_MOVE_SEND_ONCE :
@@ -115,25 +185,28 @@ static int send_remote_locked(Port *endpoint, const mach_msg_header_t *h, uint32
         return MACH_SEND_INVALID_RIGHT;
     mach_port_t reply = h->msgh_local_port;
     unsigned local = MACH_MSGH_BITS_LOCAL(h->msgh_bits);
-    if (reply ? (once || local != MACH_MSG_TYPE_MAKE_SEND_ONCE) : local != 0)
+    if (reply ? (once || endpoint->channel || local != MACH_MSG_TYPE_MAKE_SEND_ONCE) : local != 0)
         return MACH_SEND_INVALID_REPLY;
     mach_msg_header_t *body = malloc(size);
     if (!body) return MACH_SEND_NO_BUFFER;
     memcpy(body,h,size);
-    *body = (mach_msg_header_t){.msgh_id=h->msgh_id,.msgh_size=size};
+    *body = (mach_msg_header_t){.msgh_id=h->msgh_id,.msgh_size=size,
+                                .msgh_bits=h->msgh_bits & MACH_MSGH_BITS_COMPLEX};
     uint64_t token = endpoint->remote;
     mach_port_t dest = endpoint->name;
     int result;
     for (;;) {
         if (endpoint->name != dest || endpoint->remote != token) { result = MACH_SEND_INVALID_DEST; break; }
         Port *receiver = reply ? lookup(reply) : NULL;
-        if (reply && (!receiver || receiver->kind != RECEIVE || receiver->published || receiver->awaiting)) {
+        if (reply && (!receiver || receiver->kind != RECEIVE || receiver->channel ||
+                      receiver->published || receiver->awaiting)) {
             result = MACH_SEND_INVALID_REPLY;
             break;
         }
         Message *pending = receiver ? reserve_locked(receiver) : NULL;
         if (receiver && !pending) { result = MACH_SEND_NO_BUFFER; break; }
-        int rc = scion_ipc_send(token,body,size,reply);
+        int rc = once && body->msgh_bits==MACH_MSGH_BITS_COMPLEX ?
+                 send_grants_locked(token,body,size) : scion_ipc_send(token,body,size,reply);
         if (!rc) {
             if (receiver) {
                 receiver->awaiting = token;
@@ -156,7 +229,8 @@ static int send_remote_locked(Port *endpoint, const mach_msg_header_t *h, uint32
             break;
         }
         if (rc != -35) {
-            result = rc == -40 ? MACH_SEND_TOO_LARGE : rc == -45 ? MACH_SEND_INVALID_TYPE : MACH_SEND_NO_BUFFER;
+            result = rc == -40 ? MACH_SEND_TOO_LARGE : rc == -45 ? MACH_SEND_INVALID_TYPE :
+                     rc == -22 ? MACH_SEND_INVALID_RIGHT : MACH_SEND_NO_BUFFER;
             break;
         }
         uint64_t now = mach_absolute_time();
@@ -168,13 +242,36 @@ static int send_remote_locked(Port *endpoint, const mach_msg_header_t *h, uint32
     return result;
 }
 
-static Wake accept_ipc_locked(mach_port_t dest, const mach_msg_header_t *h,
-                              uint32_t size, uint64_t reply) {
+#include "channel.inc"
+
+static Wake accept_ipc_locked(mach_port_t dest, mach_msg_header_t *h,
+                              uint32_t size, uint64_t reply, uint32_t senderPid) {
     Port *p = lookup(dest);
+    if (p && p->kind==RECEIVE && p->channel)
+        return accept_channel_locked(p,h,size,reply,senderPid);
+    /* Only the verified host response path can import queued memory
+     * references. It has already replaced every descriptor with a new local
+     * name. Release all of them if the receiver closed in the meantime. */
+    int memory = size >= sizeof(mach_msg_base_t) && h->msgh_bits == MACH_MSGH_BITS_COMPLEX &&
+                 senderPid && scion_ipc_receive_from;
+    if (memory && reply) {
+        int error=import_channel_locked(h,size,reply);
+        reply=0;
+        if (error) {
+            memory_message(h,size,MEMORY_DISCARD);
+            return p && p->awaiting ? finish_reply_locked(p,1) : (Wake){0};
+        }
+    }
     if (!p || p->kind != RECEIVE || (!p->published && !p->awaiting) || (reply && !p->published) ||
-        size < sizeof(*h) || size > IPC_LIMIT || size % 4 || h->msgh_size != size || h->msgh_bits ||
+        size < sizeof(*h) || size > IPC_LIMIT || size % 4 || h->msgh_size != size ||
+        (h->msgh_bits && (!memory || !p->awaiting)) ||
         h->msgh_local_port || h->msgh_remote_port || h->msgh_voucher_port) {
-        if (reply) abandon_remote_reply(reply);
+        /* A channel may have been destroyed between transport receive
+         * and locking this table. Drop its handshake send right directly.
+         * Only an actual send-once token gets an abandonment message. */
+        if (reply && (!scion_ipc_channel || scion_ipc_channel(reply,3,0)))
+            abandon_remote_reply(reply);
+        if (memory) memory_message(h,size,MEMORY_DISCARD);
         return (Wake){0};
     }
     int response = !!p->awaiting;
@@ -190,12 +287,15 @@ static Wake accept_ipc_locked(mach_port_t dest, const mach_msg_header_t *h,
     Message *m = sizeof(*m) + size <= MAX_BUFFER - buffered ? malloc(sizeof(*m)+size) : NULL;
     if (!m) {
         if (reply) abandon_remote_reply(reply);
+        if (memory) memory_message(h,size,MEMORY_DISCARD);
         return response ? finish_reply_locked(p,1) : (Wake){0};
     }
     if (response) finish_reply_locked(p,0);
     m->next = NULL;
     m->size = size;
     m->reply = reply;
+    m->channelReply = 0;
+    m->senderPid = senderPid;
     m->localReply = 0;
     m->localOnce = NULL;
     memcpy(m->data,h,size);
@@ -203,6 +303,7 @@ static Wake accept_ipc_locked(mach_port_t dest, const mach_msg_header_t *h,
     copy->msgh_local_port = dest;
     copy->msgh_bits = MACH_MSGH_BITS(reply ? MACH_MSG_TYPE_PORT_SEND_ONCE : 0,
                                     response ? MACH_MSG_TYPE_PORT_SEND_ONCE : MACH_MSG_TYPE_PORT_SEND);
+    if (memory) copy->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
     buffered += sizeof(*m) + size;
     return enqueue_locked(p,m);
 }
@@ -214,12 +315,14 @@ static void *ipc_worker(void *unused) {
         pthread_mutex_lock(&lock);
         while (!ipcUsers) pthread_cond_wait(&ipcReady,&lock);
         pthread_mutex_unlock(&lock);
-        uint32_t dest = 0;
+        uint32_t dest = 0, senderPid = 0;
         uint64_t reply = 0;
-        int n = scion_ipc_receive(&dest,bytes,sizeof(bytes),&reply,250);
+        int n = scion_ipc_receive_from ?
+            scion_ipc_receive_from(&dest,bytes,sizeof(bytes),&reply,250,&senderPid) :
+            scion_ipc_receive(&dest,bytes,sizeof(bytes),&reply,250);
         if (n > 0) {
             pthread_mutex_lock(&lock);
-            Wake wake = accept_ipc_locked(dest,(const void *)bytes,(uint32_t)n,reply);
+            Wake wake = accept_ipc_locked(dest,(void *)bytes,(uint32_t)n,reply,senderPid);
             pthread_mutex_unlock(&lock);
             signal_observers(wake);
         }
@@ -227,7 +330,8 @@ static void *ipc_worker(void *unused) {
         pthread_mutex_lock(&lock);
         for (size_t i=0; i<COUNT; ++i) {
             Port *p = &ports[i];
-            if (p->remote && !scion_ipc_live(p->remote)) remove_receive(p);
+            if (p->channel) check_channel_locked(p);
+            else if (p->remote && !scion_ipc_live(p->remote)) remove_receive(p);
             else if (p->awaiting && !scion_ipc_live(p->awaiting)) {
                 Wake abandoned = finish_reply_locked(p,1);
                 pthread_mutex_unlock(&lock);

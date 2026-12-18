@@ -2,11 +2,17 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
 extern NSString *const kCATransactionDisableActions;
+extern NSArray *MTLCopyAllDevicesWithObserver(id *, void (^)(id,NSString *));
+extern void MTLRemoveDeviceObserver(id);
+extern int CGLChoosePixelFormat(const int *, void **, int *);
+extern int CGLQueryRendererInfo(unsigned, void **, int *);
+extern void *CGLGetCurrentContext(void);
 @interface CALayer (SizingTest)
 - (void)setAutoresizingMask:(unsigned)mask;
 - (void)resizeSublayersWithOldSize:(CGSize)size;
 @end
 @interface CATransaction (AppKitTransactionsTest)
++ (void)addCommitHandler:(void (^)(void))block forPhase:(unsigned)phase;
 + (BOOL)disableActions;
 + (CFTimeInterval)animationDuration;
 + (void)setValue:(id)value forKey:(NSString *)key;
@@ -156,6 +162,22 @@ int main(void) {
         CHECK(![[NSAccessibilityRemoteUIElement alloc] initWithRemoteToken:token]);
         CHECK(![[NSAccessibilityRemoteUIElement alloc] initWithRemoteToken:[NSData data]]);
         [CATransaction begin];
+        __block int committed = 0;
+        int formats = -1;
+        void *object = (void *)1;
+        CHECK(CGLChoosePixelFormat(NULL,&object,&formats)==10002 && !object && formats==0);
+        CHECK(CGLQueryRendererInfo(~0u,&object,&formats)==10006 && !object && formats==0);
+        CHECK(!CGLGetCurrentContext());
+        id observer = nil;
+        NSArray *devices = MTLCopyAllDevicesWithObserver(&observer, ^(id device, NSString *name) { committed++; });
+        CHECK(observer && devices && committed==0);
+        MTLRemoveDeviceObserver(observer);
+        [CATransaction addCommitHandler:^{ committed = committed * 10 + 3; } forPhase:2];
+        [CATransaction addCommitHandler:^{ committed = committed * 10 + 1; } forPhase:0];
+        [CATransaction addCommitHandler:^{
+            committed = committed * 10 + 2;
+            [CATransaction addCommitHandler:^{ committed = committed * 10 + 4; } forPhase:2];
+        } forPhase:1];
         [CATransaction setDisableActions:YES];
         [CATransaction setAnimationDuration:.125];
         [CATransaction begin];
@@ -163,8 +185,13 @@ int main(void) {
         [CATransaction setValue:@NO forKey:kCATransactionDisableActions];
         CHECK(![CATransaction disableActions] && [CATransaction animationDuration]==.125);
         [CATransaction commit];
+        CHECK(committed == 0);
         CHECK([CATransaction disableActions]);
         [CATransaction commit];
+        CHECK(committed == 123);
+        [CATransaction flush];
+        [CATransaction flush];
+        CHECK(committed == 1234);
         CHECK(![CATransaction disableActions]);
         CALayer *root = [CALayer layer], *child = [CALayer layer];
         root.frame = CGRectMake(0,0,100,100);
