@@ -101,6 +101,15 @@ D(selectedMenuItemTextColor, {1, 1, 1, 1}, {1, 1, 1, 1})
 D(findHighlightColor, {1, 1, 0, 1}, {1, 1, 0, 1})
 #undef D
 #undef C
++ (NSColor *)colorWithCatalogName:(NSString *)catalog colorName:(NSString *)name {
+    if (![catalog isEqualToString:@"System"] || ![name length]) return nil;
+    NSString *key = [name hasSuffix:@"Color"] ? name : [name stringByAppendingString:@"Color"];
+    if ([key rangeOfString:@":"].location != NSNotFound) return nil;
+    SEL getter = NSSelectorFromString(key);
+    if (![NSColor respondsToSelector:getter]) return nil;
+    id color = [NSColor performSelector:getter];
+    return [color isKindOfClass:[NSColor class]] ? color : nil;
+}
 - (CGFloat)redComponent { return K(self)[0]; }
 - (CGFloat)greenComponent { return K(self)[1]; }
 - (CGFloat)blueComponent { return K(self)[2]; }
@@ -2189,3 +2198,11 @@ static NSGridCellPlacement place(NSGridCellPlacement cell, NSGridCellPlacement l
 - (NSArray *)tabViewItems { return _items ? [[_items copy] autorelease] : @[]; }
 - (NSTabViewItem *)selectedTabViewItem { return _sel >= 0 && _sel < (NSInteger)[_items count] ? _items[(NSUInteger)_sel] : nil; }
 @end
+
+// Launch metadata keys are present even when the host supplies no launch context.
+NSString *const NSApplicationLaunchUserNotificationKey = @"NSApplicationLaunchUserNotificationKey";
+NSString *const NSUserActivityTypeBrowsingWeb = @"NSUserActivityTypeBrowsingWeb";
+NSString *const NSUserNotificationDefaultSoundName = @"NSUserNotificationDefaultSoundName";
+NSString *const NSPasteboardTypeHTML = @"public.html";
+NSString *const NSPasteboardTypeRTF = @"public.rtf";
+NSString *const NSPasteboardTypeTIFF = @"public.tiff";
