@@ -5,6 +5,7 @@
 #include <mutex>
 #include <algorithm>
 #include <tlhelp32.h>
+#include <wtsapi32.h>
 #include "uibridge.h"
 extern A hc_ui(A,A,A,A,A,A);
 extern uint64_t scion_kqueue_generation(int fd);
@@ -13,7 +14,17 @@ extern int scion_route_reachable(const uint8_t *address);
 extern uint64_t scion_child_watch_open(uint32_t pid);
 extern int scion_child_watch_check(uint64_t id);
 extern void scion_child_watch_close(uint64_t id);
+extern "C" int scion_ipc_publish(const char *,uint32_t);
+extern "C" void scion_ipc_unpublish(uint32_t);
+extern "C" int scion_ipc_lookup(const char *,uint64_t *);
+extern "C" int scion_ipc_send(uint64_t,const void *,uint32_t,uint32_t);
+extern "C" int scion_ipc_receive(uint32_t *,void *,uint32_t,uint64_t *,uint32_t);
+extern "C" void scion_ipc_close(uint64_t);
+extern "C" int scion_ipc_live(uint64_t);
 extern void scion_install_addresses();
+extern "C" int scion_file_msync(void *, size_t, int);
+extern int scion_file_lock(int, int, void *);
+extern int scion_fd_cloexec(int, int);
 namespace native_platform {
 uint64_t power_open();
 int power_wait(uint64_t id);
@@ -39,9 +50,35 @@ static double input_idle_seconds(int32_t state, uint32_t event) {
     DWORD elapsed = GetTickCount() - info.dwTime;
     return double(elapsed) / 1000.0;
 }
+// Return only the current session's lock and console flags. No names,
+// account information or input events cross this interface.
+static int current_session() {
+    LPWSTR data = nullptr;
+    DWORD bytes = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+                                    WTSSessionInfoEx, &data, &bytes)) return -1;
+    auto *info = reinterpret_cast<WTSINFOEXW *>(data);
+    int flags = -1;
+    if (bytes >= sizeof(*info) && info->Level == 1) {
+        const auto &state = info->Data.WTSInfoExLevel1;
+        if (state.SessionFlags == WTS_SESSIONSTATE_LOCK || state.SessionFlags == WTS_SESSIONSTATE_UNLOCK) {
+            flags = state.SessionFlags == WTS_SESSIONSTATE_LOCK ? 1 : 0;
+            if (state.SessionId == WTSGetActiveConsoleSessionId()) flags |= 2;
+        }
+    }
+    WTSFreeMemory(data);
+    return flags;
+}
+// Persistent clock service ports match the host/self convention in
+// libSystem. The calendar clock counts from the Unix epoch.
+static int clock_service(uint32_t host, int id, uint32_t *port) {
+    if (!port || host != 0x303 || (id != 0 && id != 1)) return 4;
+    *port = 0x505u + id;
+    return 0;
+}
 static int clock_time(unsigned clock, uint32_t *ts) {
-    if (!ts) return 4;
-    uint64_t ns = continuous_ns();
+    if (!ts || (clock != 0x505 && clock != 0x506)) return 4;
+    uint64_t ns = clock == 0x506 ? (uint64_t)hc_clock(0,0,0,0,0,0) : continuous_ns();
     ts[0] = (uint32_t)(ns / 1000000000);
     ts[1] = (uint32_t)(ns % 1000000000);
     return 0;
@@ -536,6 +573,13 @@ void install() {
     s.emplace("_scion_child_watch_open",(uint64_t)&scion_child_watch_open);
     s.emplace("_scion_child_watch_check",(uint64_t)&scion_child_watch_check);
     s.emplace("_scion_child_watch_close",(uint64_t)&scion_child_watch_close);
+    s.emplace("_scion_ipc_publish",(uint64_t)&scion_ipc_publish);
+    s.emplace("_scion_ipc_unpublish",(uint64_t)&scion_ipc_unpublish);
+    s.emplace("_scion_ipc_lookup",(uint64_t)&scion_ipc_lookup);
+    s.emplace("_scion_ipc_send",(uint64_t)&scion_ipc_send);
+    s.emplace("_scion_ipc_receive",(uint64_t)&scion_ipc_receive);
+    s.emplace("_scion_ipc_close",(uint64_t)&scion_ipc_close);
+    s.emplace("_scion_ipc_live",(uint64_t)&scion_ipc_live);
     s.emplace("_scion_power_open",(uint64_t)&power_open);
     s.emplace("_scion_power_wait",(uint64_t)&power_wait);
     s.emplace("_scion_power_close",(uint64_t)&power_close);
@@ -589,8 +633,14 @@ void install() {
     s.emplace("_difftime", (uint64_t)&elapsed);
     s.emplace("_SecTaskCreateFromSelf", (uint64_t)&unavailable_task);
     s.emplace("_CGEventSourceSecondsSinceLastEventType", (uint64_t)&input_idle_seconds);
+    s.emplace("_scion_current_session", (uint64_t)&current_session);
+    s["_msync"] = (uint64_t)&scion_file_msync;
+    s["_msync$NOCANCEL"] = (uint64_t)&scion_file_msync;
+    s.emplace("_scion_file_lock",(uint64_t)&scion_file_lock);
+    s.emplace("_scion_fd_cloexec",(uint64_t)&scion_fd_cloexec);
     s.emplace("_mach_continuous_time", (uint64_t)&continuous_ns);
     s.emplace("_clock_get_time", (uint64_t)&clock_time);
+    s.emplace("_host_get_clock_service", (uint64_t)&clock_service);
     s.emplace("_getppid", (uint64_t)&parent_pid);
     s.emplace("_responsibility_get_pid_responsible_for_pid",(uint64_t)&responsible_pid);
     s.emplace("_gethostname", (uint64_t)&hostname);

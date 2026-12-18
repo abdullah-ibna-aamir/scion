@@ -1,7 +1,6 @@
-/* A process-local name and rights table for the ARM64 guest.
- * No capability crosses a process boundary, and no Windows handles are
- * exposed. The task and thread names outside this table belong to Scion's
- * libSystem. Notifications never cross the local name table.
+/* A process-local name and rights table for the ARM64 guest. Direct
+ * children may receive explicit host grants to a published service.
+ * Guest names and Windows handles never serve as transport credentials.
  */
 #include <errno.h>
 #include <mach/mach.h>
@@ -21,6 +20,7 @@
 enum { COUNT = SCION_PORT_SLOTS, MAX_REFS = 65535, MAX_MESSAGE = 1024*1024, MAX_BUFFER = 16*1024*1024 };
 typedef struct Message {
     struct Message *next;
+    uint64_t reply;
     mach_msg_size_t size;
     uint8_t data[];
 } Message;
@@ -33,7 +33,7 @@ typedef struct {
     mach_port_name_t set;
     uint32_t refs, makes, qlimit, flags;
     uint64_t context;
-    enum { RECEIVE, SET, DEAD, SEMAPHORE, SEND_ONCE } kind;
+    enum { RECEIVE, SET, DEAD, SEMAPHORE, SEND_ONCE, REMOTE, REMOTE_ONCE } kind;
     Message *head, *tail;
     uint32_t queued, sequence;
     Waiter *first, *last;
@@ -42,6 +42,9 @@ typedef struct {
     unsigned registrations;
     Message *death, *noSenders, *once;
     unsigned reservations;
+    unsigned published, holdsGrant;
+    uint64_t remote, awaiting;
+    Message *pending;
 } Port;
 
 static Port ports[COUNT];
@@ -51,6 +54,12 @@ static size_t buffered;
 static void kq_notify(mach_port_name_t name, mach_port_name_t set);
 static void unpublish_locked(mach_port_name_t name);
 static uint32_t next = 0x50000000u;  /* distinct from Scion thread names */
+static void detach_ipc_locked(Port *p);
+static void abandon_remote_reply(uint64_t token);
+static int remote_lookup_locked(const char *service, mach_port_t *out);
+static void export_ipc_locked(const char *service, Port *p);
+static void unexport_ipc_locked(Port *p);
+extern void scion_ipc_close(uint64_t) __attribute__((weak_import));
 
 /* The host owns memory entries and their lifetime. Explicitly reject
  * foreign names on older hosts without the corresponding entry points. */
@@ -137,7 +146,8 @@ kern_return_t mach_port_allocate(ipc_space_t task, mach_port_right_t right, mach
 static uint32_t rights(const Port *p) {
     if (p->kind == SET) return MACH_PORT_TYPE_PORT_SET;
     if (p->kind == SEMAPHORE) return MACH_PORT_TYPE_SEND;
-    if (p->kind == SEND_ONCE) return MACH_PORT_TYPE_SEND_ONCE;
+    if (p->kind == SEND_ONCE || p->kind == REMOTE_ONCE) return MACH_PORT_TYPE_SEND_ONCE;
+    if (p->kind == REMOTE) return MACH_PORT_TYPE_SEND | (p->death ? MACH_PORT_TYPE_DNREQUEST : 0);
     if (p->kind == DEAD) return MACH_PORT_TYPE_DEAD_NAME;
     return MACH_PORT_TYPE_RECEIVE | (p->refs ? MACH_PORT_TYPE_SEND : 0) |
            (p->death ? MACH_PORT_TYPE_DNREQUEST : 0);
@@ -161,6 +171,7 @@ kern_return_t mach_port_get_refs(ipc_space_t task, mach_port_name_t name, mach_p
 
 static void dequeue(Port *p) {
     Message *m = p->head;
+    if (m->reply) abandon_remote_reply(m->reply);
     if (!(p->head = m->next)) p->tail = NULL;
     p->queued--;
     p->sequence++;
@@ -174,6 +185,7 @@ static void dequeue(Port *p) {
 static void remove_receive(Port *p) {
     ScionPortEvent wake = p->wake, dispatchWake = p->dispatchWake;
     unsigned name = p->name;
+    if (p->remote || p->published || p->awaiting) detach_ipc_locked(p);
     orphan_locked(p);
     Message *death = p->death, *noSenders = p->noSenders;
     if (p->registrations) unpublish_locked(name);
@@ -201,6 +213,7 @@ static void remove_receive(Port *p) {
 }
 
 static kern_return_t drop_last_locked(Port *p) {
+    if (p->remote) { remove_receive(p); RETURN(KERN_SUCCESS); }
     Wake wake = {0};
     if (p->kind == SEND_ONCE) wake = abandon_once_locked(p);
     else if (p->kind == RECEIVE) wake = last_sender_locked(p);
@@ -225,7 +238,8 @@ kern_return_t mach_port_mod_refs(ipc_space_t task, mach_port_name_t name, mach_p
         if (p->flags & MPO_CONTEXT_AS_GUARD) RETURN(KERN_PROTECTION_FAILURE);
         remove_receive(p);
     } else {
-        if (p->kind == SEND_ONCE && delta != 0 && delta != -1) RETURN(KERN_INVALID_VALUE);
+        if ((p->kind == SEND_ONCE || p->kind == REMOTE_ONCE) && delta != 0 && delta != -1)
+            RETURN(KERN_INVALID_VALUE);
         int64_t n = (int64_t)p->refs + delta;
         if (n < 0) RETURN(KERN_INVALID_VALUE);
         if (n > MAX_REFS) RETURN(KERN_UREFS_OVERFLOW);
@@ -239,9 +253,9 @@ kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name) {
     CHECK_TASK();
     if (memory_entry(name)) return scion_memory_deallocate ?
         scion_memory_deallocate(task, name) : KERN_INVALID_NAME;
-    // Scion uses persistent tokens for self, host and the default processor set.
+    // Persistent tokens for self, host, the default processor set and clocks.
     if (!MACH_PORT_VALID(name) || name == task || name == mach_host_self() ||
-        name == mach_thread_self() || name == 0x404) return KERN_SUCCESS;
+        name == mach_thread_self() || name == 0x404 || name == 0x505 || name == 0x506) return KERN_SUCCESS;
     LOOKUP();
     if (!p->refs) RETURN(KERN_INVALID_RIGHT);
     if (!--p->refs) return drop_last_locked(p);
@@ -303,7 +317,8 @@ kern_return_t mach_port_set_context(ipc_space_t task, mach_port_name_t name, mac
 /* A right transferred back into the same namespace shares its existing
  * name. Moving a send right within this space has no net effect. */
 static kern_return_t transfer_send(Port *p, mach_msg_type_name_t disposition) {
-    if (p->kind != RECEIVE) return KERN_INVALID_RIGHT;
+    if (p->kind != RECEIVE && p->kind != REMOTE) return KERN_INVALID_RIGHT;
+    if (p->kind == REMOTE && disposition == MACH_MSG_TYPE_MAKE_SEND) return KERN_INVALID_RIGHT;
     switch (disposition) {
     case MACH_MSG_TYPE_MAKE_SEND: break;
     case MACH_MSG_TYPE_COPY_SEND: if (!p->refs) return KERN_INVALID_RIGHT; break;
@@ -533,8 +548,12 @@ kern_return_t semaphore_timedwait_signal(semaphore_t name, semaphore_t signal, m
     return signal ? take(name, signal, &time) : KERN_INVALID_ARGUMENT;
 }
 
-/* Only inline, one-way messages can be delivered in this namespace.
- * Unsupported rights, trailers and out-of-line descriptors fail explicitly. */
+enum { BOOTSTRAP_NOT_PRIVILEGED=1100, BOOTSTRAP_NAME_IN_USE=1101,
+       BOOTSTRAP_UNKNOWN_SERVICE=1102, BOOTSTRAP_SERVICE_ACTIVE=1103,
+       BOOTSTRAP_NO_MEMORY=1105, BOOTSTRAP_MAX_NAME_LEN=128 };
+#include "parent-ipc.inc"
+
+/* Local inline messages and narrow parent-child transport. */
 static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
                                      mach_msg_option_t opt, mach_msg_timeout_t ms) {
     if (!h) return MACH_SEND_INVALID_DATA;
@@ -543,7 +562,6 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     mach_msg_type_name_t disp = MACH_MSGH_BITS_REMOTE(h->msgh_bits);
     if (MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits)) return MACH_SEND_INVALID_TYPE;
     if (h->msgh_voucher_port || MACH_MSGH_BITS_HAS_VOUCHER(h->msgh_bits)) return MACH_SEND_INVALID_VOUCHER;
-    if (h->msgh_local_port || MACH_MSGH_BITS_HAS_LOCAL(h->msgh_bits)) return MACH_SEND_INVALID_REPLY;
     int move_once = disp == MACH_MSG_TYPE_MOVE_SEND_ONCE;
     int once = move_once || disp == MACH_MSG_TYPE_MAKE_SEND_ONCE;
     if (!once && disp != MACH_MSG_TYPE_COPY_SEND && disp != MACH_MSG_TYPE_MOVE_SEND &&
@@ -551,6 +569,12 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     mach_port_name_t dest = h->msgh_remote_port;
     uint64_t deadline = deadline_for(opt & MACH_SEND_TIMEOUT, ms);
     pthread_mutex_lock(&lock);
+    Port *endpoint = lookup(dest);
+    if (endpoint && endpoint->remote) {
+        int result = send_remote_locked(endpoint,h,size,disp,deadline);
+        RETURN(result);
+    }
+    if (h->msgh_local_port || MACH_MSGH_BITS_HAS_LOCAL(h->msgh_bits)) RETURN(MACH_SEND_INVALID_REPLY);
     Port *p, *right = NULL;
     for (;;) {
         p = lookup(dest);
@@ -573,6 +597,7 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     Message *m = malloc(sizeof(*m) + size);
     if (!m) RETURN(MACH_SEND_NO_BUFFER);
     m->next = NULL;
+    m->reply = 0;
     m->size = size;
     memcpy(m->data, h, size);
     mach_msg_header_t *copy = (mach_msg_header_t *)m->data;
@@ -619,6 +644,16 @@ static mach_msg_return_t deliver_locked(Port *p, mach_msg_header_t *h, mach_msg_
         }
         result = MACH_RCV_TOO_LARGE;
     } else {
+        /* Allocate a local reply right only on actual delivery. A peek
+         * or MACH_RCV_LARGE retry cannot duplicate the capability. */
+        if (m->reply) {
+            mach_port_t reply;
+            if (create_locked(&reply,(Port){.kind=REMOTE_ONCE,.refs=1,.remote=m->reply}))
+                return MACH_RCV_HEADER_ERROR | MACH_MSG_IPC_SPACE;
+            ++ipcUsers;
+            ((mach_msg_header_t *)m->data)->msgh_remote_port = reply;
+            m->reply = 0;
+        }
         memcpy(h, m->data, m->size);
         memcpy((uint8_t *)h + m->size, &trailer, ts);
     }
@@ -691,14 +726,11 @@ void mach_msg_destroy(mach_msg_header_t *h) {
 
 #include "kqueue.inc"
 
-/* Guest-local bootstrap names. The namespace can grant a send right while
- * the receive right exists, but owns no user references of its own. No
- * system launchd, foreign namespace or predeclared service is implied. */
-enum { BOOTSTRAP_NOT_PRIVILEGED=1100, BOOTSTRAP_NAME_IN_USE=1101,
-       BOOTSTRAP_UNKNOWN_SERVICE=1102, BOOTSTRAP_SERVICE_ACTIVE=1103,
-       BOOTSTRAP_NO_MEMORY=1105, BOOTSTRAP_MAX_NAME_LEN=128 };
+/* Each dynamic PID-qualified check-in can also receive from a direct
+ * Mach-O child when the host grants it that exact service at spawn. */
 typedef struct {
     mach_port_t target;
+    unsigned exported;
     char service[BOOTSTRAP_MAX_NAME_LEN];
 } Binding;
 static Binding bindings[COUNT];
@@ -751,7 +783,7 @@ kern_return_t bootstrap_look_up(mach_port_t port, const char *service, mach_port
     pthread_mutex_lock(&lock);
     Binding *b = binding_locked(key);
     Port *p = b ? lookup(b->target) : NULL;
-    if (!p || p->kind != RECEIVE) RETURN(BOOTSTRAP_UNKNOWN_SERVICE);
+    if (!p || p->kind != RECEIVE) RETURN(remote_lookup_locked(key,out));
     kr = transfer_send(p, MACH_MSG_TYPE_MAKE_SEND);
     if (!kr) *out = p->name;
     RETURN(kr);
@@ -771,6 +803,8 @@ kern_return_t bootstrap_check_in(mach_port_t port, const char *service, mach_por
     kr = create_locked(out, (Port){.kind=RECEIVE, .qlimit=MACH_PORT_QLIMIT_DEFAULT});
     if (kr) RETURN(BOOTSTRAP_NO_MEMORY);
     publish_locked(b, key, lookup(*out));
+    export_ipc_locked(key,lookup(*out));
+    b->exported = lookup(*out)->published;
     RETURN(KERN_SUCCESS);
 }
 kern_return_t bootstrap_register(mach_port_t port, const char *service, mach_port_t target) {
@@ -782,6 +816,7 @@ kern_return_t bootstrap_register(mach_port_t port, const char *service, mach_por
     if (!target) {
         if (!b || !b->target) RETURN(BOOTSTRAP_UNKNOWN_SERVICE);
         Port *p = lookup(b->target);
+        if (p && b->exported) unexport_ipc_locked(p);
         if (p && p->registrations) --p->registrations;
         *b = (Binding){0};
         RETURN(KERN_SUCCESS);

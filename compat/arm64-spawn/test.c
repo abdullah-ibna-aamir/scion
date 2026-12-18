@@ -2,6 +2,7 @@
  * Windows probe. Only the native launcher sets the sentinel environment. */
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -91,7 +92,116 @@ static int run_guest(const char *exe) {
     puts("SPAWN OK: ordered dup2, inherit, open, close, pipe EOF, empty descriptor set and private environment");
     return 0;
 }
+static int pair_child(const char *arg) {
+    CHECK(!getenv("SCION_SPAWN_SOCKETS") && !getenv("SCION_RAW_ARGS"));
+    CHECK(arg && !strcmp(arg,"/posix/path with spaces"));
+    char buf[8];
+    CHECK((fcntl(74,F_GETFL,0) & O_NONBLOCK) != 0);
+    CHECK(read(74,buf,1)==-1 && errno==EAGAIN);
+    CHECK(!fcntl(74,F_SETFL,0));
+    CHECK(!(fcntl(75,F_GETFL,0) & O_NONBLOCK));
+    CHECK(send(75,"dgram",5,0)==5);
+    CHECK(!close(74) && !close(75));
+    CHECK(read(0,buf,4)==4 && !memcmp(buf,"ping",4));
+    CHECK(!close(0) && !close(73));
+    CHECK(write(1,"pong",4)==4 && !close(1));
+    return 0;
+}
+static int run_pairs(const char *exe) {
+    int stream[2], datagram[2];
+    CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,stream));
+    CHECK(!socketpair(AF_UNIX,SOCK_DGRAM,0,datagram));
+    CHECK(!fcntl(datagram[1],F_SETFL,O_NONBLOCK));
+    posix_spawn_file_actions_t fa;
+    CHECK(!posix_spawn_file_actions_init(&fa));
+    CHECK(!posix_spawn_file_actions_adddup2(&fa,stream[1],0));
+    CHECK(!posix_spawn_file_actions_adddup2(&fa,0,1));
+    CHECK(!posix_spawn_file_actions_adddup2(&fa,1,73));
+    CHECK(!posix_spawn_file_actions_adddup2(&fa,datagram[1],74));
+    CHECK(!posix_spawn_file_actions_adddup2(&fa,74,75));
+    CHECK(!posix_spawn_file_actions_addclose(&fa,stream[1]));
+    CHECK(!posix_spawn_file_actions_addclose(&fa,datagram[1]));
+    char *av[] = {(char *)exe,"pair","/posix/path with spaces",NULL};
+    char *env[] = {"Scion_Spawn_Sockets=caller-value",NULL};
+    pid_t pid;
+    CHECK(!posix_spawn(&pid,exe,&fa,NULL,av,env));
+    CHECK(!close(stream[1]) && !close(datagram[1]));
+    CHECK(write(stream[0],"ping",4)==4);
+    CHECK(!reap(pid));
+    char reply[8];
+    CHECK(read(stream[0],reply,4)==4 && !memcmp(reply,"pong",4));
+    CHECK(read(stream[0],reply,1)==0);
+    CHECK(recv(datagram[0],reply,sizeof(reply),0)==5 && !memcmp(reply,"dgram",5));
+    CHECK(!close(stream[0]) && !close(datagram[0]));
+    int other = socket(AF_INET,SOCK_STREAM,0);
+    CHECK(other>=0);
+    CHECK(!posix_spawn_file_actions_destroy(&fa) && !posix_spawn_file_actions_init(&fa));
+    CHECK(!posix_spawn_file_actions_adddup2(&fa,other,77));
+    CHECK(posix_spawn(&pid,exe,&fa,NULL,av,env)==ENOTSUP);
+    CHECK(!close(other) && !posix_spawn_file_actions_destroy(&fa));
+    puts("SOCKETPAIR SPAWN OK: stream stdio, datagram, aliases, nonblocking, EOF and unrelated socket rejection");
+    return 0;
+}
+/* libuv-style child stdio uses three independent stream pairs. A normal
+ * process return must preserve queued bytes even after dup2 changes fd 1.
+ * Deliberately leave one unread byte of stdin and all aliases open. */
+static int stream_child(int reset) {
+    char gate;
+    CHECK(read(0,&gate,1)==1 && gate=='x');
+    int out = dup(1);
+    CHECK(out>2 && dup2(2,1)==1);
+    CHECK(write(out,"out",3)==3);
+    if (reset) {
+        struct linger linger = {1,0};
+        CHECK(!setsockopt(2,SOL_SOCKET,SO_LINGER,&linger,sizeof(linger)));
+    } else CHECK(write(1,"err",3)==3);
+    return 0;
+}
+static int run_stream_exit(const char *exe, int reset) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    CHECK(!posix_spawn_file_actions_init(&actions));
+    CHECK(!posix_spawnattr_init(&attr));
+    CHECK(!posix_spawnattr_setflags(&attr,POSIX_SPAWN_CLOEXEC_DEFAULT));
+    int streams[3][2];
+    for (int i=0; i<3; ++i) {
+        CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,streams[i]));
+        CHECK(!posix_spawn_file_actions_adddup2(&actions,streams[i][1],i));
+    }
+    char *av[] = {(char *)exe,reset ? "abortive-stream":"normal-stream",NULL};
+    pid_t pid;
+    CHECK(!posix_spawn(&pid,exe,&actions,&attr,av,NULL));
+    CHECK(!posix_spawn_file_actions_destroy(&actions));
+    CHECK(!posix_spawnattr_destroy(&attr));
+    for (int i=0; i<3; ++i) {
+        CHECK(!close(streams[i][1]));
+        CHECK(!fcntl(streams[i][0],F_SETFL,O_NONBLOCK));
+    }
+    CHECK(write(streams[0][0],"xy",2)==2);
+    CHECK(!reap(pid));
+    for (int i=0; i<3; ++i) {
+        char bytes[8];
+        int used=0, result=-1;
+        for (int tries=0; tries<500; ++tries) {
+            result = (int)read(streams[i][0],bytes+used,sizeof(bytes)-used);
+            if (result>0) { used+=result; continue; }
+            if (result<0 && errno==EAGAIN) { usleep(1000); continue; }
+            break;
+        }
+        if (reset && i==2) CHECK(result==-1 && errno==ECONNRESET);
+        else {
+            CHECK(result==0);
+            if (i) CHECK(used==3 && !memcmp(bytes,i==1?"out":"err",3));
+            else CHECK(!used);
+        }
+        CHECK(!close(streams[i][0]));
+    }
+    return 0;
+}
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"normal-stream")) return stream_child(0);
+    if (argc==2 && !strcmp(argv[1],"abortive-stream")) return stream_child(1);
+    if (argc==3 && !strcmp(argv[1],"pair")) return pair_child(argv[2]);
     if (argc >= 2 && (!strcmp(argv[1],"guest") || !strcmp(argv[1],"empty")))
         return child(argv[1], argc >= 3 ? argv[2] : NULL);
     if (argc == 2) {
@@ -102,5 +212,9 @@ int main(int argc, char **argv) {
         puts("HANDLE FILTER OK: native child did not inherit unrelated handle");
     }
     CHECK(!run_guest(argv[0]));
+    CHECK(!run_pairs(argv[0]));
+    CHECK(!run_stream_exit(argv[0],0));
+    CHECK(!run_stream_exit(argv[0],1));
+    puts("STREAM EXIT OK: queued stdout and stderr, aliases, EOF and explicit reset");
     return 0;
 }

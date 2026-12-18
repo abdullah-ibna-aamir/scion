@@ -20,8 +20,15 @@ $lflags = @('-flavor','darwin','-arch','arm64','-platform_version','macos','11.0
 Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/zones.c",'-o',"$Out/zones.o"))
 Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/darwin.c",'-o',"$Out/darwin.o"))
 Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/sandbox.c",'-o',"$Out/sandbox.o"))
-Invoke-ZoneTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionZones.dylib','-o',"$Out/libScionZones.dylib","$Out/zones.o","$Out/darwin.o","$Out/sandbox.o",$libsys))
+Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/locks.c",'-o',"$Out/locks.o"))
+Invoke-ZoneTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionZones.dylib','-o',"$Out/libScionZones.dylib",
+    "$Out/zones.o","$Out/darwin.o","$Out/sandbox.o","$Out/locks.o",'-U','_scion_file_lock','-U','_scion_original_fcntl',
+    '-U','_scion_original_ioctl','-U','_scion_fd_cloexec',$libsys))
 if ($Test) {
+    $sdk = Join-Path $PSScriptRoot '../../sdk'
+    Invoke-ZoneTool $cc ($cflags + @('-isysroot',"$sdk/darwin",'-isystem',"$sdk/include",
+        "$PSScriptRoot/locks-test.c",'-o',"$Out/locks-test.o"))
+    Invoke-ZoneTool $ld ($lflags + @('-o',"$Out/locks-test","$Out/locks-test.o","$Out/libScionZones.dylib",$libsys))
     Invoke-ZoneTool $cc ($cflags + @("$PSScriptRoot/test.c",'-o',"$Out/zone-test.o"))
     Invoke-ZoneTool $ld ($lflags + @('-o',"$Out/zone-test","$Out/zone-test.o","$Out/libScionZones.dylib",$libsys))
     Invoke-ZoneTool $cc @('--target=aarch64-w64-mingw32','-O2','-Wall','-Wextra','-Werror',"$PSScriptRoot/test.c","$PSScriptRoot/zones.c",'-o',"$Out/zone-test.exe")

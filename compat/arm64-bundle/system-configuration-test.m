@@ -12,6 +12,8 @@ extern NSString *SCNetworkInterfaceGetBSDName(id);
 extern NSString *SCNetworkInterfaceGetHardwareAddressString(id);
 extern unsigned if_nametoindex(const char *);
 extern id SCDynamicStoreCreate(CFAllocatorRef, NSString *, void (*)(id, NSArray *, void *), CFRunLoopTimerContext *);
+extern NSString *const kSCDynamicStoreUseSessionKeys;
+extern id SCDynamicStoreCreateWithOptions(CFAllocatorRef, NSString *, NSDictionary *, void (*)(id, NSArray *, void *), CFRunLoopTimerContext *);
 extern NSString *SCDynamicStoreKeyCreateNetworkGlobalEntity(CFAllocatorRef, NSString *, NSString *);
 extern NSString *SCDynamicStoreKeyCreateProxies(CFAllocatorRef);
 extern id SCDynamicStoreCopyValue(id, NSString *);
@@ -45,7 +47,8 @@ int main(void) {
         [interfaces release];
         puts("PASS SystemConfiguration interface deduplication, BSD names and unavailable hardware addresses");
         CFRunLoopTimerContext ctx = {.info = &c, .retain = keep, .release = drop};
-        id watcher = SCDynamicStoreCreate(NULL, @"watcher", observe, &ctx);
+        CHECK(!SCDynamicStoreCreateWithOptions(NULL,@"invalid",@{kSCDynamicStoreUseSessionKeys:@"no"},NULL,NULL));
+        id watcher = SCDynamicStoreCreateWithOptions(NULL,@"watcher",@{kSCDynamicStoreUseSessionKeys:@YES},observe,&ctx);
         id poster = SCDynamicStoreCreate(NULL, @"poster", NULL, NULL);
         CHECK(watcher && poster && c.refs == 1);
         CHECK(!SCDynamicStoreCreateRunLoopSource(NULL, poster, 0) && SCError() == 1002);
