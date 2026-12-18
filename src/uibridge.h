@@ -73,6 +73,7 @@ enum {
                             it changes and only after UI_EV_AX asked for it; a = 0: say b */
     UI_DEFAULT_APP,      /* ASCII token, length, kind (0 scheme, 1 extension without dot) -> Darwin executable path
                             (malloc'd, UI_FREE) or 0. Read-only, no launch and no URL or file contents passed. */
+    UI_KEYBOARD_PREF,    /* read-only Windows keyboard preference */
     UI_OP_COUNT
 };
 

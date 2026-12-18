@@ -75,8 +75,10 @@ CGAffineTransform CGAffineTransformMakeTranslation(CGFloat tx, CGFloat ty) { ret
 CGPoint CGPointApplyAffineTransform(CGPoint p, CGAffineTransform t) { return CGPointMake(t.a * p.x + t.c * p.y + t.tx, t.b * p.x + t.d * p.y + t.ty); }
 
 /* ======================================================================= CGColor, CGColorSpace (Objective-C objects: CFRetain/CFRelease work) */
-@interface _MWCGColor : NSObject { @public CGFloat _c[4]; size_t _n; } @end
-@implementation _MWCGColor @end
+@interface _MWCGColor : NSObject { @public CGFloat _c[4]; size_t _n; CGColorSpaceRef _space; } @end
+@implementation _MWCGColor
+- (void)dealloc { CGColorSpaceRelease(_space); [super dealloc]; }
+@end
 @interface _MWCGColorSpace : NSObject { @public size_t _n; NSString *_name; } @end
 @implementation _MWCGColorSpace
 - (void)dealloc { [_name release]; [super dealloc]; }
@@ -89,11 +91,31 @@ static CGColorRef color(size_t n, CGFloat a, CGFloat b, CGFloat c, CGFloat d) {
 CGColorRef CGColorCreateGenericRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) { return color(4, r, g, b, a); }
 CGColorRef CGColorCreateSRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) { return color(4, r, g, b, a); }
 CGColorRef CGColorCreateGenericGray(CGFloat w, CGFloat a) { return color(2, w, a, 0, 0); }
-CGColorRef CGColorCreate(CGColorSpaceRef s, const CGFloat *c) { return c ? color(4, c[0], c[1], c[2], c[3]) : NULL; }
+CGColorRef CGColorCreate(CGColorSpaceRef s, const CGFloat *c) {
+    if (!c || !s) return NULL;
+    size_t n = CGColorSpaceGetNumberOfComponents(s);
+    if (n != 1 && n != 3) return NULL;
+    CGColorRef result = n == 1 ? color(2,c[0],c[1],0,0) : color(4,c[0],c[1],c[2],c[3]);
+    ((_MWCGColor *)result)->_space = CGColorSpaceRetain(s);
+    return result;
+}
+CGColorSpaceRef CGColorGetColorSpace(CGColorRef c) {
+    if (!c) return NULL;
+    _MWCGColor *x = (_MWCGColor *)c;
+    @synchronized (x) {
+        if (!x->_space) x->_space = CGColorSpaceCreateWithName(x->_n == 2 ? kCGColorSpaceGenericGray : kCGColorSpaceSRGB);
+        return x->_space;
+    }
+}
 const CFStringRef kCGColorBlack = (CFStringRef)@"kCGColorBlack", kCGColorWhite = (CFStringRef)@"kCGColorWhite", kCGColorClear = (CFStringRef)@"kCGColorClear";
 const CFStringRef kCGColorSpaceGenericGray = (CFStringRef)@"kCGColorSpaceGenericGray", kCGColorSpaceLinearGray = (CFStringRef)@"kCGColorSpaceLinearGray";
 const CFStringRef kCGColorSpaceSRGB = (CFStringRef)@"kCGColorSpaceSRGB", kCGColorSpaceGenericRGB = (CFStringRef)@"kCGColorSpaceGenericRGB",
     kCGColorSpaceDisplayP3 = (CFStringRef)@"kCGColorSpaceDisplayP3", kCGColorSpaceExtendedLinearSRGB = (CFStringRef)@"kCGColorSpaceExtendedLinearSRGB";
+/* Named spaces retain their identity. The current raster path is 8-bit. */
+const CFStringRef kCGColorSpaceExtendedSRGB = (CFStringRef)@"kCGColorSpaceExtendedSRGB",
+    kCGColorSpaceExtendedLinearITUR_2020 = (CFStringRef)@"kCGColorSpaceExtendedLinearITUR_2020",
+    kCGColorSpaceITUR_2100_HLG = (CFStringRef)@"kCGColorSpaceITUR_2100_HLG",
+    kCGColorSpaceITUR_2100_PQ = (CFStringRef)@"kCGColorSpaceITUR_2100_PQ";
 CGColorRef CGColorGetConstantColor(CFStringRef name) {
     static CGColorRef black, white, clear;
     if (!black) { black = color(2, 0, 1, 0, 0); white = color(2, 1, 1, 0, 0); clear = color(2, 0, 0, 0, 0); }
@@ -106,8 +128,12 @@ size_t CGColorGetNumberOfComponents(CGColorRef c) { return c ? ((_MWCGColor *)c)
 const CGFloat *CGColorGetComponents(CGColorRef c) { return c ? ((_MWCGColor *)c)->_c : NULL; }
 CGFloat CGColorGetAlpha(CGColorRef c) { if (!c) return 0; _MWCGColor *x = (_MWCGColor *)c; return x->_c[x->_n - 1]; }
 CGColorRef CGColorCreateCopyWithAlpha(CGColorRef c, CGFloat a) {
+    if (!c) return NULL;
     _MWCGColor *x = (_MWCGColor *)c;
-    return x->_n == 2 ? color(2, x->_c[0], a, 0, 0) : color(4, x->_c[0], x->_c[1], x->_c[2], a);
+    CGFloat values[4];
+    memcpy(values,x->_c,sizeof values);
+    values[x->_n-1] = a;
+    return CGColorCreate(CGColorGetColorSpace(c),values);
 }
 static CGColorSpaceRef space(size_t n) { _MWCGColorSpace *s = [[_MWCGColorSpace alloc] init]; s->_n = n; return (CGColorSpaceRef)s; }
 CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void) { return space(3); }
@@ -129,6 +155,57 @@ CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef s) { return NULL; }
 size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef s) { return s ? ((_MWCGColorSpace *)s)->_n : 0; }
 CGColorSpaceRef CGColorSpaceRetain(CGColorSpaceRef s) { if (s) [(id)s retain]; return s; }
 void CGColorSpaceRelease(CGColorSpaceRef s) { if (s) [(id)s release]; }
+
+// Device RGB and generic RGB share the renderer's sRGB transfer curve.
+// Keep extended-range channels signed until the final target is known.
+static double decode_srgb(double v) {
+    double a = fabs(v);
+    return a <= .04045 ? v/12.92 : copysign(pow((a+.055)/1.055,2.4),v);
+}
+static double encode_srgb(double v) {
+    double a = fabs(v);
+    return a <= .0031308 ? v*12.92 : copysign(1.055*pow(a,1.0/2.4)-.055,v);
+}
+static BOOL supported_sdr(NSString *s) {
+    return !s || [s isEqual:@"kCGColorSpaceSRGB"] || [s isEqual:@"kCGColorSpaceGenericRGB"] ||
+        [s isEqual:@"kCGColorSpaceGenericGray"] || [s isEqual:@"kCGColorSpaceLinearGray"] ||
+        [s isEqual:@"kCGColorSpaceExtendedLinearSRGB"] || [s isEqual:@"kCGColorSpaceExtendedSRGB"] ||
+        [s isEqual:@"kCGColorSpaceDisplayP3"];
+}
+CGColorRef CGColorCreateCopyByMatchingToColorSpace(CGColorSpaceRef target, CGColorRenderingIntent intent,
+                                                  CGColorRef input, CFDictionaryRef options) {
+    if (!target || !input) return NULL;
+    NSString *src = ((_MWCGColorSpace *)CGColorGetColorSpace(input))->_name;
+    NSString *dst = ((_MWCGColorSpace *)target)->_name;
+    const CGFloat *in = CGColorGetComponents(input);
+    if ([src isEqual:dst]) return CGColorCreate(target,in);
+    if (!supported_sdr(src) || !supported_sdr(dst)) return NULL;
+    BOOL gray = CGColorGetNumberOfComponents(input)==2;
+    double r=in[0], g=gray?r:in[1], b=gray?r:in[2];
+    if (![src isEqual:@"kCGColorSpaceExtendedLinearSRGB"] && ![src isEqual:@"kCGColorSpaceLinearGray"]) {
+        r=decode_srgb(r); g=decode_srgb(g); b=decode_srgb(b);
+    }
+    if ([src isEqual:@"kCGColorSpaceDisplayP3"]) {
+        double x = 1.22494018*r - .22494018*g, y = -.04205695*r + 1.04205695*g;
+        b = -.01963755*r - .07863605*g + 1.09827360*b;
+        r=x; g=y;
+    } else if ([dst isEqual:@"kCGColorSpaceDisplayP3"]) {
+        double x = .82246197*r + .17753803*g, y = .03319420*r + .96680580*g;
+        b = .01708263*r + .07239744*g + .91051993*b;
+        r=x; g=y;
+    }
+    size_t n = CGColorSpaceGetNumberOfComponents(target);
+    CGFloat components[4] = {r,g,b,0};
+    if (n==1) components[0]=.2126*r + .7152*g + .0722*b;
+    BOOL linear = [dst isEqual:@"kCGColorSpaceExtendedLinearSRGB"] || [dst isEqual:@"kCGColorSpaceLinearGray"];
+    for (size_t i=0;i<n;++i) {
+        if (!linear) components[i]=encode_srgb(components[i]);
+        if (![dst hasPrefix:@"kCGColorSpaceExtended"])
+            components[i]=fmin(1,fmax(0,components[i]));
+    }
+    components[n] = CGColorGetAlpha(input);
+    return CGColorCreate(target,components);
+}
 
 /* ======================================================================= displays, cursor */
 CGDirectDisplayID CGMainDisplayID(void) { return 1; }

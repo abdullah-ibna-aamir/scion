@@ -414,6 +414,7 @@ static SEL mw_key_command(unichar ch, NSEventModifierFlags m) {
 - (BOOL)isActive { return _active; }
 - (BOOL)isHidden { return _hidden; }
 - (BOOL)isRunning { return _running; }
+- (BOOL)isFullKeyboardAccessEnabled { return !!ui(UI_KEYBOARD_PREF,0,0,0,0,0); }
 - (NSAppearance *)effectiveAppearance { return _appearance ? _appearance : mw_system_appearance(); }
 - (NSUserInterfaceLayoutDirection)userInterfaceLayoutDirection { return NSUserInterfaceLayoutDirectionLeftToRight; }
 - (NSWindowOcclusionState)occlusionState { return NSWindowOcclusionStateVisible; }
@@ -825,6 +826,8 @@ N(NSFontTextStyleSubheadline) N(NSFontTextStyleBody) N(NSFontTextStyleCallout) N
 N(NSModalPanelRunLoopMode) N(NSEventTrackingRunLoopMode)
 N(NSDeviceResolution) N(NSDeviceSize) N(NSDeviceIsScreen) N(NSDeviceColorSpaceName)
 N(NSAppearanceNameAqua) N(NSAppearanceNameDarkAqua) N(NSAppearanceNameVibrantLight) N(NSAppearanceNameVibrantDark)
+N(NSAppearanceNameAccessibilityHighContrastAqua) N(NSAppearanceNameAccessibilityHighContrastDarkAqua)
+N(NSAppearanceNameAccessibilityHighContrastVibrantLight) N(NSAppearanceNameAccessibilityHighContrastVibrantDark)
 N(NSImageNameApplicationIcon) N(NSImageNameCaution) N(NSImageNameInfo) N(NSCalibratedRGBColorSpace) N(NSDeviceRGBColorSpace)
 #undef N
 NSString *const NSPasteboardTypeString = @"public.utf8-plain-text", *const NSPasteboardTypeURL = @"public.url",
