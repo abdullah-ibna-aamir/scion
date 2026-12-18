@@ -1,8 +1,8 @@
-/* scion host for Windows x64.
+/* scion host for Windows x64 and ARM64.
  *  - dyld-lite: loads the main Mach-O + scion's libSystem.B.dylib, rebases, binds
  *    (classic opcodes and chained fixups), exports trie, initializers, entry (LC_MAIN/LC_UNIXTHREAD)
  *  - CPU: x86_64 guests run natively (SysV<->MS bridged by the guest libSystem),
- *         arm64 guests run under dynarmic; hostcalls arrive as SVC
+ *         arm64 guests run directly on Windows ARM64 or via Dynarmic on x64
  *  - hostcalls: Win32 implementation of the narrow interface in hostcalls.h
  */
 #include "scion.h"
@@ -19,6 +19,9 @@
 #include <map>
 #include <unordered_map>
 #include <stddef.h>
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include "arm64_platform.h"
+#endif
 
 bool g_trace = false;
 void die(const char *m) { fprintf(stderr, "scion: %s\n", m); ExitProcess(70); }
@@ -30,6 +33,7 @@ static std::mutex g_fdmu;
 
 enum FdKind { FD_FREE, FD_FILE, FD_DIR, FD_KQ, FD_SOCK };
 struct Fd {
+    bool write_only = false;
     FdKind kind = FD_FREE; HANDLE h = INVALID_HANDLE_VALUE; std::wstring path; bool append = false;
     int dev = 0; /* reads from /dev/zero (1) or /dev/random, /dev/urandom (2): writes go to NUL */
     HANDLE find = INVALID_HANDLE_VALUE; bool find_done = false; WIN32_FIND_DATAW fd{};
@@ -93,10 +97,14 @@ std::wstring darwin_to_win(const char *p, int dirfd) {
         else s = g_root + s;
     } else if (dirfd >= 0) {
         std::lock_guard<std::mutex> l(g_fdmu);
-        if (dirfd < (int)g_fds.size() && g_fds[dirfd].kind == FD_DIR) return g_fds[dirfd].path + L"\\" + widen(s);
+        if (dirfd < (int)g_fds.size() && g_fds[dirfd].kind == FD_DIR) s = narrow(g_fds[dirfd].path) + "\\" + s;
     }
     for (char &c : s) if (c == '/') c = '\\';
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    return widen(native_platform::resolve_bundle_link(s));
+#else
     return widen(s);
+#endif
 }
 
 /* Anonymous memory goes below 2^39, from 4 GB up, as on macOS arm64 (Wine hands out 47-bit addresses): guest code
@@ -229,8 +237,9 @@ static A hc_pread(A fd, A buf, A n, A off, A, A) {
     LARGE_INTEGER cur{}, z{}; SetFilePointerEx(f->h, z, &cur, FILE_CURRENT);
     OVERLAPPED ov{}; ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
     DWORD r = 0; BOOL ok = ReadFile(f->h, (void *)buf, (DWORD)n, &r, &ov);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     SetFilePointerEx(f->h, cur, nullptr, FILE_BEGIN);
-    if (!ok) { DWORD e = GetLastError(); return e == ERROR_HANDLE_EOF ? 0 : err_from_win(e); }
+    if (!ok) return error == ERROR_HANDLE_EOF ? 0 : err_from_win(error);
     return r;
 }
 static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
@@ -265,6 +274,7 @@ static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return err_from_win();
     Fd f; f.kind = FD_FILE; f.h = h; f.path = wp; f.append = flags & D_O_APPEND;
+    f.write_only = acc == GENERIC_WRITE;
     TRACE("open %s -> ok\n", (const char *)path);
     return fd_alloc(std::move(f));
 }
@@ -312,6 +322,10 @@ static A hc_stat(A dirfd, A path, A stp, A flags, A, A) {
         if (!GetFileInformationByHandle(f->h, &bi)) return err_from_win();
         fill_stat(st, bi.dwFileAttributes, bi.ftCreationTime, bi.ftLastAccessTime, bi.ftLastWriteTime,
                   (uint64_t)bi.nFileSizeHigh << 32 | bi.nFileSizeLow, path_ino(f->path));
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        if ((bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && native_platform::owner_only(f->path.c_str()))
+            st->mode = D_S_IFDIR | 0700;
+#endif
         return 0;
     }
     std::wstring wp = darwin_to_win((const char *)path, (int)dirfd);
@@ -320,6 +334,10 @@ static A hc_stat(A dirfd, A path, A stp, A flags, A, A) {
     if (!GetFileAttributesExW(wp.c_str(), GetFileExInfoStandard, &ad)) return err_from_win();
     fill_stat(st, ad.dwFileAttributes, ad.ftCreationTime, ad.ftLastAccessTime, ad.ftLastWriteTime,
               (uint64_t)ad.nFileSizeHigh << 32 | ad.nFileSizeLow, path_ino(wp));
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if ((ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && native_platform::owner_only(wp.c_str()))
+        st->mode = D_S_IFDIR | 0700;
+#endif
     return 0;
 }
 static A hc_dup(A fd, A want, A, A, A, A) {
@@ -337,7 +355,13 @@ static A hc_getcwd(A buf, A size, A, A, A, A) {
     memcpy((void *)buf, s.c_str(), s.size() + 1);
     return (A)s.size();
 }
-static A hc_mkdir(A path, A, A, A, A, A) { return CreateDirectoryW(darwin_to_win((const char *)path, -1).c_str(), nullptr) ? 0 : err_from_win(); }
+static A hc_mkdir(A path, A mode, A, A, A, A) {
+    auto p = darwin_to_win((const char *)path,-1);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if ((mode & 0777) == 0700) return native_platform::private_directory(p.c_str()) ? 0 : err_from_win();
+#endif
+    return CreateDirectoryW(p.c_str(),nullptr) ? 0 : err_from_win();
+}
 static A hc_unlink(A path, A isdir, A dirfd, A, A, A) {
     std::wstring w = darwin_to_win((const char *)path, (int)dirfd);
     /* POSIX semantics (Windows 10 1709+, NTFS): the name disappears now even if the file is still open,
@@ -400,19 +424,93 @@ static DWORD winprot(A prot) {
     if (prot & D_PROT_EXEC) return (prot & D_PROT_WRITE) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
     return (prot & D_PROT_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+static std::mutex reservation_mutex;
+// A Windows reservation is released only when all Darwin pages are gone.
+// A reserved but uncommitted PROT_NONE page is still live.
+struct GuestReservation {
+    uint64_t length;
+    std::map<uint64_t,uint64_t> live;
+    bool covers(uint64_t start, uint64_t end) const {
+        auto it = live.upper_bound(start);
+        if (it == live.begin()) return false;
+        for (--it; it != live.end() && it->first <= start; ++it) {
+            if (it->second >= end) return true;
+            start = it->second;
+        }
+        return false;
+    }
+    void replace(uint64_t start, uint64_t end, bool mapped) {
+        auto it = live.upper_bound(start);
+        if (it != live.begin()) --it;
+        while (it != live.end() && it->first < end) {
+            auto [a,b] = *it;
+            if (b <= start) { ++it; continue; }
+            it = live.erase(it);
+            if (a < start) live.emplace(a,start);
+            if (b > end) live.emplace(end,b);
+        }
+        if (mapped) live.emplace(start,end);
+    }
+};
+static std::map<uint64_t,GuestReservation> guest_reservations;
+static constexpr uint64_t guest_page_mask = 16383;
+static A hc_munmap(A,A,A,A,A,A);
+#else
+static constexpr uint64_t guest_page_mask = 4095;
+#endif
 static A hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
     DWORD wp = winprot(prot);
     bool commit = (prot & 7) != 0;
-    uint64_t n = (len + 0xFFF) & ~0xFFFull;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (!(flags & D_MAP_ANON)) {
+        Fd *f = fd_get(fd);
+        if (!f || f->kind != FD_FILE) return -D_EBADF;
+        if (f->write_only) return -D_EACCES;
+        if (off < 0 || (off & guest_page_mask)) return -D_EINVAL;
+        if ((uint64_t)len > MAXDWORD - guest_page_mask) return -D_EINVAL;
+        commit = true;
+    }
+#endif
+    if (len <= 0) return -D_EINVAL;
+    uint64_t n = (len + guest_page_mask) & ~guest_page_mask;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (flags & D_MAP_FIXED) {
+        if (!addr || (addr & guest_page_mask) || (uint64_t)addr + n < (uint64_t)addr) return -D_EINVAL;
+    } else if (addr & 65535) addr = 0; // Windows would round the requested hint down.
+#endif
     void *p = nullptr;
     if ((flags & D_MAP_FIXED) && addr) {
         if (g_guest_arm) arm64_alias_set((uint64_t)addr, n, 0);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        std::lock_guard<std::mutex> lock(reservation_mutex);
+        if (!each_region(addr,n,[](uint64_t a,uint64_t l,MEMORY_BASIC_INFORMATION &mi) {
+            if (mi.State == MEM_FREE) return !(a & 65535);
+            auto r = guest_reservations.find((uint64_t)mi.AllocationBase);
+            return r != guest_reservations.end() && a+l <= r->first+r->second.length;
+        })) return -D_ENOMEM;
+#endif
         bool ok = each_region(addr, n, [&](uint64_t a, uint64_t l, MEMORY_BASIC_INFORMATION &mi) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+            if (mi.State == MEM_FREE) {
+                if ((a & 65535) || !VirtualAlloc((void *)a,l,MEM_RESERVE | (commit ? MEM_COMMIT : 0),wp))
+                    return false;
+                guest_reservations[a] = {l,{{a,a+l}}};
+                return true;
+            }
+            auto r = guest_reservations.find((uint64_t)mi.AllocationBase);
+            if (r == guest_reservations.end() || a + l > r->first + r->second.length) return false;
+            if (mi.State == MEM_COMMIT && !VirtualFree((void *)a,l,MEM_DECOMMIT)) return false;
+            if (commit && !VirtualAlloc((void *)a,l,MEM_COMMIT,wp)) return false;
+            r->second.replace(a,a+l,true);
+            return true;
+#else
             if (mi.State == MEM_FREE) return VirtualAlloc((void *)a, l, MEM_RESERVE | (commit ? MEM_COMMIT : 0), commit ? wp : PAGE_NOACCESS) != nullptr;
             if (!commit) return VirtualFree((void *)a, l, MEM_DECOMMIT) != 0;
             if (!VirtualAlloc((void *)a, l, MEM_COMMIT, wp)) return false;
             memset((void *)a, 0, l); /* MAP_FIXED replaces contents */
             return true;
+#endif
         });
         if (!ok) return -D_ENOMEM;
         p = (void *)addr;
@@ -422,15 +520,56 @@ static A hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
         if (!p) p = low_alloc(n, type, pr);
         if (!p) return -D_ENOMEM;
     }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (!(flags & D_MAP_FIXED)) {
+        std::lock_guard<std::mutex> lock(reservation_mutex);
+        guest_reservations[(uint64_t)p] = {n,{{(uint64_t)p,(uint64_t)p+n}}};
+    }
+#endif
     if (fd >= 0 && !(flags & D_MAP_ANON)) { /* ponytail: private copy of the file, no shared mappings */
         Fd *f = fd_get(fd); if (!f) return -D_EBADF;
-        DWORD prev; VirtualProtect(p, n, PAGE_READWRITE, &prev);
+        DWORD prev;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        A read = VirtualProtect(p,n,PAGE_READWRITE,&prev) ? hc_pread(fd,(A)p,n,off,0,0) : -D_ENOMEM;
+        if (read < 0 || !VirtualProtect(p,n,wp,&prev)) {
+            hc_munmap((A)p,n,0,0,0,0);
+            return read < 0 ? read : -D_ENOMEM;
+        }
+#else
+        VirtualProtect(p, n, PAGE_READWRITE, &prev);
         hc_pread(fd, (A)p, len, off, 0, 0);
         VirtualProtect(p, n, wp, &prev);
+#endif
     }
     return (A)p;
 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+void *native_platform::anonymous_mapping(uint64_t length,int prot) {
+    A r = hc_mmap(0,length,prot,D_MAP_ANON | D_MAP_PRIVATE,-1,0);
+    return r < 0 ? nullptr : (void *)r;
+}
+#endif
 static A hc_munmap(A addr, A len, A, A, A, A) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (int r = native_platform::unmap_view(addr, len)) return r > 0 ? 0 : r;
+    if (len <= 0 || (addr & guest_page_mask)) return -D_EINVAL;
+    uint64_t n = (len + guest_page_mask) & ~guest_page_mask;
+    if ((uint64_t)addr + n < (uint64_t)addr) return -D_EINVAL;
+    std::lock_guard<std::mutex> lock(reservation_mutex);
+    bool ok = each_region(addr,n,[](uint64_t a,uint64_t l,MEMORY_BASIC_INFORMATION &mi) {
+        if (mi.State == MEM_FREE) return true;
+        auto it = guest_reservations.find((uint64_t)mi.AllocationBase);
+        if (it == guest_reservations.end()) return false;
+        if (mi.State == MEM_COMMIT && !VirtualFree((void *)a,l,MEM_DECOMMIT)) return false;
+        it->second.replace(a,a+l,false);
+        if (it->second.live.empty()) {
+            if (!VirtualFree(mi.AllocationBase,0,MEM_RELEASE)) return false;
+            guest_reservations.erase(it);
+        }
+        return true;
+    });
+    return ok ? 0 : -D_EINVAL;
+#else
     if (g_guest_arm) arm64_alias_set((uint64_t)addr, ((uint64_t)len + 0xFFF) & ~0xFFFull, 0);
     uint64_t n = ((uint64_t)len + 0xFFF) & ~0xFFFull;
     each_region(addr, n, [](uint64_t a, uint64_t l, MEMORY_BASIC_INFORMATION &mi) {
@@ -445,17 +584,30 @@ static A hc_munmap(A addr, A len, A, A, A, A) {
         uint64_t a = addr;
         while (VirtualQuery((void *)a, &mi, sizeof mi) && (uint64_t)mi.AllocationBase == (uint64_t)addr && mi.State != MEM_FREE)
             a = (uint64_t)mi.BaseAddress + mi.RegionSize;
-        if (a <= addr + ((n + 0xFFFF) & ~0xFFFFull) && a - addr >= n) VirtualFree((void *)addr, 0, MEM_RELEASE);
+        if (a <= addr + ((n + 0xFFFF) & ~0xFFFFull) && a - addr >= n) {
+            VirtualFree((void *)addr, 0, MEM_RELEASE);
+        }
     }
     if (g_guest_arm) arm64_mem_changed();
     return 0;
+#endif
 }
 static A hc_mprotect(A addr, A len, A prot, A, A, A) {
     DWORD wp = winprot(prot);
     /* an alias (mach_vm_remap without copy) is only a translation: protect the pages it shows.
      * ponytail: so both mappings change, and the range is assumed to lie in one alias */
     if (g_guest_arm) addr = (A)arm64_translate((uint64_t)addr);
-    bool ok = each_region(addr, (len + 0xFFF) & ~0xFFFull, [&](uint64_t a, uint64_t l, MEMORY_BASIC_INFORMATION &mi) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (len < 0 || (addr & guest_page_mask)) return -D_EINVAL;
+    std::lock_guard<std::mutex> lock(reservation_mutex);
+    if (!each_region(addr,(len + guest_page_mask) & ~guest_page_mask,
+                     [](uint64_t a,uint64_t l,MEMORY_BASIC_INFORMATION &mi) {
+        if (mi.State == MEM_FREE) return false;
+        auto it = guest_reservations.find((uint64_t)mi.AllocationBase);
+        return it == guest_reservations.end() || it->second.covers(a,a+l);
+    })) return -D_ENOMEM;
+#endif
+    bool ok = each_region(addr, (len + guest_page_mask) & ~guest_page_mask, [&](uint64_t a, uint64_t l, MEMORY_BASIC_INFORMATION &mi) {
         if (mi.State == MEM_RESERVE) return VirtualAlloc((void *)a, l, MEM_COMMIT, wp) != nullptr;
         DWORD old; bool r = VirtualProtect((void *)a, l, wp, &old) != 0;
         if (g_guest_arm && r && ((old | wp) & 0xF0)) arm64_invalidate(a, l);   /* executable code may have changed */
@@ -556,19 +708,22 @@ static void guest_backtrace(uint64_t pc, uint64_t fp, uint64_t lr) {
     for (int n = 0; n < 24 && fp && !(fp & 7); n++) {
         MEMORY_BASIC_INFORMATION m;
         if (!VirtualQuery((void *)fp, &m, sizeof m) || m.State != MEM_COMMIT) break;
-        uint64_t next = ((uint64_t *)fp)[0], ret = ((uint64_t *)fp)[1];
+        uint64_t pair[2];
+        if (!ReadProcessMemory(GetCurrentProcess(), (void *)fp, pair, sizeof(pair), nullptr)) break;
+        uint64_t next = pair[0], ret = pair[1];
         if (!ret) break;
         print_guest_addr("  ", ret);
         if (next <= fp) break;
         fp = next;
     }
 }
-static void fatal_signal(int sig, uint64_t pc, uint64_t addr, uint64_t fp = 0, uint64_t lr = 0) {
+[[maybe_unused]] static void fatal_signal(int sig, uint64_t pc, uint64_t addr, uint64_t fp = 0, uint64_t lr = 0) {
     fprintf(stderr, "scion: %s (pc=%llx dir=%llx)\n", signame(sig), (unsigned long long)pc, (unsigned long long)addr);
     if (fp) guest_backtrace(pc, fp, lr);
     hc_exit(128 + sig, 0, 0, 0, 0, 0);
 }
 
+#ifndef SCION_WINDOWS_ARM64_NATIVE
 /* x86_64 guests: Windows exceptions -> Darwin signals. The handler does not run inside the
  * exception dispatcher: the faulting context is redirected to sigtramp_x86 on the guest (or alt) stack,
  * which calls the handler and then HC_sigreturn, which restores the (possibly edited) context. */
@@ -722,6 +877,65 @@ static A hc_tkill(A tp, A sig, A, A, A, A) {
     return 0;
 }
 
+#else
+/* Give each unresolved import a unique non-accessible address. No executable
+ * stubs or false success from unimplemented functions calling exit(x0). */
+static A hc_sigreturn(A, A, A, A, A, A) { return -45; } /* x86 trampoline only */
+static constexpr size_t slot_count = 65536;
+static uint64_t missing_base;
+static const char *missing_names[slot_count];
+static std::map<std::string, size_t> missing_slots;
+bool native_unavailable_class(uint64_t addr) {
+    const size_t i = (addr - missing_base) / 4096;
+    if (!missing_base || i >= slot_count || (addr & 4095) || !missing_names[i]) return false;
+    return !strncmp(missing_names[i], "_OBJC_CLASS_$_", 14);
+}
+uint64_t native_missing_import(const char *name) {
+    if (!missing_base) {
+        missing_base = (uint64_t)low_alloc(slot_count * 4096ull, MEM_RESERVE, PAGE_NOACCESS);
+        if (!missing_base) die("could not reserve diagnostic addresses");
+    }
+    auto [it, added] = missing_slots.try_emplace(name, missing_slots.size());
+    if (it->second >= slot_count) die("too many missing imports");
+    if (added) missing_names[it->second] = it->first.c_str();
+    return missing_base + it->second * 4096ull;
+}
+static LONG CALLBACK guest_veh(PEXCEPTION_POINTERS ep) {
+    auto *c = ep->ContextRecord;
+    auto *r = ep->ExceptionRecord;
+    const uint64_t addr = r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ? r->ExceptionInformation[1] : c->Pc;
+    if (missing_base && (addr - missing_base) / 4096 < slot_count) {
+        const char *name = missing_names[(addr - missing_base) / 4096];
+        fprintf(stderr, "scion: unsupported ARM64 import %s (%s)\n", name ? name : "?",
+            c->Pc == addr ? "call" : "data");
+        guest_backtrace(c->Pc, c->Fp, c->Lr);
+        fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), 78);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (!guest_pc(c->Pc)) return EXCEPTION_CONTINUE_SEARCH;
+    if (arm64_exception(ep)) return EXCEPTION_CONTINUE_EXECUTION;
+    switch (r->ExceptionCode) {
+    case EXCEPTION_ACCESS_VIOLATION: case EXCEPTION_STACK_OVERFLOW: case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_BREAKPOINT: case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        fprintf(stderr,"scion: guest exception 0x%lx address 0x%llx\n",r->ExceptionCode,(unsigned long long)addr);
+        if (g_trace) for (int i = 0; i < 28; i+=4)
+            fprintf(stderr,"    x%d..%d %llx %llx %llx %llx\n",i,i+3,c->X[i],c->X[i+1],c->X[i+2],c->X[i+3]);
+        guest_backtrace(c->Pc,c->Fp,c->Lr);
+        fflush(stderr);
+        break;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static A hc_tkill(A tp, A sig, A, A, A, A) {
+    auto *t = (struct gthread *)tp;
+    if (!t || !t->handle) return -3;
+    if (sig == 0) return 0;
+    arm64_signal(t, (int)sig);
+    return -45;
+}
+
+#endif
 static A hc_thread(A start, A arg, A stacksize, A, A, A);
 static A hc_join(A, A, A, A, A, A); static A hc_chdir(A, A, A, A, A, A); static A hc_ftruncate(A, A, A, A, A, A);
 static A hc_rename(A, A, A, A, A, A); static A hc_realpath(A, A, A, A, A, A); static A hc_pipe(A, A, A, A, A, A);
@@ -756,6 +970,32 @@ static int darwin_prot(DWORD p) {
     return p & PAGE_READONLY ? 1 : 0;
 }
 static A hc_alias(A dst, A len, A src, A fixed, A cur, A) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    MEMORY_BASIC_INFORMATION source{}, target{};
+    VirtualQuery((void *)src,&source,sizeof source);
+    VirtualQuery((void *)dst,&target,sizeof target);
+    TRACE("vm_remap: src=%llx dst=%llx size=%lld fixed=%lld srcbase=%p state=%lx prot=%lx dstbase=%p state=%lx prot=%lx\n",
+          src,dst,len,fixed,source.AllocationBase,source.State,source.Protect,target.AllocationBase,target.State,target.Protect);
+    // Immutable executable text can be replicated into a reserved guest
+    // code range. Windows cannot overlay part of a VirtualAlloc reservation
+    // with a section view. Do not approximate mutable aliases this way.
+    if (!fixed || len <= 0 || ((dst | src | len) & 4095) ||
+        source.State != MEM_COMMIT || source.Protect != PAGE_EXECUTE_READ ||
+        target.State != MEM_COMMIT || target.Type != MEM_PRIVATE ||
+        (uint64_t)len > source.RegionSize || (uint64_t)len > target.RegionSize ||
+        source.AllocationBase == target.AllocationBase) return -45;
+    std::lock_guard<std::mutex> lock(reservation_mutex);
+    auto reservation = guest_reservations.find((uint64_t)target.AllocationBase);
+    if (reservation == guest_reservations.end() ||
+        (uint64_t)dst + len > reservation->first + reservation->second.length) return -45;
+    DWORD old;
+    if (!VirtualProtect((void *)dst,len,PAGE_READWRITE,&old)) return -12;
+    memcpy((void *)dst,(const void *)src,len);
+    if (!VirtualProtect((void *)dst,len,PAGE_EXECUTE_READ,&old) ||
+        !FlushInstructionCache(GetCurrentProcess(),(void *)dst,len)) return -12;
+    if (cur) *(int *)cur = 5;
+    return dst;
+#endif
     if (!g_guest_arm) return -45; /* ENOTSUP: x86_64 guests run natively, there is no software path to redirect them */
     uint64_t n = ((uint64_t)len + 0xFFF) & ~0xFFFull, s = arm64_translate((uint64_t)src);
     MEMORY_BASIC_INFORMATION mi;
@@ -897,8 +1137,13 @@ static DWORD WINAPI prof_loop(void *) {
                 ResumeThread(h);   /* before touching the maps: the thread may have held the heap lock */
                 if (!got) continue;
                 MEMORY_BASIC_INFORMATION mi; int k = 3;
-                if (c.Rip >= g_prof_exe_lo && c.Rip < g_prof_exe_hi) { k = 1; g_prof_hot[(c.Rip - g_prof_exe_lo) & ~0xFFull]++; }
-                else if (VirtualQuery((void *)c.Rip, &mi, sizeof mi)) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+                const uint64_t pc = c.Pc;
+#else
+                const uint64_t pc = c.Rip;
+#endif
+                if (pc >= g_prof_exe_lo && pc < g_prof_exe_hi) { k = 1; g_prof_hot[(pc - g_prof_exe_lo) & ~0xFFull]++; }
+                else if (VirtualQuery((void *)pc, &mi, sizeof mi)) {
                     if (mi.Type == MEM_PRIVATE) k = 0;
                     else if (mi.Type == MEM_IMAGE) { k = 2; g_prof_dll[(uint64_t)mi.AllocationBase]++; }
                 }
@@ -954,6 +1199,7 @@ static A hc_thread_ctl(A port, A op, A flavor, A state, A, A) {
     struct gthread *t = thread_by_port(port);
     if (!t || !t->handle) return -1; /* KERN_INVALID_ADDRESS-ish: caller maps */
     if (g_guest_arm) return arm64_thread_ctl(t, (int)op, (int)flavor, (void *)state);
+#ifndef SCION_WINDOWS_ARM64_NATIVE
     HANDLE h = (HANDLE)t->handle;
     switch (op) {
     case D_THREAD_SUSPEND: return SuspendThread(h) == (DWORD)-1 ? -1 : 0;
@@ -968,6 +1214,9 @@ static A hc_thread_ctl(A port, A op, A flavor, A state, A, A) {
     for (int i = 0; i < 17; i++) *map[i] = r[i];
     c.EFlags = (DWORD)r[17];
     return SetThreadContext(h, &c) ? 0 : -1;
+#else
+    return -4;
+#endif
 }
 /* bind a gthread to the calling host thread; x86_64 guests run on the host stack */
 static struct gthread *enter_gthread(struct gthread *t) {
@@ -984,6 +1233,7 @@ static DWORD WINAPI thread_entry(void *p) {
     ThreadStart ts = *(ThreadStart *)p; delete (ThreadStart *)p;
     struct gthread *t = ts.t;
     if (ts.arm) {
+#ifndef SCION_WINDOWS_ARM64_NATIVE
         uint8_t *stk = (uint8_t *)low_alloc(ts.stacksize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         t->stack_top = (uint64_t)(stk + ts.stacksize); t->stack_size = ts.stacksize;
         enter_gthread(t);
@@ -991,6 +1241,12 @@ static DWORD WINAPI thread_entry(void *p) {
         run_arm64((uint64_t)ts.start, a, 1, (uint64_t)(stk + ts.stacksize), t);
         arm64_thread_end();
         VirtualFree(stk, 0, MEM_RELEASE);   /* games and servers start and end threads all the time */
+#else
+        enter_gthread(t);
+        uint64_t arg = (uint64_t)ts.arg;
+        t->host = run_arm64((uint64_t)ts.start, &arg, 1, t->stack_top, t);
+        arm64_thread_end();
+#endif
         t->stack_top = 0;
     } else {
         enter_gthread(t);
@@ -1004,7 +1260,11 @@ static A hc_thread(A start, A arg, A stacksize, A, A, A) {
     struct gthread *t = alloc_gthread();
     ThreadStart *ts = new ThreadStart{start, arg, stacksize, g_guest_arm, t};
     /* x86_64 guests run on this stack: commit it fully (Go code does not probe guard pages) */
-    HANDLE h = CreateThread(nullptr, g_guest_arm ? 256 * 1024 : (SIZE_T)stacksize, thread_entry, ts, CREATE_SUSPENDED, nullptr);
+    SIZE_T commit = (SIZE_T)stacksize;
+#ifndef SCION_WINDOWS_ARM64_NATIVE
+    if (g_guest_arm) commit = 256 * 1024;
+#endif
+    HANDLE h = CreateThread(nullptr, commit, thread_entry, ts, CREATE_SUSPENDED, nullptr);
     if (!h) { delete ts; return -D_EAGAIN; }
     t->handle = (uint64_t)h; /* ponytail: handle never closed (threads are few) */
     ResumeThread(h);
@@ -1034,13 +1294,27 @@ static A hc_realpath(A path, A out, A fd, A, A, A) {   /* path == 0: the path of
     memcpy((void *)out, d.c_str(), d.size() + 1);
     return 0;
 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+int64_t scion_pipe_readable(int fd) {
+    std::lock_guard<std::mutex> lock(g_fdmu);
+    if (fd < 0 || (size_t)fd >= g_fds.size()) return -D_EBADF;
+    auto &f = g_fds[fd];
+    if (f.kind != FD_FILE || GetFileType(f.h) != FILE_TYPE_PIPE) return -D_EBADF;
+    DWORD bytes = 0;
+    if (PeekNamedPipe(f.h,nullptr,0,nullptr,&bytes,nullptr)) return bytes;
+    DWORD error = GetLastError();
+    return error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED ? -D_EPIPE : -D_EBADF;
+}
+#endif
 static A hc_pipe(A fds, A, A, A, A, A) {
     HANDLE r, w; if (!CreatePipe(&r, &w, nullptr, 0)) return err_from_win();
     Fd fr; fr.kind = FD_FILE; fr.h = r; Fd fw; fw.kind = FD_FILE; fw.h = w;
     ((int *)fds)[0] = fd_alloc(std::move(fr)); ((int *)fds)[1] = fd_alloc(std::move(fw));
     return 0;
 }
+#ifndef __clang__
 extern "C" double _j0(double), _j1(double), _jn(int, double), _y0(double), _y1(double), _yn(int, double); /* UCRT Bessel functions */
+#endif
 static A hc_math(A op, A a, A b, A c, A, A) {
     double x, y, z, r = 0; memcpy(&x, &a, 8); memcpy(&y, &b, 8); memcpy(&z, &c, 8);
     switch (op) {
@@ -1073,9 +1347,11 @@ uint64_t call_guest(uint64_t fn, const uint64_t *a, int n) {
     return ((SYSV uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))fn)(r[0], r[1], r[2], r[3], r[4], r[5]);
 }
 
+#ifndef SCION_WINDOWS_ARM64_NATIVE
 extern "C" void __attribute__((noreturn)) jump_unixthread(uint64_t sp, uint64_t pc); /* ms_abi: rcx=sp, rdx=pc */
 asm(".globl jump_unixthread\njump_unixthread:\n mov %rcx, %rsp\n xor %eax, %eax\n xor %ebx, %ebx\n xor %ebp, %ebp\n jmp *%rdx\n");
 
+#endif
 static DWORD WINAPI guest_main(void *p) {
     Startup &s = *(Startup *)p;
     struct gthread *t = enter_gthread(alloc_gthread());
@@ -1091,12 +1367,15 @@ static DWORD WINAPI guest_main(void *p) {
     Image &im = *s.main;
     uint64_t args4[4] = {(uint64_t)s.argc, (uint64_t)argv, (uint64_t)envp, (uint64_t)apple};
     if (im.arm) {
+#ifndef SCION_WINDOWS_ARM64_NATIVE
         uint8_t *stk = (uint8_t *)low_alloc(8 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         t->stack_top = (uint64_t)(stk + (8 << 20)); t->stack_size = 8 << 20;
+#endif
         if (im.unixthread) die("LC_UNIXTHREAD is not supported for arm64 yet");
         init_all(&im, args4);
         hc_exit((A)run_arm64(im.entry, args4, 4, t->stack_top, t), 0, 0, 0, 0, 0);
     }
+#ifndef SCION_WINDOWS_ARM64_NATIVE
     init_all(&im, args4);
     if (im.unixthread) {
         uint64_t *sp = (uint64_t *)alloca(frame.size() * 8 + 64);
@@ -1106,6 +1385,7 @@ static DWORD WINAPI guest_main(void *p) {
     }
     int rc = ((SYSV int (*)(int, char **, char **, char **))im.entry)(s.argc, argv, envp, apple);
     hc_exit(rc, 0, 0, 0, 0, 0);
+#endif
     return 0;
 }
 
@@ -1123,8 +1403,10 @@ static void publish_image(Image *im) {
 static void prepare_image(Image *im) {
     link_image(*im);
     setup_tlv(*im);
+#ifndef SCION_WINDOWS_ARM64_NATIVE
     int patched = patch_gs_tsd(*im, g_tls_go);
     if (patched) TRACE("%s: gs:TSD patches -> TlsSlots[%lu]: %d\n", im->path.c_str(), g_tls_go, patched);
+#endif
     publish_image(im);
     release_image_file(*im);
 }
@@ -1208,6 +1490,13 @@ static std::string conv_arg(const std::string &a0) {
 }
 
 int wmain(int wargc, wchar_t **wargv) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    if (wargc == 2 && !wcscmp(wargv[1], L"--version")) {
+        puts("Scion Windows ARM64 prototype | native arm64 Mach-O | no CPU translator");
+        return 0;
+    }
+#endif
     if (wargc < 2) {
         fprintf(stderr, "usage: scion <macOS program | App.app> [args...]\n       scion install <App.app>      (Start menu entry, icon, \"Open with\")\n"
                         "       scion uninstall <App.app | bundle id>\n"
@@ -1250,17 +1539,30 @@ int wmain(int wargc, wchar_t **wargv) {
     std::string mainpath = from_unix(narrow(wargv[1]));
     { std::string exe = mw_bundle_executable(mainpath); if (!exe.empty()) mainpath = exe; } /* App.app: its Contents/MacOS executable */
     g_lib_dir = exe_dir() + "\\lib";
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    native_platform::load_bundle_links(mainpath);
+#endif
     Image *main = load_all(mainpath);
     if (!main) die("not a valid 64-bit Mach-O executable");
     g_guest_arm = main->arm;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (!g_guest_arm) die("this native build requires an ARM64 Mach-O");
+    native_platform::install();
+    TRACE("native Windows ARM64 host, direct Mach-O execution\n");
+#endif
 
     /* hostcall table inside the guest libSystem */
     uint64_t *table = (uint64_t *)g_libsys->syms["_scion_hc"];
     if (!table) die("libSystem lacks _scion_hc");
     if (main->arm) {
         arm64_init(mainpath);
+#ifndef SCION_WINDOWS_ARM64_NATIVE
         for (int i = 0; i < HC_COUNT; i++) table[i] = (uint64_t)(g_arm_thunks + 2 * i);
         g_missing_stub = (uint64_t)(g_arm_thunks + 2 * HC_exit); /* exit(x0) */
+#else
+        for (int i = 0; i < HC_COUNT; i++) table[i] = (uint64_t)g_hc[i];
+        g_missing_stub = native_missing_import("<unknown>");
+#endif
     } else {
         for (int i = 0; i < HC_COUNT; i++) table[i] = (uint64_t)g_hc[i];
         g_missing_stub = g_libsys->syms["_dyld_stub_binder"];
@@ -1290,12 +1592,17 @@ int wmain(int wargc, wchar_t **wargv) {
     FreeEnvironmentStringsW(env);
     s.apple.push_back("executable_path=" + s.argv[0]);
     HANDLE h = CreateThread(nullptr, 8 << 20, guest_main, &s, 0, nullptr); /* 8 MB committed main stack */
+    if (!h) die("could not create the guest main thread");
     /* SCION_THREAD_DUMP=<s>: every <s> seconds, where each guest thread is (pc, lr and its frame chain, by image and
      * nearest exported symbol), with its slow memory accesses and JIT compilation per second: for programs that hang
      * or crawl. x86_64 guests: the main thread, once. */
     if (const char *t = getenv("SCION_THREAD_DUMP")) {
-        static HANDLE main_thread; static DWORD every; main_thread = h; every = (DWORD)atoi(t); if (!every) every = 30;
+#ifndef SCION_WINDOWS_ARM64_NATIVE
+        static HANDLE main_thread; main_thread = h;
+#endif
+        static DWORD every; every = (DWORD)atoi(t); if (!every) every = 30;
         CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+#ifndef SCION_WINDOWS_ARM64_NATIVE
             if (!g_guest_arm) {
                 Sleep(every * 1000);
                 SuspendThread(main_thread);
@@ -1304,6 +1611,7 @@ int wmain(int wargc, wchar_t **wargv) {
                 ResumeThread(main_thread);
                 return 0;
             }
+#endif
             std::vector<uint64_t> before, before_code;
             for (int round = 1;; round++) {
                 Sleep(every * 1000);

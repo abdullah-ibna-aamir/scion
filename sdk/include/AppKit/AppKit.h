@@ -416,6 +416,7 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification, NSViewB
 @property(class, readonly) NSScreen *mainScreen, *deepestScreen;
 @property(class, readonly) NSArray<NSScreen *> *screens;
 @property(class, readonly) BOOL screensHaveSeparateSpaces;
+@property(readonly, retain) NSColorSpace *colorSpace;
 @property(readonly) NSRect frame, visibleFrame;
 @property(readonly) CGFloat backingScaleFactor;
 @property(readonly, copy) NSDictionary *deviceDescription;

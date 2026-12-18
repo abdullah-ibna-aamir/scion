@@ -1,0 +1,58 @@
+# Windows ARM64 smoke tests
+
+Use PowerShell 7 on a Windows ARM64 PC. Set `LLVM_MINGW` to the root of an
+extracted LLVM-MinGW distribution with Clang and LLD. Run from the repo root.
+The default host is `bin\win-arm64\scion.exe` with its guest libraries in
+`bin\win-arm64\lib`. Pass `-Scion` to select a different host.
+
+The dictionary and undo manager regressions require Foundation built from
+this checkout. If starting from stock Scion 0.4.1 libraries, prepare a
+disposable test host and update its Foundation library first.
+
+```powershell
+.\scripts\build-foundation-arm64.ps1
+Copy-Item .\out\foundation-arm64\Foundation.dylib .\bin\win-arm64\lib\Foundation.dylib -Force
+```
+
+```powershell
+# 14 command-line tests
+.\tests\windows-arm64\run.ps1 -NoGui
+
+# Add a private directory and bidirectional AF_UNIX socket test
+.\tests\windows-arm64\run.ps1 -NoGui -LocalSocket
+
+# Also verify process-lock symlinks on machines that allow creating them
+.\tests\windows-arm64\run.ps1 -NoGui -LocalSocket -Symlinks
+
+# Add Mach memory and port tests with the current libScionPorts.dylib
+.\tests\windows-arm64\run.ps1 -NoGui -LocalSocket -Symlinks -MachMemory
+
+# Check 16 KiB pages, partial unmaps, protection, file and Mach mappings
+.\tests\windows-arm64\run.ps1 -NoGui -Pages
+
+# Full headless suite against a packaged host
+.\tests\windows-arm64\run.ps1 -Scion '.\package\scion.exe' -NoGui -LocalSocket -Symlinks -MachMemory -Pages -Supplements
+
+# Also check Auto Layout and AppKit drawing
+.\tests\windows-arm64\run.ps1
+
+# Optionally launch a trusted extracted Hex Fiend app with a 256-byte sample
+.\tests\windows-arm64\run.ps1 -HexFiend '.\local\Hex Fiend.app'
+```
+
+The runner cross-compiles the fixtures from source and checks the Windows
+host and compiled Mach-O architectures, native execution trace, expected
+output and exit code. Exit codes 37 and 42 are intentional in some cases.
+The optional Hex Fiend check uses Scion's GUI test mode to verify a visible
+window and one open sample document. Editing and saving require separate
+interactive testing. Scion runs guest code with your Windows permissions.
+
+Each run writes `results.json`, stdout, stderr and compiled fixtures in a
+new subdirectory of `out\tests-win-arm64`. Use `-OutDir` to change the
+parent directory and `-TimeoutSec` to adjust the default 30 seconds per case.
+
+`-Supplements` adds six fixtures for Mach ports, run loops, CFMachPort,
+Core Foundation, malloc zones and bundle paths. It uses the libraries in
+the selected host's lib directory directly. The compiled fixtures and
+logs live in the run's `supplements` subdirectory and their results appear
+in the same JSON report as the other tests.

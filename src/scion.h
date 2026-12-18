@@ -3,6 +3,9 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_M_ARM64EC)
+#define SCION_WINDOWS_ARM64_NATIVE 1
+#endif
 #define HCABI   /* host calls: the guest calls them with the Microsoft x64 convention, Windows' own */
 #else
 #include <stdint.h>
@@ -129,7 +132,14 @@ extern std::vector<std::string> g_missing;
 extern std::set<std::string> g_missing_weak;
 
 /* ---- arm64 guests (arm64.cpp) ---- */
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+void arm64_prepare_image(Image &im);
+bool arm64_exception(PEXCEPTION_POINTERS ep);
+uint64_t native_missing_import(const char *name);
+bool native_unavailable_class(uint64_t addr);
+#else
 extern uint32_t *g_arm_thunks;
+#endif
 void arm64_init(const std::string &main_path);
 void arm64_exit(void); /* process exit */
 uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, struct gthread *t);

@@ -1,5 +1,12 @@
 /* Foundation (ARC, literals, subscripting, blocks, NSLog, files, threads). Prints "FOUNDATION OK". */
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+/* The small SDK does not yet declare these CoreFoundation entry points. */
+extern const unsigned char kCFTypeDictionaryKeyCallBacks[], kCFTypeDictionaryValueCallBacks[];
+extern const unsigned char kCFCopyStringDictionaryKeyCallBacks[];
+CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef, CFIndex, const void *, const void *);
+void CFDictionarySetValue(CFMutableDictionaryRef, const void *, const void *);
+const void *CFDictionaryGetValue(CFDictionaryRef, const void *);
 int printf(const char *, ...);
 static int fails;
 #define CHECK(...) do { if (__VA_ARGS__) printf("ok   %s\n", #__VA_ARGS__); else { printf("FAIL %s (line %d)\n", #__VA_ARGS__, __LINE__); fails++; } } while (0)
@@ -35,6 +42,22 @@ int main(int argc, char **argv) {
         CHECK([@"42" intValue] == 42 && [@"2.5" doubleValue] == 2.5);
 
         /* collections with literals */
+        /* CFType dictionary keys need not implement NSCopying. Copy-string
+         * dictionaries and normal NSMutableDictionary must still copy keys. */
+        Vec *key = [Vec new];
+        CFMutableDictionaryRef refs = CFDictionaryCreateMutable(NULL, 0, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(refs, (__bridge const void *)key, (__bridge const void *)s);
+        CHECK(CFDictionaryGetValue(refs, (__bridge const void *)key) == (__bridge const void *)s);
+        CFRelease(refs);
+        NSMutableString *keyString = [NSMutableString stringWithString:@"initial"];
+        NSMutableDictionary *objDict = [NSMutableDictionary dictionary];
+        [objDict setObject:s forKey:keyString];
+        CFMutableDictionaryRef strings = CFDictionaryCreateMutable(NULL, 0, kCFCopyStringDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(strings, (__bridge const void *)keyString, (__bridge const void *)s);
+        [keyString appendString:@" changed"];
+        CHECK(objDict[@"initial"] == s);
+        CHECK(CFDictionaryGetValue(strings, (__bridge const void *)@"initial") == (__bridge const void *)s);
+        CFRelease(strings);
         NSArray *a = @[@3, @1, @2];
         NSArray *ord = [a sortedArrayUsingSelector:@selector(compare:)];
         CHECK([ord isEqualToArray:@[@1, @2, @3]]);

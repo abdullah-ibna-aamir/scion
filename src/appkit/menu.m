@@ -12,6 +12,38 @@ static BOOL mw_popup(NSMenu *m, NSWindow *w, NSPoint p);
 static NSMutableArray *g_flat;   /* items sent to the host; id = index + 1 */
 void mw_menu_mark_dirty(void) { g_dirty = YES; }
 
+/* Services menu entries are local descriptors. The host has no Launch
+ * Services registry. Keep represented objects and action targets on items
+ * so callers can filter and update the menu using their normal delegates. */
+@interface _NSServiceEntry : NSObject
+@property(copy) NSString *bundleIdentifier, *title;
+@property(retain) id target;
+@property(assign) SEL action;
+@end
+@implementation _NSServiceEntry
+- (void)dealloc {
+    [_bundleIdentifier release]; [_title release]; [_target release];
+    [super dealloc];
+}
+@end
+@interface _NSServicesMenuUpdater : NSObject
+@end
+@implementation _NSServicesMenuUpdater
+- (void)populateMenu:(NSMenu *)menu withServiceEntries:(NSArray *)entries forDisplay:(BOOL)display {
+    [menu removeAllItems];
+    for (id obj in entries) {
+        if (![obj isKindOfClass:[_NSServiceEntry class]]) continue;
+        _NSServiceEntry *entry = obj;
+        if (![entry.title length]) continue;
+        NSMenuItem *item = [menu addItemWithTitle:entry.title action:entry.action keyEquivalent:@""];
+        item.target = entry.target;
+        item.representedObject = entry;
+        item.enabled = entry.action != NULL;
+    }
+    if (display) mw_menu_mark_dirty();
+}
+@end
+
 /* ======================================================================= NSMenuItem */
 @interface NSMenuItem () { @public NSMenu *_owner; BOOL _sep; } @end
 @interface NSMenu () - (void)_mwSetSuper:(NSMenu *)m; @end

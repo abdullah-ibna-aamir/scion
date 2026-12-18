@@ -11,6 +11,10 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include <afunix.h>
+#include <iphlpapi.h>
+#endif
 typedef SOCKET Sock;
 #define BAD_SOCK INVALID_SOCKET
 #define sock_errno() WSAGetLastError()
@@ -84,7 +88,23 @@ static A sa_in(const uint8_t *d, uint32_t len, sockaddr_storage &h, socklen_t &h
         hl = sizeof *s;
         return 0;
     }
-#ifndef _WIN32
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    case 1: {
+        // AF_UNIX on Windows uses an ordinary Windows file path in UTF-8.
+        // Use the same path translation as stat/unlink and reject truncation.
+        auto *s = reinterpret_cast<sockaddr_un *>(&h);
+        size_t n = strnlen((const char *)d + 2, len - 2);
+        if (!n || n > 104) return -D_EINVAL;
+        std::string path((const char *)d + 2,n);
+        auto native = darwin_to_win(path.c_str(),-1);
+        int bytes = WideCharToMultiByte(CP_UTF8,0,native.c_str(),-1,s->sun_path,sizeof s->sun_path,nullptr,nullptr);
+        if (!bytes) return -D_ENAMETOOLONG;
+        s->sun_family = AF_UNIX;
+        hl = sizeof *s;
+        TRACE("local socket: %s\n",path.c_str());
+        return 0;
+    }
+#elif !defined(_WIN32)
     case 1: {
         sockaddr_un *s = (sockaddr_un *)&h; s->sun_family = AF_UNIX;
         size_t n = strnlen((const char *)d + 2, len - 2);
@@ -96,6 +116,36 @@ static A sa_in(const uint8_t *d, uint32_t len, sockaddr_storage &h, socklen_t &h
     }
     return -47;   /* EAFNOSUPPORT (ponytail: AF_UNIX on Windows) */
 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+// Consult the routing table only. A route is not a guarantee that a
+// particular server is online. No DNS lookup or connectivity probe is sent.
+int scion_route_reachable(const uint8_t *address) {
+    if (!address || (address[1] != 2 && address[1] != 30)) return -1;
+    sockaddr_storage sa{};
+    socklen_t len;
+    if (sa_in(address,address[0],sa,len)) return -1;
+    bool unspecified = sa.ss_family == AF_INET
+        ? ((sockaddr_in *)&sa)->sin_addr.s_addr == INADDR_ANY
+        : IN6_IS_ADDR_UNSPECIFIED(&((sockaddr_in6 *)&sa)->sin6_addr);
+    if (!unspecified) {
+        DWORD index = 0;
+        DWORD r = GetBestInterfaceEx((sockaddr *)&sa,&index);
+        return r == NO_ERROR ? 1 : r == ERROR_NOT_FOUND || r == ERROR_NETWORK_UNREACHABLE ? 0 : -1;
+    }
+    MIB_IPFORWARD_TABLE2 *table = nullptr;
+    if (GetIpForwardTable2(sa.ss_family,&table) != NO_ERROR) return -1;
+    int found = 0;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        auto &row = table->Table[i];
+        if (row.DestinationPrefix.PrefixLength || row.Loopback || !row.ValidLifetime) continue;
+        MIB_IF_ROW2 adapter{};
+        adapter.InterfaceLuid = row.InterfaceLuid;
+        if (!GetIfEntry2(&adapter) && adapter.OperStatus == IfOperStatusUp) { found = 1; break; }
+    }
+    FreeMibTable(table);
+    return found;
+}
+#endif
 /* the host's sockaddr -> Darwin's, at most *len bytes of it; *len becomes its full length */
 static void sa_out(const sockaddr *h, socklen_t hl, uint8_t *d, uint32_t *len) {
     uint8_t t[128] = {0}; uint32_t n = 0;
@@ -106,11 +156,17 @@ static void sa_out(const sockaddr *h, socklen_t hl, uint8_t *d, uint32_t *len) {
         const sockaddr_in6 *s = (const sockaddr_in6 *)h; n = 28; t[0] = 28; t[1] = 30;
         memcpy(t + 2, &s->sin6_port, 2); memcpy(t + 4, &s->sin6_flowinfo, 4); memcpy(t + 8, &s->sin6_addr, 16);
         memcpy(t + 24, &s->sin6_scope_id, 4);
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(SCION_WINDOWS_ARM64_NATIVE)
     } else if (h->sa_family == AF_UNIX) {
         const sockaddr_un *s = (const sockaddr_un *)h;
         size_t p = hl > offsetof(sockaddr_un, sun_path) ? strnlen(s->sun_path, hl - offsetof(sockaddr_un, sun_path)) : 0;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        std::string path = win_to_darwin(std::string(s->sun_path, std::min(p,sizeof s->sun_path)));
+        p = std::min<size_t>(path.size(),103);
+        n = (uint32_t)(p + 3); t[0] = (uint8_t)n; t[1] = 1; memcpy(t + 2,path.data(),p);
+#else
         n = (uint32_t)std::min<size_t>(2 + p + 1, 106); t[0] = (uint8_t)n; t[1] = 1; memcpy(t + 2, s->sun_path, std::min<size_t>(p, 103));
+#endif
 #endif
     } else { n = 2; t[1] = 0; }
     if (d && len) memcpy(d, t, std::min(*len, n));
@@ -462,6 +518,9 @@ static A do_poll(A fdsp, A n, A timeout) {
 /* ======================================================================= kqueue */
 struct Reg { uint64_t udata = 0; uint16_t flags = 0; bool enabled = true, armed = true, eof = false; };
 struct Kq {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    uint64_t generation = 0;
+#endif
     std::mutex mu;
     std::map<std::pair<int, int>, Reg> regs;   /* (fd, filter) */
     uint64_t user_ident = 0, user_udata = 0; uint16_t user_flags = 0; bool user_on = false, user_fired = false;
@@ -475,6 +534,12 @@ struct Kq {
 static std::mutex g_kqmu;
 static std::unordered_map<int, std::shared_ptr<Kq>> g_kqs;   /* by descriptor */
 static std::shared_ptr<Kq> kq_of(A fd) { std::lock_guard<std::mutex> l(g_kqmu); auto it = g_kqs.find((int)fd); return it == g_kqs.end() ? nullptr : it->second; }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+uint64_t scion_kqueue_generation(int fd) {
+    auto queue = kq_of(fd);
+    return queue ? queue->generation : 0;
+}
+#endif
 
 #ifdef _WIN32
 /* an edge-triggered registration that was reported comes back once the guest has emptied (or filled) the socket */
@@ -510,7 +575,12 @@ HCABI A hc_kqueue(A, A, A, A, A, A) {
     epoll_ctl(k->ep, EPOLL_CTL_ADD, k->evfd, &e);
     int fd = k->ep;
 #endif
-    std::lock_guard<std::mutex> l(g_kqmu); g_kqs[fd] = k;
+    std::lock_guard<std::mutex> l(g_kqmu);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    static uint64_t next_generation;
+    k->generation = ++next_generation;
+#endif
+    g_kqs[fd] = k;
     return fd;
 }
 
@@ -775,7 +845,7 @@ HCABI A hc_net(A op, A a, A b, A c, A d, A e) {
     case NET_SOCKET: {
         int dom = dom_in((int)a);
         if (dom < 0 || dom == AF_UNSPEC) return -47;   /* EAFNOSUPPORT: AF_ROUTE, AF_SYSTEM, ... */
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SCION_WINDOWS_ARM64_NATIVE)
         if (dom == AF_UNIX) return -47;
 #endif
         Sock s = socket(dom, (int)b, (int)c);

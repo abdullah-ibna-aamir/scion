@@ -2,6 +2,7 @@
  * A view whose layer is a CAMetalLayer presents into its window through Metal; the other views are drawn by the compositor
  * (draw.m) once per event-loop pass after something asked for display, and shown by the host or over the Metal image. */
 #import "internal.h"
+#include <stdlib.h>
 #include <string.h>
 
 static NSMutableArray *g_windows;
@@ -325,6 +326,7 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (void)resignMainWindow { [self _mwPost:NSWindowDidResignMainNotification]; }
 - (void)close {
     if (_closed) return;
+    BOOL wasVisible = _isVisible;
     [self retain];
     [self _mwPost:NSWindowWillCloseNotification];
     _closed = YES; _isVisible = NO;
@@ -340,6 +342,22 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     id d = [NSApp delegate];
     if (!any && [d respondsToSelector:@selector(applicationShouldTerminateAfterLastWindowClosed:)] && [d applicationShouldTerminateAfterLastWindowClosed:NSApp])
         [NSApp performSelector:@selector(terminate:) withObject:nil afterDelay:0];
+    else if (!any && wasVisible) {
+        /* Desktop launchers can opt into quitting after the last window.
+         * Document controllers can close a window recursively, or open its
+         * replacement. Wait until their notifications have finished first. */
+        static BOOL pending;
+        const char *opt = getenv("SCION_QUIT_ON_LAST_WINDOW");
+        if (!pending && opt && !strcmp(opt, "1")) {
+            pending = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                pending = NO;
+                for (NSWindow *w in g_windows) if (w.isVisible) return;
+                if (![[mw_document_controller_if_any() documents] count])
+                    [NSApp terminate:nil];
+            });
+        }
+    }
 }
 - (void)performClose:(id)s {
     if ([(id)_delegate respondsToSelector:@selector(windowShouldClose:)] && ![_delegate windowShouldClose:self]) return;

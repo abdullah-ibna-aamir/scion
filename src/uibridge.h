@@ -117,6 +117,7 @@ enum {
     UI_EV_QUIT,             /* system shutdown / logoff */
     UI_EV_STATUS,           /* a = status item id, button (0 left, 1 right; its UI_STATUS_MENU: 2 about to open (answer
                                with UI_STATUS_MENU), 3 item b chosen, 4 closed); x, y, dx, dy = the icon's rect, screen pixels */
+    UI_EV_SCREEN_CHANGE,     /* Windows display topology changed */
 };
 
 /* NSEventModifierFlags */

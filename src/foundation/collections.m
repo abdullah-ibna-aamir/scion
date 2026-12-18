@@ -289,13 +289,16 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
 - (NSString *)description { return [self descriptionWithIndent:0]; }
 @end
 
-@implementation NSMutableDictionary
+@implementation NSMutableDictionary { BOOL _mwRetainKeys; }
+/* CF-created dictionaries can retain arbitrary object keys. Foundation's
+ * ordinary NSMutableDictionary still requires NSCopying and copies its keys. */
+- (void)_mwUseRetainedKeys { _mwRetainKeys = YES; }
 + (instancetype)dictionaryWithCapacity:(NSUInteger)n { return [[[self alloc] init] autorelease]; }
 - (instancetype)initWithCapacity:(NSUInteger)n { return [self init]; }
 - (void)setObject:(id)o forKey:(id)k {
     if (!k) mw_raise("NSInvalidArgumentException", "*** -[NSMutableDictionary setObject:forKey:]: key cannot be nil");
     if (!o) mw_raise("NSInvalidArgumentException", "*** -[NSMutableDictionary setObject:forKey:]: object cannot be nil");
-    hput(&_t, [k copyWithZone:0], [o retain]); _mut++;
+    hput(&_t, _mwRetainKeys ? [k retain] : [k copyWithZone:0], [o retain]); _mut++;
 }
 - (void)setObject:(id)o forKeyedSubscript:(id)k { if (o) [self setObject:o forKey:k]; else [self removeObjectForKey:k]; }
 - (void)setValue:(id)v forKey:(NSString *)k { [self setObject:v forKeyedSubscript:k]; }

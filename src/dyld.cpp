@@ -1,5 +1,8 @@
 /* dyld.cpp — dyld-lite: maps Mach-O images, rebases, binds, exports, TLV, initializers. */
 #include "scion.h"
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include "arm64_platform.h"
+#endif
 
 #include "readers.h"
 
@@ -52,6 +55,16 @@ Image *map_image(const std::string &path, uint32_t want) {
     size_t off = 0;
     if (!scion_macho_slice(im->file, im->file_size, want, &off, &n)) { delete im; return nullptr; }
     im->mh = (uint8_t *)im->file + off;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    const mh64 &header = *(const mh64 *)im->mh;
+    if (n < sizeof(mh64) || header.magic != 0xfeedfacf || header.cputype != CPU_ARM64 ||
+        (header.cpusub & 0x00ffffffu) == 2 /* CPU_SUBTYPE_ARM64E */) {
+        g_load_err = "native Windows ARM64 needs an arm64 Mach-O slice (arm64e unsupported)";
+        host_unmap_file(im->file, im->file_size);
+        delete im;
+        return nullptr;
+    }
+#endif
     ScionMachoLayout lay;
     if (const char *err = scion_macho_commands(im->mh, n, im, on_command, &lay)) { g_load_err = err; delete im; return nullptr; }
     uint64_t lo = lay.lo, hi = lay.hi;
@@ -115,12 +128,28 @@ static uint64_t resolve(Image &im, int ord, const char *name, bool weak = false)
     for (Image *i : g_images) if (i != target) if (uint64_t v = find_export(i, name)) return v;
     if (weak) { g_missing_weak.insert(name); return 0; } /* weak import not provided: NULL, like dyld */
     g_missing.push_back(name);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    return native_missing_import(name);
+#else
     return g_missing_stub;
+#endif
 }
 
 static std::string dir_of(const std::string &p) { size_t k = p.find_last_of("\\/"); return k == std::string::npos ? "." : p.substr(0, k); }
 #ifdef _WIN32
-static bool file_exists(const std::string &p) { DWORD a = GetFileAttributesA(p.c_str()); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
+static bool file_exists(const std::string &p) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    auto path = native_platform::resolve_bundle_link(p);
+    std::wstring wide(path.size(),L'\0');
+    int n = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path.data(),(int)path.size(),wide.data(),(int)wide.size());
+    if (!n) return false;
+    wide.resize(n);
+    DWORD a = GetFileAttributesW(wide.c_str());
+#else
+    DWORD a = GetFileAttributesA(p.c_str());
+#endif
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
 #else
 static bool file_exists(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
 #endif
@@ -163,7 +192,12 @@ Image *find_image(const char *suffix) {
     for (Image *i : g_images) if (i->path.size() >= strlen(suffix) && !_stricmp(i->path.c_str() + i->path.size() - strlen(suffix), suffix)) return i;
     return nullptr;
 }
-static Image *load_rec(const std::string &path, uint32_t cpu) {
+static Image *load_rec(const std::string &requested, uint32_t cpu) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    auto path = native_platform::resolve_bundle_link(requested);
+#else
+    auto &path = requested;
+#endif
     for (Image *i : g_images) if (!_stricmp(i->path.c_str(), path.c_str())) return i;
     Image *im = map_image(path, cpu);
     if (!im) die((path + ": " + g_load_err).c_str());
@@ -178,11 +212,14 @@ static Image *load_rec(const std::string &path, uint32_t cpu) {
     }
     return im;
 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+static std::vector<Image *> foundation_extras;
+#endif
 Image *load_all(const std::string &main_path) {
     std::vector<uint8_t> probe;
     /* SCION_ARCH=arm64 (or x86_64) picks that slice of a universal program instead of the native x86_64 one */
     const char *arch = getenv("SCION_ARCH");
-#ifdef __aarch64__   /* an ARM host runs arm64 programs only (through dynarmic): the arm64 slice by default */
+#if defined(__aarch64__) || defined(SCION_WINDOWS_ARM64_NATIVE)
     Image *main = map_image(main_path, arch && !strcmp(arch, "x86_64") ? CPU_X86_64 : CPU_ARM64);
     if (!main) die((main_path + ": " + g_load_err + " (an ARM machine runs Apple Silicon programs, not Intel-only ones)").c_str());
     if (!main->arm) die("x86_64 programs need an x86_64 machine: this one runs arm64 (Apple Silicon) programs");
@@ -194,12 +231,56 @@ Image *load_all(const std::string &main_path) {
     uint32_t cpu = main->arm ? CPU_ARM64 : CPU_X86_64;
     g_libsys = load_rec(g_lib_dir + "/libSystem.B.dylib", cpu);
     if (!g_libsys) die("lib/libSystem.B.dylib is missing next to scion");
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    auto zone_path = g_lib_dir + "/libScionZones.dylib";
+    auto port_path = g_lib_dir + "/libScionPorts.dylib";
+    if (file_exists(port_path)) {
+        Image *ports = load_rec(port_path, cpu);
+        for (auto *symbol : {"_mach_port_allocate", "_mach_port_insert_right", "_mach_port_deallocate",
+                            "_mach_msg", "_mach_msg_send", "_mach_msg_destroy", "_mach_msg_overwrite", "_mach_msg_receive",
+                            "_semaphore_create", "_semaphore_destroy", "_semaphore_signal", "_semaphore_wait"}) {
+            if (!ports->syms.count(symbol)) die("incompatible libScionPorts");
+            g_libsys->syms[symbol] = ports->syms.at(symbol);
+        }
+    }
+    if (file_exists(zone_path)) {
+        Image *zones = load_rec(zone_path, cpu);
+        for (auto *symbol : {"_malloc_default_zone", "_malloc_zone_from_ptr", "_scion_zone_size", "_scion_zone_owner"}) {
+            if (!zones->syms.count(symbol)) die("incompatible libScionZones");
+            g_libsys->syms[symbol] = zones->syms.at(symbol);
+        }
+    }
+#endif
     for (size_t k = 0; k < main->dep_names.size(); k++) {
         std::string f = locate(main->dep_names[k], main);
         Image *d = f.empty() ? nullptr : load_rec(f, cpu);
         if (!d && !main->dep_weak[k]) d = g_libsys;
         main->deps.push_back(d);
     }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    // The constant literal @{} uses a global object in newer SDKs.
+    // Its layout is fixed by NSConstantDictionary in foundation/constlit.m.
+    if (Image *foundation = find_image("/Foundation.dylib")) {
+        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib"}) {
+            auto path = g_lib_dir + "/" + name;
+            if (!file_exists(path)) continue;
+            Image *extra = load_rec(path, cpu);
+            foundation_extras.push_back(extra);
+            // Prefer the guest CF implementations over the libSystem
+            // placeholders intended for Go command-line tools.
+            for (auto &[sym, value] : extra->syms) {
+                if (!sym.rfind("_CF", 0)) foundation->syms.try_emplace(sym, value);
+                if (!sym.rfind("_notify_", 0)) g_libsys->syms[sym] = value;
+            }
+        }
+        static uint64_t empty_dict[5]{};
+        auto cls = foundation->syms.find("_OBJC_CLASS_$_NSConstantDictionary");
+        if (cls != foundation->syms.end()) {
+            empty_dict[0] = cls->second;
+            foundation->syms.try_emplace("___NSDictionary0__struct", (uint64_t)empty_dict);
+        }
+    }
+#endif
     return main;
 }
 
@@ -221,6 +302,9 @@ void link_image(Image &im) {
     }
     l.ctx = &im; l.resolve = on_resolve;
     if (const char *err = scion_macho_link(&l)) die((im.path + ": " + err).c_str());
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    arm64_prepare_image(im);
+#endif
 }
 /* After linking only the load commands are still read (sections, TLV, initializers): __TEXT holds a copy of them, so
  * point there and let the file go (on Windows it is a heap copy of the whole file). */
@@ -297,7 +381,28 @@ static void init_rec(Image *im, uint64_t *args4, uint64_t objc_hook) {
     for (seg64 *s : im->segs) {
         if (!s->maxprot) continue;   /* not mapped */
         sect64 *sc = (sect64 *)(s + 1);
-        for (uint32_t i = 0; i < s->nsects; i++) if (!strncmp(sc[i].sectname, "__objc_imageinfo", 16)) has_objc = true;
+        for (uint32_t i = 0; i < s->nsects; i++) {
+            if (!strncmp(sc[i].sectname, "__objc_imageinfo", 16)) has_objc = true;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+            // A category cannot attach to an absent class. Mark only that
+            // category's target nil as for an unavailable weak-linked class.
+            // Direct class references continue to report unsupported imports.
+            if (!strncmp(sc[i].sectname, "__objc_catlist", 16) ||
+                !strncmp(sc[i].sectname, "__objc_catlist2", 16) ||
+                !strncmp(sc[i].sectname, "__objc_nlcatlist", 16)) {
+                auto cats = (uint64_t *)im->vm(sc[i].addr);
+                for (size_t j = 0; j < sc[i].size / 8; j++) {
+                    auto off = cats[j] - (uint64_t)im->base;
+                    if (im->size < 16 || off > im->size - 16 || off % 8) continue;
+                    auto &cls = ((uint64_t *)cats[j])[1];
+                    if (native_unavailable_class(cls)) {
+                        TRACE("skipping category for unavailable class in %s\n", im->path.c_str());
+                        cls = 0;
+                    }
+                }
+            }
+#endif
+        }
     }
     if (has_objc) TRACE("objc: registering %s (hook=%llx)\n", im->path.c_str(), (unsigned long long)objc_hook);
     if (has_objc && objc_hook) { uint64_t a[2] = {im->mh_rt(), (uint64_t)im->slide}; call_guest(objc_hook, a, 2); }
@@ -318,6 +423,9 @@ void init_all(Image *main, uint64_t *args4) {
     Image *objc = find_image("libobjc.A.dylib");
     g_objc_hook = objc ? find_export(objc, "__scion_objc_image") : 0;
     memcpy(g_args4, args4, sizeof g_args4);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    for (Image *extra : foundation_extras) init_rec(extra, g_args4, g_objc_hook);
+#endif
     init_rec(main, g_args4, g_objc_hook);
 }
 void init_image(Image *im) {

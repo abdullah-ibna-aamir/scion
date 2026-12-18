@@ -6,6 +6,9 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20%7C%20Linux%20aarch64-0078D6)
 ![macOS binaries](https://img.shields.io/badge/runs-x86__64%20%7C%20arm64%20Mach--O-555)
 
+> **Experimental Windows ARM64 branch**
+> This fork runs Apple Silicon Mach-O code directly on Windows ARM64. Hex Fiend 2.18.1 has opened, edited and saved a test file. ChatGPT for Mac is a startup test and does not yet have a working window. Use trusted apps and disposable test data. See [native execution and limits](docs/windows-arm64.md), [build and package](docs/packaging-windows-arm64.md) and [tests](tests/windows-arm64/README.md). The upstream release links below refer to the original project.
+
 **Run macOS apps on Windows and Linux.** Scion loads macOS programs (Mach-O, Intel and Apple Silicon) straight into a
 Windows or Linux process: no Mac, no virtual machine, no macOS install. Command-line tools, AppKit and SwiftUI apps, and Metal graphics
 work today, for a growing set of programs.
