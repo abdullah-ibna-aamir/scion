@@ -306,6 +306,13 @@ static void key_event(Win *w, WPARAM vk, LPARAM l, bool down) {
     if (vk == VK_PACKET) { if (made == TEXT_CHARS) push_text(w, text); return; }
     UINT scan = (l >> 16) & 0xFF;
     bool ext = (l >> 24) & 1;
+    // Some Windows input services send only a virtual key. Recover the
+    // physical key for the active layout when the scan code is absent.
+    if (!scan && vk != VK_PACKET) {
+        UINT mapped = MapVirtualKeyExW((UINT)vk, MAPVK_VK_TO_VSC_EX, GetKeyboardLayout(0));
+        scan = mapped & 0xff;
+        ext |= (mapped >> 8) == 0xe0;
+    }
     uint8_t code = mac_key(scan, ext);
     if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL) {
         MwEvent e = ev(w, UI_EV_FLAGS);
@@ -511,6 +518,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM l) {
         g_in_menu = false;
         if (g_menu_apply_later) { g_menu_apply_later = false; menu_apply(); }
         break;
+    case WM_DISPLAYCHANGE: push(ev(w, UI_EV_SCREEN_CHANGE)); break;
     case WM_QUERYENDSESSION: push(ev(w, UI_EV_QUIT)); return TRUE;
     }
     return DefWindowProcW(h, m, wp, l);

@@ -5,6 +5,8 @@ param(
     [string]$Llvm = $env:LLVM_MINGW,
     [string]$Scion = "$PSScriptRoot\..\..\bin\win-arm64\scion.exe",
     [string]$OutDir = "$PSScriptRoot\..\..\out\tests-win-arm64",
+    [string]$HexFiend,
+    [switch]$NoGui,
     [switch]$LocalSocket,
     [switch]$Symlinks,
     [switch]$MachMemory,
@@ -17,12 +19,19 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
     throw 'This test suite requires Windows ARM64.'
 }
 if (!$Llvm) { throw 'Set LLVM_MINGW or pass -Llvm pointing at your extracted LLVM-MinGW folder.' }
+if ($NoGui -and $HexFiend) { throw 'Omit -NoGui when testing Hex Fiend.' }
 $repo = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 $cc = (Resolve-Path -LiteralPath "$Llvm\bin\clang.exe").Path
 $ld = (Resolve-Path -LiteralPath "$Llvm\bin\ld.lld.exe").Path
 $hostPath = (Resolve-Path -LiteralPath $Scion).Path
 $lib = Join-Path (Split-Path -Parent $hostPath) 'lib'
 if (!(Test-Path -LiteralPath "$lib\libSystem.B.dylib")) { throw 'Missing the guest lib folder next to scion.exe.' }
+if ($HexFiend) {
+    $HexFiend = (Resolve-Path -LiteralPath $HexFiend).Path
+    if (!(Test-Path -LiteralPath "$HexFiend\Contents\MacOS\Hex Fiend" -PathType Leaf)) {
+        throw 'Pass -HexFiend the path to the extracted Hex Fiend.app folder.'
+    }
+}
 $pe = [IO.File]::ReadAllBytes($hostPath)
 $nt = [BitConverter]::ToInt32($pe,60)
 if ([BitConverter]::ToUInt32($pe,$nt) -ne 0x4550 -or [BitConverter]::ToUInt16($pe,$nt+4) -ne 0xaa64) {
@@ -176,6 +185,10 @@ New-Guest runtime "$repo\tests\objc\runtime.m" -Kind ObjC
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     New-Guest $name "$repo\tests\objc\$name.m"
 }
+if (!$NoGui) {
+    New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
+    New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
+}
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
 Invoke-GuestTest hello_chained 'HELLO ARM64 argc=2 result=42 fraction=1\.25' 37 -Parameters 'extra'
@@ -200,6 +213,14 @@ Invoke-GuestTest tlv 'dylib @rpath OK' 42
 Invoke-GuestTest runtime 'all OK'
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     Invoke-GuestTest $name ($name.ToUpperInvariant() + ' OK')
+}
+if (!$NoGui) {
+    Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
+    Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
+}
+if ($HexFiend) {
+    [IO.File]::WriteAllBytes("$run\sample.bin",[byte[]](0..255))
+    Invoke-GuestTest hexfiend 'APP OK: [1-9][0-9]* visible windows.*documents: 1, sample\.bin(?:;|\s|$)' -Program $HexFiend -Parameters "$run\sample.bin"
 }
 $cases | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath "$run\results.json" -Encoding utf8
 $failures = @($cases | Where-Object status -ne 'PASS')
