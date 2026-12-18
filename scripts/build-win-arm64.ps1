@@ -20,7 +20,7 @@ try {
     $headers = (Get-ChildItem src/*.h,src/*.inc,src/metal/mtlbridge.h | Sort-Object LastWriteTimeUtc -Descending)[0].LastWriteTimeUtc
     $objects = @()
     $jobs = @()
-    foreach ($name in 'host','dyld','arm64_native','arm64_platform','arm64_files','arm64_bundle_links','arm64_power','arm64_tls','arm64_captions','ui','install','net','http','proc') {
+    foreach ($name in 'host','dyld','arm64_native','arm64_platform','arm64_files','arm64_bundle_links','arm64_power','arm64_tls','arm64_captions','arm64_spelling','ui','install','net','http','proc') {
         $source = "src/$name.cpp"
         $out = "$obj/$name.o"
         $objects += $out

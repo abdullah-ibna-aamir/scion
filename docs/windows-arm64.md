@@ -24,6 +24,8 @@ The probe creates a fresh profile, restricts inherited environment variables, co
 
 The result separates the imports missing at load time from those actually reached during execution. A function name in the export table says nothing about specific behavior. An unresolved import might also remain unused. Test real workflows for every target.
 
+Use `-WindowReportSeconds 15` for a longer startup test. Zero disables the AppKit timer and leaves the external timeout in place. A process that returns zero with no visible windows fails the window check. The report records unrecognized Objective-C selectors and Mach errors separately from missing imports. Child exit diagnostics are best effort because abrupt termination can stop a child before it reports its status.
+
 ## Implementation notes
 
 * The native backend translates Darwin thread-local pointer reads to Windows TLS loads in mapped memory. Direct Darwin syscall instructions trap. The loader binds symbols, including Objective-C metadata, in memory. It never saves a patched app binary.
@@ -43,7 +45,11 @@ The result separates the imports missing at load time from those actually reache
 
 Hex Fiend is the first end-to-end test. Opening an existing file, selecting one byte, replacing it and saving were verified against the file on disk. Plugins, every menu action, large files and data recovery are untested.
 
-ChatGPT for macOS 26.1215.22330 is a diagnostic target. Its original launcher loads the Codex Framework, starts Chromium and Node, opens its resources, spawns Mac helpers and can display startup errors. A local initialization request to the original command-line helper succeeded over standard input and output. The main chat interface, account login, messaging and Mac-specific features are unverified. GPU and network helpers fail during sandbox startup. Darwin sandbox policy enforcement, Apple code identities and Keychain services are unavailable. Their APIs return errors. The package excludes ChatGPT and all of its helpers.
+ChatGPT for macOS 26.1215.22330 is a diagnostic target. Its original launcher loads the Codex Framework, starts Chromium and Node, opens its resources, spawns Mac helpers and can display startup errors. A local initialization request to the original command-line helper succeeded over standard input and output. A longer desktop probe reached Chromium's fatal GPU startup check after repeated helper failures. Graphics and network helpers reported failed sandbox initialization. A three-second run may exit with zero windows before this failure.
+
+The desktop app is unusable at this stage. Login, messaging and Mac-specific features have not been tested. Darwin sandbox policy enforcement, Apple code identities, protected Mach audit trailers and Keychain services are unavailable. The package excludes ChatGPT and all of its helpers.
+
+AppKit supports in-process accessibility references, a subset of per-thread layer transactions, bitmap selection and drawing, and named color spaces with limited SDR conversion. The graphics helpers cannot supply a remote compositing surface. The spell checker uses the installed Windows spelling providers. User interface dictionaries, global keyboard monitoring, biometric prompts and an interactive correction popover are outside the tested feature set.
 
 For a trusted extracted copy, run the [local server check](../tests/windows-arm64/probe-app-server.ps1) independently of the desktop diagnostic. It starts a disposable profile, sends an initialization exchange, closes standard input and checks the exit status. It sends no chat messages.
 

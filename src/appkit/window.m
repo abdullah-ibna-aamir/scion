@@ -522,9 +522,46 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     [w orderOut:nil];
     if (h) h(r);
 }
-- (void)selectNextKeyView:(id)s { }
-- (void)selectPreviousKeyView:(id)s { }
-- (void)recalculateKeyViewLoop { }
+static char keyDirection;
+static void key_views(NSView *view, NSMutableArray *result) {
+    if (!view || [view isHidden]) return;
+    if (view.canBecomeKeyView) [result addObject:view];
+    for (NSView *child in view.subviews) key_views(child,result);
+}
+- (NSUInteger)keyViewSelectionDirection {
+    return [objc_getAssociatedObject(self,&keyDirection) unsignedIntegerValue];
+}
+- (void)_mwAdvanceKeyView:(id)current backwards:(BOOL)previous {
+    NSMutableArray *views = [NSMutableArray array];
+    key_views(self.contentView,views);
+    NSUInteger count = views.count;
+    if (!count) return;
+    NSUInteger idx = [views indexOfObjectIdenticalTo:current];
+    NSUInteger dest = [views indexOfObjectIdenticalTo:self.initialFirstResponder];
+    if (idx != NSNotFound) {
+        dest = (idx + (previous ? count-1 : 1)) % count;
+        if (previous) {
+            for (NSView *v in views) if (v.nextKeyView == current) {
+                dest = [views indexOfObjectIdenticalTo:v]; break;
+            }
+        } else {
+            NSUInteger next = [views indexOfObjectIdenticalTo:[current nextKeyView]];
+            if (next != NSNotFound) dest = next;
+        }
+    } else if (dest == NSNotFound) dest = previous ? count-1 : 0;
+    NSNumber *saved = [objc_getAssociatedObject(self,&keyDirection) retain];
+    objc_setAssociatedObject(self,&keyDirection,previous ? @2 : @1,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @try { [self makeFirstResponder:views[dest]]; }
+    @finally {
+        objc_setAssociatedObject(self,&keyDirection,saved,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [saved release];
+    }
+}
+- (void)selectNextKeyView:(id)s { [self _mwAdvanceKeyView:self.firstResponder backwards:NO]; }
+- (void)selectPreviousKeyView:(id)s { [self _mwAdvanceKeyView:self.firstResponder backwards:YES]; }
+- (void)selectKeyViewFollowingView:(NSView *)v { [self _mwAdvanceKeyView:v backwards:NO]; }
+- (void)selectKeyViewPrecedingView:(NSView *)v { [self _mwAdvanceKeyView:v backwards:YES]; }
+- (void)recalculateKeyViewLoop { /* The ordering is rebuilt at every traversal. */ }
 - (void)setDynamicDepthLimit:(BOOL)f { }
 - (void)registerForDraggedTypes:(NSArray *)t { }
 - (instancetype)animator { return self; }
