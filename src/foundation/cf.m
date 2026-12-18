@@ -9,6 +9,7 @@
 NSStringEncoding ns_encoding(CFStringEncoding e); /* swift.m */
 const CFAllocatorRef kCFAllocatorDefault = 0;
 const double kCFCoreFoundationVersionNumber = 1953.3; /* macOS 13-era */
+const CFStringRef _kCFBundleNumericVersionKey = CFSTR("CFBundleNumericVersion");
 const CFStringRef kCFBundleIdentifierKey = CFSTR("CFBundleIdentifier"), kCFBundleNameKey = CFSTR("CFBundleName"),
     kCFBundleVersionKey = CFSTR("CFBundleVersion"), kCFBundleExecutableKey = CFSTR("CFBundleExecutable"),
     kCFBundleInfoDictionaryVersionKey = CFSTR("CFBundleInfoDictionaryVersion"), kCFBundleDevelopmentRegionKey = CFSTR("CFBundleDevelopmentRegion");

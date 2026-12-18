@@ -7,12 +7,16 @@
 #include "fontnames.h"
 #include <set>
 #include <windowsx.h>
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include <commctrl.h>
+#endif
 #include <dwmapi.h>
 #include <xinput.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <shobjidl.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <wincodec.h>
 #include <algorithm>
 #include <atomic>
@@ -681,6 +685,33 @@ static std::string g_test_notify;   /* the last notification, "title\nbody" (UI_
 static std::string g_test_open;     /* the last UI_OPEN, "how target" (UI_TEST 7) */
 static bool g_test_open_dry;        /* tests: UI_OPEN only records */
 static char *dup_str(const std::string &s) { char *p = (char *)malloc(s.size() + 1); memcpy(p, s.c_str(), s.size() + 1); return p; }
+/* Query just a protocol or extension. Never accept paths, ProgIDs, shell
+ * verbs or a complete URL from a guest in place of the association token. */
+static A default_application(const char *token, A len, A file) {
+    if (!token || (file != 0 && file != 1) || len < 1 || len > (file ? 32 : 64)) return 0;
+    std::wstring key = file ? L"." : L"";
+    for (A i = 0; i < len; ++i) {
+        char c = token[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        bool letter = c >= 'a' && c <= 'z';
+        if (!letter && !file && !i) return 0;
+        if (!letter && !(c >= '0' && c <= '9') && (file || (c != '+' && c != '-' && c != '.'))) return 0;
+        key.push_back(c);
+    }
+    ASSOCF flags = ASSOCF_NOTRUNCATE | (file ? 0 : ASSOCF_IS_PROTOCOL);
+    DWORD size = 0;
+    if (AssocQueryStringW(flags, ASSOCSTR_EXECUTABLE, key.c_str(), nullptr, nullptr, &size) != S_FALSE ||
+        size < 4 || size > 32768) return 0;
+    std::vector<wchar_t> path(size);
+    if (AssocQueryStringW(flags, ASSOCSTR_EXECUTABLE, key.c_str(), nullptr, path.data(), &size) != S_OK) return 0;
+    if (!iswalpha(path[0]) || path[1] != ':' || path[2] != L'\\') return 0;
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return 0;
+    std::string utf8(n, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), -1, utf8.data(), n, nullptr, nullptr)) return 0;
+    utf8.pop_back();
+    return (A)dup_str(win_to_darwin(utf8));
+}
 static std::string item_path(IShellItem *it) {
     std::string r;
     PWSTR p = nullptr;
@@ -1311,6 +1342,7 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         { std::lock_guard<std::mutex> l(g_test_mu); g_test_notify = std::string(a ? (const char *)a : "") + "\n" + (b ? (const char *)b : ""); }
         return on_ui(UI_NOTIFY, a, b, c);
     }
+    case UI_DEFAULT_APP: return default_application((const char *)a, b, c);
     case UI_OPEN: {
         { std::lock_guard<std::mutex> l(g_test_mu); g_test_open = std::to_string((int)b) + " " + (a ? (const char *)a : ""); if (g_test_open_dry) return 1; }
         return on_ui(UI_OPEN, a, b);
@@ -1423,6 +1455,37 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         return mhz;
     }
     case UI_ALERT: {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        // AppKit passes a synchronous array of UTF-8 titles. Keep the
+        // strings alive throughout the modal call and preserve button order.
+        if (e && d > 0 && d <= 32) {
+            auto names = (const char *const *)e;
+            std::wstring title = wide(a ? (const char *)a : "");
+            std::wstring body = wide(b ? (const char *)b : "");
+            std::vector<std::wstring> labels(d);
+            std::vector<TASKDIALOG_BUTTON> buttons(d);
+            for (int i = 0; i < d; ++i) {
+                std::wstring raw = wide(names[i] ? names[i] : "");
+                for (wchar_t ch : raw) {
+                    if (ch == L'&') labels[i] += L'&';
+                    labels[i] += ch;
+                }
+                buttons[i] = {1000+i, labels[i].c_str()};
+            }
+            TASKDIALOGCONFIG dialog{};
+            dialog.cbSize = sizeof(dialog);
+            dialog.pszWindowTitle = title.c_str();
+            dialog.pszMainInstruction = title.c_str();
+            dialog.pszContent = body.c_str();
+            dialog.pszMainIcon = c == 2 ? TD_ERROR_ICON : c == 1 ? TD_WARNING_ICON : TD_INFORMATION_ICON;
+            dialog.pButtons = buttons.data();
+            dialog.cButtons = (UINT)d;
+            dialog.nDefaultButton = 1000;
+            int response = 0;
+            if (SUCCEEDED(TaskDialogIndirect(&dialog, &response, nullptr, nullptr)) &&
+                response >= 1000 && response < 1000+d) return response-1000;
+        }
+#endif
         UINT t = c == 2 ? MB_ICONERROR : c == 1 ? MB_ICONWARNING : MB_ICONINFORMATION;
         t |= d >= 3 ? MB_YESNOCANCEL : d == 2 ? MB_OKCANCEL : MB_OK;
         int r = MessageBoxW(nullptr, wide((const char *)b).c_str(), wide((const char *)a).c_str(), t | MB_TASKMODAL);

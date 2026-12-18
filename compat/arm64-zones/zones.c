@@ -158,6 +158,27 @@ static void *z_aligned(Zone *z, size_t alignment, size_t n) {
     return p;
 }
 static void *z_alloc(Zone *z, size_t n) { return z_aligned(z, 16, n); }
+#ifndef _WIN32
+// Normal libSystem allocations are 16-byte aligned. For stronger
+// alignment, retain the base in the same registry as malloc_zone_memalign.
+// free, realloc and malloc_size then operate on the correct block.
+extern int *__error(void);
+int scion_posix_memalign(void **out, size_t alignment, size_t n) {
+    if (!out || alignment < sizeof(void *) || (alignment & (alignment - 1))) return 22;
+    if (n > (size_t)PTRDIFF_MAX) return 12;
+    void *p = alignment <= 16 ? malloc(n ? n : 1) : z_aligned(&normal.zone, alignment, n);
+    if (!p) return 12;
+    *out = p;
+    return 0;
+}
+void *scion_aligned_alloc(size_t alignment, size_t n) {
+    void *p = NULL;
+    int err = scion_posix_memalign(&p,alignment,n);
+    if (err) *__error() = err;
+    return p;
+}
+void *scion_valloc(size_t n) { return scion_aligned_alloc(PAGE_SIZE_ARM64, n); }
+#endif
 static void *z_valloc(Zone *z, size_t n) { return z_aligned(z, PAGE_SIZE_ARM64, n); }
 static void *z_calloc(Zone *z, size_t count, size_t n) {
     if (count && n > SIZE_MAX/count) return NULL;

@@ -77,6 +77,33 @@ SEC_NAME(kSecPolicyAppleSSL);
 SEC_NAME(kSecPolicyOid);
 #undef SEC_NAME
 enum { sec_unavailable = -25291 };
+// Code identity and requirements rely on the Darwin code signing
+// service. Keys can be composed on Windows, but verification is unavailable.
+NSString *const kSecGuestAttributePid = @"pid", *const kSecGuestAttributeAudit = @"audit";
+NSString *const kSecGuestAttributeDynamicCode = @"dynamicCode";
+NSString *const kSecGuestAttributeDynamicCodeInfoPlist = @"dynamicCodeInfoPlist";
+NSString *const kSecCodeInfoCertificates = @"certificates", *const kSecCodeInfoMainExecutable = @"main-executable";
+NSString *const kSecCodeInfoPList = @"info-plist", *const kSecCodeInfoUnique = @"unique";
+int SecCodeCopyGuestWithAttributes(void *host,id attributes,unsigned flags,void **guest) {
+    (void)host; (void)attributes; (void)flags;
+    if (guest) *guest = NULL;
+    return sec_unavailable;
+}
+int SecCodeCopySelf(unsigned flags,void **code) {
+    return SecCodeCopyGuestWithAttributes(NULL,nil,flags,code);
+}
+int SecRequirementCreateWithString(id text,unsigned flags,void **requirement) {
+    (void)text; (void)flags;
+    if (requirement) *requirement = NULL;
+    return sec_unavailable;
+}
+int SecCodeCheckValidity(void *code,unsigned flags,void *requirement) {
+    (void)code; (void)flags; (void)requirement;
+    return sec_unavailable;
+}
+int SecStaticCodeCheckValidity(void *code,unsigned flags,void *requirement) {
+    return SecCodeCheckValidity(code,flags,requirement);
+}
 static void *missing_provider(NSError **error) {
     if (error) *error = [[NSError alloc] initWithDomain:@"NSOSStatusErrorDomain" code:sec_unavailable userInfo:nil];
     return NULL;
@@ -115,6 +142,13 @@ int SecTrustSettingsCopyTrustSettings(void *cert,unsigned domain,void **settings
 }
 void *SecPolicyCopyProperties(void *policy) { (void)policy; return NULL; }
 unsigned char CGPreflightScreenCaptureAccess(void) { return 0; }
+extern int scion_current_session(void) __attribute__((weak_import));
+id CGSessionCopyCurrentDictionary(void) {
+    int state = scion_current_session ? scion_current_session() : -1;
+    if (state < 0) return nil;
+    return [@{@"CGSSessionScreenIsLocked": @((BOOL)!!(state & 1)),
+              @"kCGSSessionOnConsoleKey": @((BOOL)!!(state & 2))} copy];
+}
 unsigned char CGRequestScreenCaptureAccess(void) { return 0; }
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);

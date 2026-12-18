@@ -9,6 +9,8 @@ uint32_t mach_task_self_ = 0x203;
 #else
 extern void *realloc(void *, size_t);
 extern size_t malloc_size(const void *);
+extern int posix_memalign(void **,size_t,size_t);
+extern void *aligned_alloc(size_t,size_t), *valloc(size_t);
 #endif
 #define CHECK(expr) do { if (!(expr)) { puts("FAIL " #expr); return __LINE__; } } while (0)
 
@@ -94,6 +96,24 @@ static int check_registered_zone(Zone *system) {
 }
 
 int main(void) {
+#ifndef _WIN32
+    void *aligned = (void *)1;
+    CHECK(posix_memalign(&aligned, 23, 128) == 22 && aligned == (void *)1);
+    for (size_t a = 32; a <= 65536; a *= 2) {
+        CHECK(!posix_memalign(&aligned, a, 97));
+        CHECK(aligned && !((uintptr_t)aligned & (a - 1)) && malloc_size(aligned) == 97);
+        ((unsigned char *)aligned)[96] = 0x6b;
+        aligned = realloc(aligned, 4096);
+        CHECK(aligned && ((unsigned char *)aligned)[96] == 0x6b);
+        free(aligned);
+        aligned = aligned_alloc(a, a);
+        CHECK(aligned && !((uintptr_t)aligned & (a - 1)));
+        free(aligned);
+    }
+    aligned = valloc(37);
+    CHECK(aligned && !((uintptr_t)aligned & 16383));
+    free(aligned);
+#endif
     Zone *system = malloc_default_zone();
     Zone *purge = malloc_default_purgeable_zone();
     uintptr_t *list = NULL;

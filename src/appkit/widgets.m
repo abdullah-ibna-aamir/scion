@@ -348,8 +348,11 @@ static BOOL is_text(NSString *t) { return [t isEqualToString:NSPasteboardTypeStr
 - (NSModalResponse)runModal {
     int style = _alertStyle == NSAlertStyleCritical ? 2 : _alertStyle == NSAlertStyleWarning ? 1 : 0;
     NSUInteger n = [_btns count] ? [_btns count] : 1;
-    /* ponytail: Windows button captions (OK / Yes, No, Cancel), not the app's titles */
-    int64_t r = ui(UI_ALERT, U([_messageText UTF8String]), U([_informativeText UTF8String]), (uint64_t)style, n > 3 ? 3 : n, 0);
+    const char *labels[32];
+    if (n > 32) n = 32;
+    for (NSUInteger i = 0; i < n; i++)
+        labels[i] = [_btns count] ? [[(NSButton *)_btns[i] title] UTF8String] : "OK";
+    int64_t r = ui(UI_ALERT, U([_messageText UTF8String]), U([_informativeText UTF8String]), (uint64_t)style, n, U(labels));
     return NSAlertFirstButtonReturn + r;
 }
 - (void)beginSheetModalForWindow:(NSWindow *)w completionHandler:(void (^)(NSModalResponse))h { NSModalResponse r = [self runModal]; if (h) h(r); }

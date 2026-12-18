@@ -253,6 +253,19 @@ Image *load_all(const std::string &main_path) {
     }
     if (file_exists(zone_path)) {
         Image *zones = load_rec(zone_path, cpu);
+        if (zones->syms.count("_scion_ioctl")) {
+            g_libsys->syms["_scion_original_ioctl"] = g_libsys->syms.at("_ioctl");
+            g_libsys->syms["_ioctl"] = zones->syms.at("_scion_ioctl");
+        }
+        if (zones->syms.count("_scion_fcntl")) {
+            g_libsys->syms["_scion_original_fcntl"] = g_libsys->syms.at("_fcntl");
+            g_libsys->syms["_fcntl"] = zones->syms.at("_scion_fcntl");
+            g_libsys->syms["_flock"] = zones->syms.at("_scion_flock");
+        }
+        for (auto name : {"_posix_memalign", "_aligned_alloc", "_valloc"}) {
+            auto replacement = zones->syms.find(std::string("_scion") + name);
+            if (replacement != zones->syms.end()) g_libsys->syms[name] = replacement->second;
+        }
         for (auto *symbol : {"_malloc_default_zone", "_malloc_zone_from_ptr", "_scion_zone_size", "_scion_zone_owner"}) {
             if (!zones->syms.count(symbol)) die("incompatible libScionZones");
             g_libsys->syms[symbol] = zones->syms.at(symbol);

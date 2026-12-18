@@ -11,6 +11,9 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include <winsock2.h>
+#endif
 #include <psapi.h>
 #include <tlhelp32.h>
 #else
@@ -117,19 +120,110 @@ static std::wstring on_path(const std::string &name) {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 // Only a Mach-O child re-enters our host to import descriptors above 2.
 // Regular files, pipes and character devices use duplicated Win32 handles.
-// No raw socket, directory search cursor or guest kqueue can cross this path.
-A host_spawn_copy(int, HANDLE &, unsigned &);
+// Local socketpairs use Winsock's child-specific transfer protocol.
+A host_spawn_copy(int, HANDLE &, unsigned &, std::shared_ptr<void> &);
+int scion_fd_cloexec(int, int);
 A host_spawn_open(const char *, int, HANDLE &, unsigned &);
 struct SpawnHandles {
     std::vector<HANDLE> handles;
     ~SpawnHandles() { for (HANDLE h : handles) CloseHandle(h); }
 };
+#include "arm64_spawn_ipc.inc"
 struct SpawnFile {
     HANDLE handle = nullptr;
+    std::shared_ptr<void> socket;
     unsigned flags = 0;
     A error = -D_EBADF;
     bool pass = false;
 };
+extern std::shared_ptr<void> net_spawn_import(WSAPROTOCOL_INFOW, unsigned, uintptr_t &);
+extern bool host_spawn_install_socket(unsigned, uintptr_t, const std::shared_ptr<void> &);
+extern void host_forwarded_stdio(const std::shared_ptr<void> &);
+
+// The mapping is granted read-only to a single suspended Mach-O child.
+// Unlike ordinary HANDLE duplication, the Winsock provider needs its PID.
+// Multiple guest descriptors may share one endpoint and one protocol info.
+struct SpawnSocketMap {
+    struct Entry {
+        unsigned fd, flags, source;
+        WSAPROTOCOL_INFOW protocol;
+    };
+    enum { limit = 256 };
+    uint32_t pid, count;
+    Entry entries[limit];
+};
+struct SpawnSocketTransfer {
+    std::vector<SOCKET> sockets;
+    SpawnSocketMap *view = nullptr;
+    ~SpawnSocketTransfer() { if (view) UnmapViewOfFile(view); }
+    bool prepare(const std::map<int,SpawnFile> &files, SpawnHandles &granted,
+                 std::vector<std::string> &env) {
+        for (const auto &[fd,file] : files) {
+            if (!file.pass || !file.socket) continue;
+            if (sockets.size() == SpawnSocketMap::limit) return false;
+            if (!view) {
+                HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,
+                                                     sizeof(SpawnSocketMap),nullptr);
+                if (!mapping) return false;
+                view = (SpawnSocketMap *)MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,sizeof(SpawnSocketMap));
+                HANDLE reader = nullptr;
+                bool ok = view && DuplicateHandle(GetCurrentProcess(),mapping,GetCurrentProcess(),&reader,
+                                                  FILE_MAP_READ,TRUE,0);
+                CloseHandle(mapping);
+                if (!ok) return false;
+                granted.handles.push_back(reader);
+                env.push_back("SCION_SPAWN_SOCKETS=v1:" + std::to_string((uintptr_t)reader));
+            }
+            auto &entry = view->entries[sockets.size()];
+            entry.fd = (unsigned)fd;
+            entry.flags = file.flags;
+            SOCKET s = (SOCKET)file.handle;
+            auto found = std::find(sockets.begin(),sockets.end(),s);
+            entry.source = (unsigned)(found - sockets.begin());
+            sockets.push_back(s);
+        }
+        return true;
+    }
+    bool fill(DWORD pid) {
+        for (unsigned i=0; i<sockets.size(); ++i) {
+            auto &entry = view->entries[i];
+            if (i == entry.source && WSADuplicateSocketW(sockets[i],pid,&entry.protocol)) {
+                TRACE("spawn WSADuplicateSocket failed: %d\n",WSAGetLastError());
+                return false;
+            }
+        }
+        view->pid = pid;
+        view->count = (uint32_t)sockets.size();
+        MemoryBarrier();
+        return true;
+    }
+};
+bool import_spawn_sockets(const char *text) {
+    if (strncmp(text,"v1:",3) || text[3] < '1' || text[3] > '9') return false;
+    char *end = nullptr;
+    HANDLE h = (HANDLE)(uintptr_t)strtoull(text+3,&end,10);
+    DWORD flags;
+    if (*end || !h || h == INVALID_HANDLE_VALUE || !GetHandleInformation(h,&flags) ||
+        !(flags & HANDLE_FLAG_INHERIT) || !SetHandleInformation(h,HANDLE_FLAG_INHERIT,0)) return false;
+    auto *view = (const SpawnSocketMap *)MapViewOfFile(h,FILE_MAP_READ,0,0,sizeof(SpawnSocketMap));
+    CloseHandle(h);
+    if (!view) return false;
+    // Copy once before validating. No guest code accesses this mapping.
+    auto table = std::make_unique<SpawnSocketMap>(*view);
+    UnmapViewOfFile(view);
+    if (table->pid != GetCurrentProcessId() || !table->count || table->count > SpawnSocketMap::limit) return false;
+    struct Endpoint { uintptr_t s; std::shared_ptr<void> owner; };
+    std::vector<Endpoint> endpoints(table->count);
+    for (unsigned i=0; i<table->count; ++i) {
+        const auto &entry = table->entries[i];
+        if (entry.source > i || entry.fd > 16383) return false;
+        auto &endpoint = endpoints[entry.source];
+        if (entry.source == i)
+            endpoint.owner = net_spawn_import(entry.protocol, entry.flags, endpoint.s);
+        if (!endpoint.owner || !host_spawn_install_socket(entry.fd, endpoint.s, endpoint.owner)) return false;
+    }
+    return true;
+}
 static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd,
                      std::vector<std::string> &env, bool macho) {
     if (s->nactions < 0 || (s->nactions && !s->actions)) return -D_EINVAL;
@@ -140,8 +234,8 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
         auto [it, fresh] = files.try_emplace(fd);
         SpawnFile &file = it->second;
         if (fresh) {
-            file.error = host_spawn_copy(fd, file.handle, file.flags);
-            if (!file.error) held.handles.push_back(file.handle);
+            file.error = host_spawn_copy(fd, file.handle, file.flags, file.socket);
+            if (!file.error && !file.socket) held.handles.push_back(file.handle);
         }
         return file;
     };
@@ -149,6 +243,7 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     // explicit destinations and addinherit_np actions are passed on.
     if (!s->close_others) {
         for (int fd = 0; fd < 3; ++fd) {
+            if (scion_fd_cloexec(fd,-1) == 1) continue;
             SpawnFile &file = source(fd);
             if (file.error && file.error != -D_EBADF) return file.error;
             file.pass = !file.error;
@@ -175,7 +270,10 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
             SpawnFile file;
             const char *path = GP<char>((A)a.path);
             // A relative path after addchdir must not open a parent's file.
-            if (!cwd.empty() && path && path[0] != '/') return -45;
+            if (!cwd.empty() && path && path[0] != '/') {
+                TRACE("spawn rejected relative open after chdir\n");
+                return -45;
+            }
             file.error = host_spawn_open(path, a.oflag, file.handle, file.flags);
             if (file.error) return file.error;
             held.handles.push_back(file.handle);
@@ -200,7 +298,11 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     std::string map = "SCION_SPAWN_FDS=v1;";
     for (const auto &[fd, file] : files) {
         if (!file.pass) continue;
-        if (fd > 2 && !macho) return -45; // ENOTSUP, no Darwin fd table in a PE program
+        if (!macho && (fd > 2 || file.socket)) {
+            TRACE("spawn rejected descriptor %d for native program\n",fd);
+            return -45;
+        }
+        if (file.socket) continue;
         HANDLE h = nullptr;
         if (!DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &h,
                              0, TRUE, DUPLICATE_SAME_ACCESS)) return werr();
@@ -212,7 +314,29 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
             if (map.size() >= 32767) return -D_EMFILE;
         }
     }
-    if (macho) env.push_back(map);
+    std::vector<spawn_ipc::Ptr> pending;
+    SpawnSocketTransfer transfer;
+    if (macho) {
+        // Guest stderr on a socket bypasses the host CRT. During an opted-in
+        // probe collect runtime errors from the child's CRT on the existing
+        // diagnostic stream, without adding it to the guest descriptor map.
+        auto err = files.find(2);
+        if (getenv("SCION_CHILD_DIAGNOSTICS") && err != files.end() &&
+            err->second.pass && err->second.socket) {
+            HANDLE copy = nullptr, host = GetStdHandle(STD_ERROR_HANDLE);
+            if (host && host != INVALID_HANDLE_VALUE && DuplicateHandle(GetCurrentProcess(),host,
+                    GetCurrentProcess(),&copy,0,TRUE,DUPLICATE_SAME_ACCESS)) {
+                si.StartupInfo.hStdError = copy;
+                granted.handles.push_back(copy);
+                if (std::none_of(env.begin(),env.end(),[](const auto &kv) {
+                        return !_strnicmp(kv.c_str(),"SCION_CHILD_DIAGNOSTICS=",24);
+                    })) env.push_back("SCION_CHILD_DIAGNOSTICS=1");
+            }
+        }
+        env.push_back(map);
+        if (!transfer.prepare(files,granted,env)) return -D_EMFILE;
+        if (!spawn_ipc::prepare(pending,granted,env)) return -D_EMFILE;
+    }
     std::stable_sort(env.begin(), env.end(), [](const auto &a, const auto &b) {
         return _stricmp(a.c_str(), b.c_str()) < 0;
     });
@@ -240,15 +364,29 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
     }
     PROCESS_INFORMATION pi{};
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
-                  (GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
+                  (GetConsoleWindow() ? 0 : CREATE_NO_WINDOW) | (transfer.view ? CREATE_SUSPENDED : 0);
     BOOL ok = CreateProcessW(app.empty() ? nullptr : app.c_str(), cmd.data(), nullptr, nullptr,
                              inherit, flags, block.data(), cwd.empty() ? nullptr : cwd.c_str(),
                              &si.StartupInfo, &pi);
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
     if (!ok) return werr(error);
+    if (transfer.view) {
+        // This is our own as-yet unstarted child. Never leave a suspended
+        // process behind or run it with a partial descriptor table.
+        if (!transfer.fill(pi.dwProcessId) || ResumeThread(pi.hThread) == (DWORD)-1) {
+            TerminateProcess(pi.hProcess,70);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return -D_EIO;
+        }
+        for (const auto &entry : files)
+            if (entry.second.pass && entry.second.socket) host_forwarded_stdio(entry.second.socket);
+        TRACE("spawn transferred %zu socketpair descriptors to Mach-O child\n",transfer.sockets.size());
+    }
     CloseHandle(pi.hThread);
     g_children[pi.dwProcessId] = pi.hProcess;
+    spawn_ipc::attach(pending,pi.hProcess);
     return pi.dwProcessId;
 }
 #endif
@@ -260,7 +398,8 @@ static A proc_spawn(dspawn *s) {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     // Only proc_spawn may populate this private startup channel.
     env.erase(std::remove_if(env.begin(), env.end(), [](const auto &kv) {
-        return !_strnicmp(kv.c_str(),"SCION_RAW_ARGS=",15) || !_strnicmp(kv.c_str(),"SCION_SPAWN_FDS=",16);
+        return !_strnicmp(kv.c_str(),"SCION_RAW_ARGS=",15) || !_strnicmp(kv.c_str(),"SCION_SPAWN_FDS=",16) ||
+               !_strnicmp(kv.c_str(),"SCION_SPAWN_IPC=",16) || !_strnicmp(kv.c_str(),"SCION_SPAWN_SOCKETS=",20);
     }), env.end());
 #endif
     std::wstring app, cmd, cwd;
@@ -379,6 +518,7 @@ static A proc_wait(A pid, A status, A options) {
     if (r >= WAIT_OBJECT_0 + hs.size()) return werr();
     DWORD code = 0, which = pids[r - WAIT_OBJECT_0];
     GetExitCodeProcess(hs[r - WAIT_OBJECT_0], &code);
+    TRACE("waitpid child %lu exited %#lx\n",which,code);
     {
         std::lock_guard<std::mutex> l(g_pmu);
         auto it = g_children.find(which);

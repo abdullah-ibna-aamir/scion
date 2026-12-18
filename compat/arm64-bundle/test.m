@@ -5,6 +5,11 @@ extern NSString *CFURLCopyFileSystemPath(NSURL *,long);
 extern NSString *CFURLCopyScheme(NSURL *);
 extern long CFStringCompare(NSString *,NSString *,unsigned long);
 extern int puts(const char *);
+extern NSDictionary *CGSessionCopyCurrentDictionary(void);
+extern int SecCodeCopyGuestWithAttributes(void *,id,unsigned,void **);
+extern int SecCodeCheckValidity(void *,unsigned,void *);
+extern int SecRequirementCreateWithString(id,unsigned,void **);
+extern unsigned char CGPreflightScreenCaptureAccess(void);
 #define CHECK(x) do { if (!(x)) { puts("FAIL " #x); return __LINE__; } } while(0)
 
 /* The freestanding build omits Darwin's system headers. Keep the public
@@ -121,6 +126,15 @@ cleanup:
 
 int main(void) {
     @autoreleasepool {
+        NSDictionary *session = CGSessionCopyCurrentDictionary();
+        if (session) {
+            CHECK(session[@"CGSSessionScreenIsLocked"] && session[@"kCGSSessionOnConsoleKey"]);
+            [session release];
+        }
+        void *code=(void *)1, *requirement=(void *)1;
+        CHECK(SecCodeCopyGuestWithAttributes(NULL,nil,0,&code) && !code);
+        CHECK(SecRequirementCreateWithString(@"example",0,&requirement) && !requirement);
+        CHECK(SecCodeCheckValidity(NULL,0,NULL) && !CGPreflightScreenCaptureAccess());
         CHECK(match_test() == 0);
         CHECK(scan_test() == 0);
         NSString *path = @"/tmp/App Test.app/Contents/Resources/icudtl.dat";

@@ -4,6 +4,86 @@
 #import <Foundation/Foundation.h>
 #include <pthread.h>
 #include "power.h"
+#include "../../src/hostcalls.h"
+extern int64_t _scion_stats(struct dstats *);
+
+/* A power-source change differs from a system sleep event. Sample the
+ * same host state as AppKit's IOPSCopyPowerSourcesInfo in scheduled modes.
+ * The CF source owns its context and cancels the sampler on removal. */
+@interface SCBatteryWatch : NSObject {
+@public
+    CFRunLoopSourceRef source;
+    void (*callback)(void *);
+    void *context;
+    NSMutableArray *samplers;
+    int percent, charging, ac;
+    BOOL initialized;
+}
+@end
+@implementation SCBatteryWatch
+- (void)dealloc { [samplers release]; [super dealloc]; }
+- (void)sample:(NSTimer *)timer {
+    struct dstats stats = {0};
+    if (_scion_stats(&stats) != 0) return;
+    @synchronized (self) {
+        if (timer && !timer.isValid) return;
+        BOOL changed = initialized && (percent != stats.bat_percent ||
+                       charging != stats.bat_charging || ac != stats.bat_ac);
+        percent = stats.bat_percent;
+        charging = stats.bat_charging;
+        ac = stats.bat_ac;
+        initialized = YES;
+        if (changed) CFRunLoopSourceSignal(source);
+    }
+}
+@end
+static void batterySchedule(void *info, CFRunLoopRef loop, CFRunLoopMode mode) {
+    SCBatteryWatch *watch = (id)info;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:2.0 target:watch selector:@selector(sample:)
+                                          userInfo:@[(id)loop,(id)mode] repeats:YES];
+    @synchronized (watch) {
+        [watch->samplers addObject:timer];
+        [(NSRunLoop *)loop addTimer:timer forMode:(NSString *)mode];
+    }
+}
+static void batteryCancel(void *info, CFRunLoopRef loop, CFRunLoopMode mode) {
+    SCBatteryWatch *watch = (id)info;
+    @synchronized (watch) {
+        for (NSUInteger i = 0; i < watch->samplers.count; i++) {
+            NSTimer *timer = watch->samplers[i];
+            NSArray *key = timer.userInfo;
+            if (key[0] == (id)loop && [key[1] isEqual:(id)mode]) {
+                [timer invalidate];
+                [watch->samplers removeObjectAtIndex:i];
+                break;
+            }
+        }
+    }
+}
+static void batteryChanged(void *info) {
+    SCBatteryWatch *watch = (id)info;
+    watch->callback(watch->context);
+}
+static const void *batteryRetain(const void *info) { return [(id)info retain]; }
+static void batteryRelease(const void *info) { [(id)info release]; }
+CFRunLoopSourceRef IOPSNotificationCreateRunLoopSource(void (*callback)(void *), void *context) {
+    if (!callback) return NULL;
+    SCBatteryWatch *watch = [SCBatteryWatch new];
+    watch->callback = callback;
+    watch->context = context;
+    watch->samplers = [NSMutableArray new];
+    [watch sample:nil];
+    CFRunLoopSourceContext ctx = {0};
+    ctx.info = watch;
+    ctx.perform = batteryChanged;
+    ctx.retain = batteryRetain;
+    ctx.release = batteryRelease;
+    ctx.schedule = batterySchedule;
+    ctx.cancel = batteryCancel;
+    CFRunLoopSourceRef source = watch->source = CFRunLoopSourceCreate(NULL, 0, &ctx);
+    [watch release];
+    return source;
+}
 
 extern uint64_t scion_power_open(void) __attribute__((weak_import));
 extern int scion_power_wait(uint64_t) __attribute__((weak_import));
@@ -13,6 +93,7 @@ enum { BadArgument = (int)0xe00002c2, NotFound = (int)0xe00002f0, QueueSize = 16
 @interface SCWinPowerPort : NSObject {
 @public
     SCWinPowerPort *next;
+    void *queue;
     uint64_t subscription;
     uint32_t root, notifier;
     IOServiceInterestCallback callback;
@@ -115,6 +196,48 @@ uint32_t IORegisterForSystemPower(void *refcon, IONotificationPortRef *port,
     return root;
 }
 
+// Regular notification ports can be scheduled without subscribing to
+// sleep/wake. No Mac IORegistry device classes are published by this host.
+static void unboundSource(void *info) { (void)info; }
+IONotificationPortRef IONotificationPortCreate(uint32_t mainPort) {
+    if (mainPort) return NULL;
+    SCWinPowerPort *p = [SCWinPowerPort new];
+    CFRunLoopSourceContext ctx = {.perform=unboundSource};
+    p->source = CFRunLoopSourceCreate(NULL, 0, &ctx);
+    if (!p->source) { [p release]; return NULL; }
+    pthread_mutex_lock(&lock);
+    p->next = ports;
+    ports = p;
+    pthread_mutex_unlock(&lock);
+    return (IONotificationPortRef)p;
+}
+void IONotificationPortSetDispatchQueue(IONotificationPortRef port, void *queue) {
+    void *old = NULL;
+    pthread_mutex_lock(&lock);
+    for (SCWinPowerPort *p = ports; p; p = p->next)
+        if (p == (SCWinPowerPort *)port && !p->subscription && !p->closed) {
+            old = p->queue;
+            if (queue) dispatch_retain((dispatch_queue_t)queue);
+            p->queue = queue;
+            break;
+        }
+    pthread_mutex_unlock(&lock);
+    if (old) dispatch_release((dispatch_queue_t)old);
+}
+int32_t IOServiceAddMatchingNotification(IONotificationPortRef port, const char *kind,
+    CFDictionaryRef dict, void (*fn)(void *, uint32_t), void *arg, uint32_t *iterator) {
+    (void)arg;
+    if (dict) CFRelease(dict);
+    if (iterator) *iterator = 0;
+    if (!port || !kind || !dict || !fn || !iterator) return BadArgument;
+    return (int32_t)0xe00002c7; // kIOReturnUnsupported
+}
+int32_t IOServiceAddInterestNotification(IONotificationPortRef port, uint32_t service,
+    const char *kind, IOServiceInterestCallback fn, void *arg, uint32_t *notifier) {
+    (void)port; (void)service; (void)kind; (void)fn; (void)arg;
+    if (notifier) *notifier = 0;
+    return NotFound;
+}
 CFRunLoopSourceRef IONotificationPortGetRunLoopSource(IONotificationPortRef port) {
     CFRunLoopSourceRef result = NULL;
     pthread_mutex_lock(&lock);
@@ -148,8 +271,11 @@ static void stop(SCWinPowerPort *p) {
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&lock);
     if (owner) {
-        scion_power_close(p->subscription);
-        pthread_join(p->worker, NULL);
+        if (p->subscription) {
+            scion_power_close(p->subscription);
+            pthread_join(p->worker, NULL);
+        }
+        if (p->queue) { dispatch_release((dispatch_queue_t)p->queue); p->queue = NULL; }
         CFRunLoopSourceInvalidate(p->source);
     }
     pthread_mutex_lock(&lock);

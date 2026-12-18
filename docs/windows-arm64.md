@@ -31,11 +31,25 @@ The result separates the imports missing at load time from those actually reache
 * Normal Darwin ARM64 pages are 16 KiB. Anonymous allocations track partial unmaps within Windows reservations. Named shared views have separate send rights and protection checks. Replication of immutable executable pages is supported for a reserved destination. General writable remapping remains unsupported.
 * The release libraries are drawn from Scion v0.4.1. The build recompiles Foundation and AppKit, then adds guest libraries for memory zones, Core Foundation, bundle APIs, local Mach messages and run loops. Some libraries are universal binaries. Only the ARM64 slice runs here.
 * The optional .app.scion-links file records verified internal bundle paths for filesystems without HFS+ links. It supports opening paths under directory aliases. It does not reproduce macOS directory enumeration or readlink for those virtual names.
+* A startup diagnostic can set `SCION_TRACE=parent` to limit verbose loading logs to the parent, `SCION_CHILD_DIAGNOSTICS=1` for child runtime errors or `SCION_TRACE_ERRORS=1` for host call failures. Traces are local developer data and may contain paths or app output.
+* The host uses a separate stack reservation allowance for the main guest guard. The zone registry owns over-aligned allocations and tracks their base pointers for resizing and release.
+* Shared file mappings use Windows section objects. The requested bytes must be within the file. Bounds and permissions remain in force after partial unmaps. Windows can restrict resizing a mapped file. Shared executable views and MS_INVALIDATE are unsupported.
+* Darwin file locks arbitrate between Scion processes in the same Windows user session. Native Windows programs do not participate. Keep each test profile private to the emulator.
+* [Child processes](../compat/arm64-spawn/README.md) receive explicit handle grants. [Mach messages](../compat/arm64-ports/README.md) support bounded inline communication between a parent and direct child. Complex descriptors, authenticated audit tokens and general Mach RPC remain unsupported.
 
 ## Scope
 
 Hex Fiend is the first end-to-end test. Opening an existing file, selecting one byte, replacing it and saving were verified against the file on disk. Plugins, every menu action, large files and data recovery are untested.
 
-The macOS ChatGPT application is a much larger target. Its launcher and embedded Codex Framework run through part of Chromium and Node initialization. A window, authentication, messaging and macOS-only features have not been demonstrated. The application is not included. The Windows port still lacks cross-process Mach services, macOS security services, comprehensive graphics and framework coverage, and full POSIX semantics. Missing platform services should return errors rather than invented identities or permissions.
+ChatGPT for macOS 26.1215.22330 is a diagnostic target. Its original launcher loads the Codex Framework, starts Chromium and Node, opens its resources, spawns Mac helpers and can display startup errors. A local initialization request to the original command-line helper succeeded over standard input and output. The main chat interface, account login, messaging and Mac-specific features are unverified. GPU and network helpers fail during sandbox startup. Darwin sandbox policy enforcement, Apple code identities and Keychain services are unavailable. Their APIs return errors. The package excludes ChatGPT and all of its helpers.
+
+For a trusted extracted copy, run the [local server check](../tests/windows-arm64/probe-app-server.ps1) independently of the desktop diagnostic. It starts a disposable profile, sends an initialization exchange, closes standard input and checks the exit status. It sends no chat messages.
+
+~~~powershell
+$bundle = 'D:\Apps\ChatGPT.app'
+$hostExe = '.\bin\Scion-Windows-ARM64\scion.exe'
+$cli = Join-Path $bundle 'Contents\Resources\codex-cli\CodexCLI.app\Contents\MacOS\codex'
+.\tests\windows-arm64\probe-app-server.ps1 -Scion $hostExe -Executable $cli
+~~~
 
 Run the [native host and guest tests](../tests/windows-arm64/README.md) before and after changing the runtime.

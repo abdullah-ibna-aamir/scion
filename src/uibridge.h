@@ -25,7 +25,7 @@ enum {
     UI_AUDIO_WRITE,      /* id, const float*, frames -> frames queued (blocks until there is room) */
     UI_AUDIO_CTL,        /* id, op (0 start, 1 stop, 2 close, 3 queued frames, 4 device rate, 5 is null sink) */
     UI_VSYNC_WAIT,       /* -> waits for the next display refresh (DwmFlush), returns the refresh rate in mHz */
-    UI_ALERT,            /* const char *title, const char *text, style (0 info, 1 warning, 2 critical), buttons (1-3) -> 0.. */
+    UI_ALERT,            /* title, text, style (0 info, 1 warning, 2 critical), count, optional UTF-8 captions[] -> index */
     UI_INJECT,           /* id, msg, wparam, lparam: posts a raw Win32 message to the window (tests) */
     UI_CLIPBOARD,        /* op (0 get -> char* malloc'd by host, freed with UI_FREE; 1 set text) , text */
     UI_FREE,             /* pointer returned by the host */
@@ -58,6 +58,8 @@ enum {
                             program; 1 shows a path in the file manager (Explorer selects it; Linux opens its folder) -> 1 started */
     UI_STATUS_MENU,      /* id, const MwMenuItem *items, count (0: none): status item id's menu, for the desktop to show
                             (Linux: com.canonical.dbusmenu on D-Bus; ids are the guest's) -> 1, 0 when the host shows none */
+    UI_DEFAULT_APP,      /* ASCII token, length, kind (0 scheme, 1 extension without dot) -> Darwin executable path
+                            (malloc'd, UI_FREE) or 0. Read-only, no launch and no URL or file contents passed. */
     UI_OP_COUNT
 };
 

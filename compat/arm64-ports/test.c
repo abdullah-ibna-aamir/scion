@@ -113,6 +113,44 @@ static void *pipe_writer(void *ctx) {
     return write(fd,"abc",3) == 3 ? ctx : NULL;
 }
 
+static int check_kqueue_aliases(void) {
+    int kq = kqueue();
+    CHECK(kq >= 0);
+    struct kevent64_s user = {.ident=52,.filter=EVFILT_USER,.flags=EV_ADD|EV_CLEAR,.udata=5678};
+    struct kevent64_s out;
+    CHECK(!kevent64(kq,&user,1,NULL,0,0,NULL));
+    int alias = dup(kq);
+    CHECK(alias >= 0);
+    user.flags = 0;
+    user.fflags = NOTE_TRIGGER;
+    CHECK(!kevent64(alias,&user,1,NULL,0,0,NULL));
+    CHECK(kevent64(kq,NULL,0,&out,1,KEVENT_FLAG_IMMEDIATE,NULL) == 1);
+    CHECK(out.filter == EVFILT_USER && out.ident == user.ident && out.udata == user.udata);
+    CHECK(!kevent64(alias,NULL,0,&out,1,KEVENT_FLAG_IMMEDIATE,NULL));
+
+    /* No kevent64 call on survivor until both known descriptors are gone.
+     * A fresh kqueue may reuse their numbers, never their registrations. */
+    int pair[2], survivor = dup(alias);
+    CHECK(survivor >= 0 && !pipe(pair));
+    struct kevent64_s c = {.ident=pair[0],.filter=EVFILT_READ,.flags=EV_ADD|EV_ONESHOT,.udata=123};
+    CHECK(!kevent64(alias,&c,1,NULL,0,0,NULL));
+    CHECK(!close(kq) && !close(alias));
+    CHECK(write(pair[1],"x",1) == 1);
+    /* Force reclamation of closed queues while survivor remains live. */
+    for (int i=0; i<70; ++i) {
+        int fresh = kqueue();
+        CHECK(fresh >= 0);
+        CHECK(!kevent64(fresh,NULL,0,&out,1,KEVENT_FLAG_IMMEDIATE,NULL));
+        CHECK(!close(fresh));
+    }
+    CHECK(kevent64(survivor,NULL,0,&out,1,KEVENT_FLAG_IMMEDIATE,NULL) == 1);
+    CHECK(out.filter == EVFILT_READ && out.ident == c.ident && out.udata == c.udata && out.data == 1);
+    CHECK(!kevent64(survivor,NULL,0,&out,1,KEVENT_FLAG_IMMEDIATE,NULL));
+    CHECK(!close(survivor) && !close(pair[0]) && !close(pair[1]));
+    puts("KQUEUE DUP OK: shared triggers, surviving alias, isolated descriptor reuse");
+    return 0;
+}
+
 static int check_pipe_pump(void) {
     int kq = kqueue(), pair[2];
     CHECK(kq >= 0 && !pipe(pair));
@@ -164,12 +202,15 @@ static int check_pump(void) {
     struct kevent64_s out[4];
     CHECK(!kevent64(kq,&c,1,NULL,0,0,NULL));
     CHECK(!kevent64(kq,NULL,0,out,4,KEVENT_FLAG_IMMEDIATE,NULL));
+    int alias = dup(kq);
+    CHECK(alias >= 0);
     pthread_t sender;
     Operation op = {.port=name, .mode=4};
     CHECK(!pthread_create(&sender,NULL,perform,&op));
     uint64_t now = mach_absolute_time();
-    CHECK(kevent64(kq,NULL,0,out,4,0,&timeout) == 1);
+    CHECK(kevent64(alias,NULL,0,out,4,0,&timeout) == 1);
     CHECK(mach_absolute_time()-now < 900000000);
+    CHECK(!close(alias));
     CHECK(!pthread_join(sender,NULL) && !op.rc);
     CHECK(out[0].filter == EVFILT_MACHPORT && out[0].ident == name && out[0].udata == c.udata);
     CHECK(out[0].fflags == MACH_MSG_SUCCESS && out[0].ext[0] == (uintptr_t)&buffer);
@@ -489,6 +530,7 @@ static int test_notifications(void) {
 int main(void) {
     CHECK(!test_notifications());
     CHECK(!check_pump());
+    CHECK(!check_kqueue_aliases());
     CHECK(!check_pipe_pump());
     CHECK(!check_semaphores());
     CHECK(!check_messages());

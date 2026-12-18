@@ -119,7 +119,7 @@ kern_return_t mach_port_request_notification(ipc_space_t task, mach_port_name_t 
         return KERN_INVALID_VALUE;
     LOOKUP();
     if (id == MACH_NOTIFY_NO_SENDERS && p->kind != RECEIVE) RETURN(KERN_INVALID_RIGHT);
-    if (p->kind != RECEIVE && p->kind != DEAD) RETURN(KERN_NOT_SUPPORTED);
+    if (p->kind != RECEIVE && p->kind != DEAD && p->kind != REMOTE) RETURN(KERN_NOT_SUPPORTED);
     if (p->kind == DEAD) {
         if (!sync || !notify) RETURN(KERN_INVALID_ARGUMENT);
         if (p->refs == MAX_REFS) RETURN(KERN_UREFS_OVERFLOW);

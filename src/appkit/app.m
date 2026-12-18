@@ -610,6 +610,34 @@ void NSBeep(void) { }
 - (BOOL)accessibilityDisplayShouldInvertColors { return NO; }
 - (BOOL)isVoiceOverEnabled { return NO; }
 - (BOOL)isSwitchControlEnabled { return NO; }
+/* Query by type only. Neither the URL's contents nor the file path leave the guest. */
+static NSURL *application_for_association(NSString *token, BOOL file) {
+    if (!token.length || token.length > (file ? 32 : 64)) return nil;
+    char *path = (char *)(uintptr_t)ui(UI_DEFAULT_APP, U(token.UTF8String), token.length, file, 0, 0);
+    if (!path) return nil;
+    NSString *s = [NSString stringWithUTF8String:path];
+    ui(UI_FREE, U(path), 0, 0, 0, 0);
+    return s.length ? [NSURL fileURLWithPath:s isDirectory:NO] : nil;
+}
+- (NSURL *)URLForApplicationToOpenURL:(NSURL *)url {
+    if (!url.scheme.length) return nil;
+    BOOL file = url.isFileURL;
+    if (file && url.hasDirectoryPath) return nil;
+    return application_for_association(file ? url.pathExtension : url.scheme, file);
+}
+- (NSURL *)URLForApplicationToOpenContentType:(UTType *)type {
+    if (![type respondsToSelector:@selector(preferredFilenameExtension)]) return nil;
+    return application_for_association(type.preferredFilenameExtension, YES);
+}
+- (NSArray *)URLsForApplicationsToOpenURL:(NSURL *)url {
+    /* The Windows bridge exposes the default handler only. */
+    NSURL *handler = [self URLForApplicationToOpenURL:url];
+    return handler ? @[handler] : @[];
+}
+- (NSArray *)URLsForApplicationsToOpenContentType:(UTType *)type {
+    NSURL *handler = [self URLForApplicationToOpenContentType:type];
+    return handler ? @[handler] : @[];
+}
 /* URLs and documents open with the host's default program; files are shown in its file manager */
 - (BOOL)openURL:(NSURL *)u {
     if (!u) return NO;

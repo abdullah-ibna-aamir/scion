@@ -10,6 +10,7 @@ Run from the repository root with LLVM for Windows ARM64. The guest library dire
 .\compat\arm64-zones\build.ps1 -LlvmBin $llvmBin -GuestLib .\bin\lib -Out .\out\zones -Test
 Copy-Item .\out\zones\libScionZones.dylib .\bin\lib\
 .\bin\scion.exe .\out\zones\zone-test
+.\bin\scion.exe .\out\zones\locks-test
 ~~~
 
 The host loads libScionZones.dylib after libSystem.B.dylib. The two pre-existing zone exports in libSystem must point to the new library. Other symbols are available through the loader's fallback search. No guest-side constructors are required.
@@ -22,3 +23,14 @@ The host loads libScionZones.dylib after libSystem.B.dylib. The two pre-existing
 - Initial memory reservations, most introspection callbacks, allocation flags and pressure policies remain unsupported. No cross-process memory access, permissions or sandbox behavior are changed.
 
 Field offsets follow the [public malloc zone ABI](https://github.com/apple-oss-distributions/libmalloc/blob/main/include/malloc/malloc.h).
+
+## Advisory file locks
+
+The native ARM64 host and this supplement must be built together. The guest forwards Darwin locking requests to the host and preserves the original variadic calling convention for the remaining libSystem commands. The host identifies a regular file by its Windows volume serial number and file ID. Two Scion processes under the same Windows user and session coordinate through a user-only shared table. Ordinary reads and writes remain possible while holding a lock.
+
+- F_GETLK reports the first conflicting byte range, lock type and process ID. F_SETLK fails immediately on a conflict. F_SETLKW waits and retries, releasing the descriptor table mutex between attempts. Shared and exclusive ranges support SEEK_SET, SEEK_CUR, SEEK_END, negative lengths, partial unlocks and a zero length through EOF.
+- Closing any descriptor opened on the same file releases that process's POSIX locks. Whole-file flock locks belong to an open file description and survive until its last duplicate closes. A contended, blocking flock upgrade releases its old shared lock while waiting for exclusive access. The host checks process creation time as well as the PID when reclaiming abandoned locks.
+- Each file supports 256 ranges after adjacent equal ranges are merged. Exceeding this limit returns ENOLCK and leaves earlier locks intact. Locking requires a regular file opened through the native host with a stable file ID. Pipes, directories and descriptors imported without open-description metadata are unsupported.
+- The table coordinates Scion guests only. Native Windows programs, other users, other sessions and remote machines do not participate. Keep a database private to one such group. The adapter has no deadlock detection or signal interruption support for blocking waits.
+
+The locks-test fixture starts Mach-O children that independently reopen a temporary file. It covers SQLite-style pending, reserved and shared byte ranges, contention, conflict reporting, range splitting and merging, capacity, process exit, blocking acquisition and duplicate descriptors. A passing run prints LOCKS OK. It tests the locking protocol independently of SQLite.

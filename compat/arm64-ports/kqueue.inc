@@ -18,24 +18,26 @@ typedef struct {
     uint64_t generation;
     Watch *head;
     unsigned waiting, active_index;
+    int wake_fd, live;
 } GuestKq;
 
 static GuestKq queues[COUNT];
 static unsigned waiting_queues;
-static int waiting_fds[COUNT];
+static GuestKq *active_queues[COUNT];
 
-/* Track distinct descriptors currently waiting so ordinary Mach sends
+/* Track distinct queues currently waiting so ordinary Mach sends
  * need not scan the entire descriptor table. Called under the port lock. */
 static void begin_wait(GuestKq *q, int fd) {
+    q->wake_fd = fd;
     if (q->waiting++) return;
     q->active_index = waiting_queues;
-    waiting_fds[waiting_queues++] = fd;
+    active_queues[waiting_queues++] = q;
 }
 static void end_wait(GuestKq *q) {
     if (--q->waiting) return;
-    int moved = waiting_fds[--waiting_queues];
-    waiting_fds[q->active_index] = moved;
-    queues[moved].active_index = q->active_index;
+    GuestKq *moved = active_queues[--waiting_queues];
+    active_queues[q->active_index] = moved;
+    moved->active_index = q->active_index;
 }
 
 static uint64_t generation(int fd) {
@@ -47,24 +49,70 @@ static void drop_watch(Watch **link) {
     *link = w->next;
     free(w);
 }
+
+/* A descriptor can be reused while another dup of its old queue is open.
+ * Use the host queue's identity, including for aliases first seen after
+ * the original closed. A waiting call pins its slot across the host wait. */
+static unsigned queue_slots;
+static GuestKq *find_queue(uint64_t token) {
+    for (unsigned i=0; i<queue_slots; ++i)
+        if (queues[i].generation == token) return &queues[i];
+    return NULL;
+}
+static GuestKq *queue_slot(int fd, uint64_t token) {
+    if (!scion_kqueue_generation) return &queues[fd];
+    GuestKq *q = find_queue(token);
+    if (q) return q;
+    for (unsigned i=0; i<queue_slots; ++i)
+        if (!queues[i].generation) return &queues[i];
+
+    /* No guest close callback. Reclaim in batches so a queue creation
+     * loop cannot accumulate unbounded registrations or scan on each call. */
+    if (queue_slots) {
+        for (unsigned i=0; i<queue_slots; ++i) queues[i].live = 0;
+        for (int i=0; i<COUNT; ++i) {
+            uint64_t id = generation(i);
+            if (id && (q=find_queue(id))) q->live = 1;
+        }
+        GuestKq *free_slot = NULL;
+        for (unsigned i=0; i<queue_slots; ++i) {
+            q = &queues[i];
+            if (q->live || q->waiting) continue;
+            while (q->head) drop_watch(&q->head);
+            q->generation = 0;
+            free_slot = q;
+        }
+        if (free_slot) return free_slot;
+    }
+    if (queue_slots == COUNT) return NULL;
+    unsigned first = queue_slots;
+    queue_slots += COUNT - queue_slots < 64 ? COUNT - queue_slots : 64;
+    return &queues[first];
+}
 static Watch **find_watch(GuestKq *q, uint64_t id, int filter) {
     Watch **link = &q->head;
     while (*link && ((*link)->ev.ident != id || (*link)->ev.filter != filter)) link = &(*link)->next;
     return link;
 }
-static void wake_queue(int fd) {
-    if (!queues[fd].waiting) return;
+static void wake_queue(GuestKq *q, int fd) {
+    if (!q->waiting) return;
     int saved = errno;
+    if (scion_kqueue_generation && generation(fd) != q->generation) {
+        /* The last waiter could have closed its alias while an earlier
+         * caller was still waiting through another descriptor. */
+        for (fd=0; fd<COUNT && generation(fd)!=q->generation; ++fd) {}
+        if (fd == COUNT) { errno = saved; return; }
+        q->wake_fd = fd;
+    }
     struct kevent trigger = {.filter=EVFILT_USER, .ident=UINTPTR_MAX, .fflags=NOTE_TRIGGER};
     kevent(fd,&trigger,1,NULL,0,NULL);
     errno = saved;
 }
 static void kq_notify(mach_port_name_t name, mach_port_name_t set) {
     for (unsigned i=0; i<waiting_queues; i++) {
-        int fd = waiting_fds[i];
-        GuestKq *q = &queues[fd];
+        GuestKq *q = active_queues[i];
         if (*find_watch(q,name,EVFILT_MACHPORT) ||
-            (set && *find_watch(q,set,EVFILT_MACHPORT))) wake_queue(fd);
+            (set && *find_watch(q,set,EVFILT_MACHPORT))) wake_queue(q,q->wake_fd);
     }
 }
 
@@ -241,12 +289,13 @@ int kevent64(int kq, const struct kevent64_s *changes, int nchanges,
         end = start + (uint64_t)timeout->tv_sec * 1000000000;
     }
     pthread_mutex_lock(&lock);
-    GuestKq *q = &queues[kq];
     uint64_t token = generation(kq);
     if (!token) { errno = EBADF; RETURN(-1); }
     /* Without the host generation hook an old receive buffer could survive
      * close and descriptor reuse. Restrict that build to single-call waits. */
     if (!scion_kqueue_generation && (!nchanges || !nevents)) { errno = ENOTSUP; RETURN(-1); }
+    GuestKq *q = queue_slot(kq,token);
+    if (!q) { errno = ENOSPC; RETURN(-1); }
     if (!scion_kqueue_generation || token != q->generation) {
         while (q->head) drop_watch(&q->head);
         struct kevent signal = {.ident=UINTPTR_MAX, .filter=EVFILT_USER, .flags=EV_ADD|EV_CLEAR};
@@ -275,7 +324,7 @@ int kevent64(int kq, const struct kevent64_s *changes, int nchanges,
             }
         }
     }
-    if (nchanges) wake_queue(kq);
+    if (nchanges) wake_queue(q,kq);
     if (n || !nevents || (flags & KEVENT_FLAG_ERROR_EVENTS)) RETURN(n);
 
     uint64_t pipe_delay = 2000000;

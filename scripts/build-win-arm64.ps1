@@ -17,7 +17,7 @@ try {
     cargo build --release --locked --manifest-path src/readers/Cargo.toml --target-dir out/rust --target $target
     if ($LASTEXITCODE) { throw "Rust build failed. Check rustup target add $target" }
     $readers = "out/rust/$target/release/scion_readers.lib"
-    $headers = (Get-ChildItem src/*.h,src/metal/mtlbridge.h | Sort-Object LastWriteTimeUtc -Descending)[0].LastWriteTimeUtc
+    $headers = (Get-ChildItem src/*.h,src/*.inc,src/metal/mtlbridge.h | Sort-Object LastWriteTimeUtc -Descending)[0].LastWriteTimeUtc
     $objects = @()
     $jobs = @()
     foreach ($name in 'host','dyld','arm64_native','arm64_platform','arm64_files','arm64_bundle_links','arm64_power','ui','install','net','http','proc') {
@@ -36,7 +36,9 @@ try {
     foreach ($p in $jobs) { $p.WaitForExit(); if ($p.ExitCode -ne 0) { $failed = $true } }
     if ($failed) { Get-Content "$obj/*.log" | Select-Object -First 80; throw 'C++ compilation failed' }
     $libs = '-lws2_32','-lwinhttp','-lshlwapi','-lbcrypt','-lwinmm','-lsynchronization','-ldwmapi','-lole32','-luuid','-lgdi32','-lshell32','-lwindowscodecs'
-    & $cxx -static -municode @objects $readers @libs -lpowrprof -liphlpapi -o "$Output/scion.exe" "-Wl,-Map=$obj/scion.map" '-Wl,--no-insert-timestamp'
+    & "$Llvm/bin/aarch64-w64-mingw32-windres.exe" -I src -i src/arm64_host.rc -o "$obj/arm64_host.res.o"
+    if ($LASTEXITCODE) { throw 'Failed to compile Windows resources' }
+    & $cxx -static -municode @objects "$obj/arm64_host.res.o" $readers @libs -lwtsapi32 -lcomctl32 -lpowrprof -liphlpapi -o "$Output/scion.exe" "-Wl,-Map=$obj/scion.map" '-Wl,--no-insert-timestamp'
     if ($LASTEXITCODE) { throw 'Link failed' }
     if ($GuestDir) {
         if (!(Test-Path "$GuestDir/lib/libSystem.B.dylib")) { throw 'Expected a Scion guest distribution with lib/libSystem.B.dylib' }

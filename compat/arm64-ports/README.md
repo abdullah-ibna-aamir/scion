@@ -1,6 +1,6 @@
-# Local Mach ports, notifications and dispatch sources
+# Mach ports, parent-child messages and dispatch sources
 
-The ARM64 guest library keeps port rights and message queues in the current Scion process. Guest pthread conditions use Windows WaitOnAddress. A waiter rechecks its port name after every wake and uses Scion's monotonic clock to enforce deadlines.
+Each ARM64 guest keeps its own port rights and message queues. A private host channel connects eligible parent and child services. Guest pthread conditions use Windows WaitOnAddress. A waiter rechecks its port name after every wake and uses Scion's monotonic clock to enforce deadlines.
 
 ## Build and test
 
@@ -12,6 +12,7 @@ $out = 'out/ports'
 Copy-Item "$out/libScionPorts.dylib" "$stage/lib" -Force
 & "$stage/scion.exe" (Resolve-Path "$out/ports-test").Path
 & "$stage/scion.exe" (Resolve-Path "$out/dispatch-test").Path
+& "$stage/scion.exe" (Resolve-Path "$out/parent-ipc-test").Path
 ~~~
 
 The host redirects libSystem's existing Mach port, message and semaphore entry points to the same table. Rebuild the native host when updating from an older version. The standalone [memory regression](../../tests/windows-arm64/memory.c) also checks the Windows shared-section bridge.
@@ -26,9 +27,19 @@ The guest implements [mach_port_request_notification](https://github.com/apple-o
 
 The implementation rejects requests for port-destroyed rights transfer, send-possible notifications and unsupported objects. Reserved messages count toward the shared memory budget and the hard limit of 1,024 messages per receiver.
 
-## Bootstrap and dispatch
+## Bootstrap and direct children
 
 The local bootstrap namespace supports registering and looking up a receive port with a send right. Dynamic check-in can create only service names ending in a dot and the current process's decimal PID. Destroying a receiver removes its published names. Unknown or foreign services remain unavailable.
+
+When supported by the [Windows spawn bridge](../../src/arm64_spawn_ipc.inc), a PID-qualified bootstrap_check_in can also publish the service to subsequently spawned direct Mach-O children. Names may contain ASCII letters, numbers, dots, underscores and hyphens, up to 127 bytes. The host accepts four published services and up to 16 simultaneous service channels per process. Registration remains local if publication is unavailable. Names added by bootstrap_register remain private. Grants do not pass through a child to a grandchild.
+
+The child calls bootstrap_look_up with the exact service name. Its authority comes from the channel granted at spawn. The name alone provides no access. Each channel supports one in-flight transaction. A child sends a one-way COPY_SEND or MOVE_SEND message, optionally supplying a MAKE_SEND_ONCE reply right. The parent receives a local send-once name and can issue one MOVE_SEND_ONCE reply. Both directions allow inline messages of 24 through 65,536 bytes including the header, in multiples of four. The receiver constructs its own local port names. No host handle or guest pointer is interpreted from the payload.
+
+An event-driven guest worker queues received data in the existing local receive path and checks grant liveness. Discarding a reply right generates a send-once notification. Unregistering the service or destroying its receive right revokes access. Reusing a service name grants no authority to previously spawned children.
+
+The parent-ipc-test fixture launches a child and grandchild copy of the same Mach-O executable. It verifies service isolation, rejected complex and oversized messages, receive-buffer retries, one-shot reply delivery, abandonment and dead-name notification after revocation.
+
+## Dispatch
 
 The dispatch adapter forwards source creation and cancellation to the host-preserved libSystem functions. It uses the original dispatch type objects, target queues, registration handlers, suspension and event coalescing. Local MACH_RECV sources support a zero mask and report queued messages. Destroying the receive right cancels them. CF and dispatch use separate observers.
 
@@ -41,6 +52,6 @@ PROC sources accept only DISPATCH_PROC_EXIT and only for children launched by th
 - The [Chromium WaitableEvent](https://raw.githubusercontent.com/chromium/chromium/main/base/synchronization/waitable_event_apple.cc) and [message pump](https://raw.githubusercontent.com/chromium/chromium/main/base/message_loop/message_pump_kqueue.cc) use kevent64. It monitors local Mach port readiness, receives inline messages directly into registered buffers and handles relative timers and user events. The underlying Scion kevent handles socket reads, writes and wakeups. Only enabled Windows pipe readers need periodic checks. Their interval starts at 2 ms and doubles up to 64 ms while idle.
 - On a current native host, each queue has a generation number that prevents stale watches from writing into an old buffer after descriptor reuse. Older hosts without this API support single-call waits only. The adapter accepts queue descriptors below 4,096 and reserves the underlying kevent user signal for internal wakeups. Absolute timers, process and filesystem watchers, and write readiness on anonymous pipes remain unsupported. Set `SCION_KQUEUE_TRACE=1` to trace changes and error numbers.
 - Local names use 0x50000000 through 0x5fffffff. Reference changes for Windows-backed memory entries in 0x60000000 through 0x6fffffff forward to the host. The table never exposes Windows handles.
-- Cross-process messaging, Mach RPC, reply rights, vouchers, out-of-line descriptors, protected sender identity and audit trailers, launchd and external kernel notifications are unavailable. No macOS sandbox or security service is implemented here.
+- Other cross-process channels, general Mach RPC, arbitrary rights transfer, nested replies, vouchers, out-of-line descriptors, protected sender identity and audit trailers, launchd and external kernel notifications are unavailable. No macOS sandbox or security service is implemented here.
 
 The relevant contracts are in [XNU port types](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/mach/port.h), [mach_port_peek](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/ipc/mach_port.c), [message calls](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/libsyscall/mach/mach_msg.c) and [semaphore waits](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/kern/sync_sema.c).

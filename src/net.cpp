@@ -290,22 +290,64 @@ uintptr_t host_fd_socket(int fd);                                  /* INVALID_SO
 int host_fd_add_socket(uintptr_t s, std::shared_ptr<void> owner);   /* a descriptor for s; owner closes it with the last */
 int host_fd_add_kqueue();
 /* Windows cannot ask a socket whether it is non-blocking or what it is doing: kept here, per socket */
-struct SockInfo { bool stream = true, nonblock = false; int state = 0; };   /* state: 0 new, 1 connecting, 2 connected, 3 listening, 4 failed */
+struct SockInfo { bool stream = true, nonblock = false; int state = 0; bool localPair = false; };   /* state: 0 new, 1 connecting, 2 connected, 3 listening, 4 failed */
 static std::mutex g_sockmu;
 static std::unordered_map<Sock, SockInfo> g_socks;
 static void net_init() { static std::once_flag once; std::call_once(once, [] { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); }); }
 static SockInfo info_of(Sock s) { std::lock_guard<std::mutex> l(g_sockmu); auto it = g_socks.find(s); return it == g_socks.end() ? SockInfo{} : it->second; }
 static void set_state(Sock s, int st) { std::lock_guard<std::mutex> l(g_sockmu); auto it = g_socks.find(s); if (it != g_socks.end()) it->second.state = st; }
 static void rearm(int fd, int filter);
-static A new_fd(Sock s, bool stream, int state, bool nonblock = false) {
-    { std::lock_guard<std::mutex> l(g_sockmu); g_socks[s] = SockInfo{stream, nonblock, state}; }
-    auto owner = std::shared_ptr<void>(new Sock(s), [](void *p) {
+static std::shared_ptr<void> own_socket(Sock s, SockInfo info) {
+    { std::lock_guard<std::mutex> l(g_sockmu); g_socks[s] = info; }
+    return std::shared_ptr<void>(new Sock(s), [](void *p) {
         Sock s = *(Sock *)p; delete (Sock *)p;
         { std::lock_guard<std::mutex> l(g_sockmu); g_socks.erase(s); }
         closesocket(s);
     });
-    return host_fd_add_socket(s, std::move(owner));
 }
+static A new_fd(Sock s, bool stream, int state, bool nonblock = false, bool pair = false) {
+    return host_fd_add_socket(s, own_socket(s,{stream,nonblock,state,pair}));
+}
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+// Only explicitly created socketpair endpoints can be exported. A normal
+// connection to a loopback listener is not itself a socketpair grant.
+bool net_spawn_pair(uintptr_t s, unsigned &flags) {
+    auto info = info_of(s);
+    if (!info.localPair || info.state != 2) return false;
+    flags = (unsigned)info.stream | ((unsigned)info.nonblock << 1);
+    return true;
+}
+void net_finish_stdio(uintptr_t s) {
+    // Preserve an explicit abortive close. All other live standard streams
+    // get a FIN after queued guest bytes, even if stdin has unread input.
+    linger option{};
+    int bytes = sizeof(option);
+    if (!getsockopt(s,SOL_SOCKET,SO_LINGER,(char *)&option,&bytes) && option.l_onoff && !option.l_linger)
+        return;
+    if (shutdown(s,SD_SEND)) TRACE("child stream shutdown failed: %d\n",WSAGetLastError());
+}
+std::shared_ptr<void> net_spawn_import(WSAPROTOCOL_INFOW protocol, unsigned flags, uintptr_t &result) {
+    net_init();
+    const bool stream = flags & 1;
+    if (flags > 3 || protocol.iAddressFamily != AF_INET ||
+        protocol.iSocketType != (stream ? SOCK_STREAM : SOCK_DGRAM) ||
+        protocol.iProtocol != (stream ? IPPROTO_TCP : IPPROTO_UDP)) return {};
+    Sock s = WSASocketW(FROM_PROTOCOL_INFO,FROM_PROTOCOL_INFO,FROM_PROTOCOL_INFO,&protocol,0,
+                        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (s == BAD_SOCK) return {};
+    sockaddr_in local{}, peer{};
+    int ll = sizeof(local), pl = sizeof(peer);
+    if (getsockname(s,(sockaddr *)&local,&ll) || getpeername(s,(sockaddr *)&peer,&pl) ||
+        local.sin_family != AF_INET || peer.sin_family != AF_INET ||
+        local.sin_addr.s_addr != htonl(INADDR_LOOPBACK) || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
+        !SetHandleInformation((HANDLE)s,HANDLE_FLAG_INHERIT,0)) {
+        closesocket(s);
+        return {};
+    }
+    result = s;
+    return own_socket(s,{stream,(bool)(flags & 2),2,true});
+}
+#endif
 static Sock sock_of(A fd) { return (Sock)host_fd_socket((int)fd); }
 static void set_nonblock(Sock s, bool on) {
     u_long v = on; ioctlsocket(s, FIONBIO, &v);
@@ -614,9 +656,22 @@ static A do_poll(A fdsp, A n, A timeout) {
 
 /* ======================================================================= kqueue */
 struct Reg { uint64_t udata = 0; uint16_t flags = 0; bool enabled = true, armed = true, eof = false; };
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+extern uint64_t scion_child_watch_open(uint32_t pid);
+extern int scion_child_watch_check(uint64_t id);
+extern void scion_child_watch_close(uint64_t id);
+static constexpr int D_EVFILT_PROC = -5;
+static constexpr uint32_t D_NOTE_EXIT = 0x80000000u;
+struct ProcessEvent {
+    uint64_t token = 0, udata = 0;
+    bool enabled = true;
+    ~ProcessEvent() { if (token) scion_child_watch_close(token); }
+};
+#endif
 struct Kq {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     uint64_t generation = 0;
+    std::map<uint32_t, ProcessEvent> children;
 #endif
     std::mutex mu;
     std::map<std::pair<int, int>, Reg> regs;   /* (fd, filter) */
@@ -635,6 +690,13 @@ static std::shared_ptr<Kq> kq_of(A fd) { std::lock_guard<std::mutex> l(g_kqmu); 
 uint64_t scion_kqueue_generation(int fd) {
     auto queue = kq_of(fd);
     return queue ? queue->generation : 0;
+}
+bool scion_kqueue_dup(int fd, int dest) {
+    std::lock_guard<std::mutex> lock(g_kqmu);
+    auto source = g_kqs.find(fd);
+    if (source == g_kqs.end()) return false;
+    auto ref = source->second;
+    return g_kqs.emplace(dest,ref).second;
 }
 #endif
 
@@ -689,7 +751,10 @@ void net_fd_closed(int fd) {
         std::lock_guard<std::mutex> l(g_kqmu);
         auto it = g_kqs.find(fd);
         if (it != g_kqs.end()) { gone = it->second; g_kqs.erase(it); }
-        for (auto &k : g_kqs) kqs.push_back(k.second);
+        for (auto &k : g_kqs) {
+            if (gone == k.second) gone.reset(); // alias still owns the wake pair
+            kqs.push_back(k.second);
+        }
     }
     if (gone) {
 #ifdef _WIN32
@@ -754,6 +819,28 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
                     uint64_t one = 1; if (write(k->evfd, &one, 8)) {}
 #endif
                 }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+            } else if (c.filter == D_EVFILT_PROC) {
+                uint32_t pid = (uint32_t)c.ident;
+                auto it = k->children.find(pid);
+                if (pid != c.ident || !pid) err = D_ESRCH;
+                else if (c.flags & D_EV_ADD) {
+                    if (c.fflags != D_NOTE_EXIT) err = D_EINVAL;
+                    else if (auto token = scion_child_watch_open(pid)) {
+                        k->children.erase(pid);
+                        auto &watch = k->children[pid];
+                        watch.token = token;
+                        watch.udata = c.udata;
+                        watch.enabled = !(c.flags & D_EV_DISABLE);
+                        wake = true;
+                    } else err = D_ESRCH;
+                } else if (it == k->children.end()) err = D_ENOENT;
+                else if (c.flags & D_EV_DELETE) k->children.erase(it);
+                else {
+                    if (c.flags & D_EV_ENABLE) { it->second.enabled = true; wake = true; }
+                    if (c.flags & D_EV_DISABLE) it->second.enabled = false;
+                }
+#endif
             } else if (c.filter == D_EVFILT_READ || c.filter == D_EVFILT_WRITE) {
                 int fd = (int)c.ident;
                 auto key = std::make_pair(fd, (int)c.filter);
@@ -799,6 +886,14 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
         {
             std::lock_guard<std::mutex> l(k->mu);
             if (k->user_on && k->user_fired) ms = 0;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+            // WSAPoll can't wait on process handles. Bound the interval
+            // only while there are enabled process subscriptions.
+            for (auto &[pid,watch] : k->children) if (watch.enabled) {
+                if (scion_child_watch_check(watch.token) != 0) { ms = 0; break; }
+                if (ms < 0 || ms > 16) ms = 16;
+            }
+#endif
             WSAPOLLFD x{}; x.fd = k->wake_rx; x.events = POLLRDNORM; w.push_back(x);
             for (auto &r : k->regs) {
                 if (!r.second.enabled) continue;
@@ -825,6 +920,22 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
             continue;
         }
         if (w[0].revents) { char b[64]; while (recv(k->wake_rx, b, sizeof b, 0) > 0) {} }
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        for (auto it = k->children.begin(); it != k->children.end() && out < nev;) {
+            auto &watch = it->second;
+            int state = watch.enabled ? scion_child_watch_check(watch.token) : 0;
+            if (!state) { ++it; continue; }
+            dkevent event{};
+            event.ident = it->first;
+            event.udata = watch.udata;
+            event.filter = D_EVFILT_PROC;
+            event.flags = state == 1 ? D_EV_EOF | D_EV_ONESHOT : D_EV_ERROR;
+            if (state == 1) event.fflags = D_NOTE_EXIT;
+            else event.data = D_ESRCH;
+            emit(event);
+            it = k->children.erase(it); // waitpid still owns the exit status
+        }
+#endif
         for (size_t i = 1; i < w.size() && out < nev; i++) {
             short rv = w[i].revents;
             if (!rv) continue;
@@ -894,6 +1005,7 @@ A net_sock_io(int fd, uintptr_t s, void *buf, size_t n, bool wr) {
     if (r >= 0) return r;
     int e = WSAGetLastError();
     if (e == WSAEWOULDBLOCK) return would_block(fd, wr ? D_EVFILT_WRITE : D_EVFILT_READ);
+    TRACE("socket %s fd=%d WSA error=%d\n",wr ? "write" : "read",fd,e);
     if (e == WSAESHUTDOWN && wr) return -D_EPIPE;
     if (e == WSAEMSGSIZE && !wr) return (A)n;
     return -derrno(e);
@@ -921,7 +1033,8 @@ static A socketpair_(A domain, A type, A proto, int *fds) {
         a = l; l = BAD_SOCK;
     }
     if (stream) { BOOL one = TRUE; setsockopt(a, IPPROTO_TCP, TCP_NODELAY, (char *)&one, sizeof one); setsockopt(b, IPPROTO_TCP, TCP_NODELAY, (char *)&one, sizeof one); }
-    fds[0] = (int)new_fd(a, stream, 2); fds[1] = (int)new_fd(b, stream, 2);
+    fds[0] = (int)new_fd(a, stream, 2, false, true); fds[1] = (int)new_fd(b, stream, 2, false, true);
+    TRACE("socketpair fds=%d,%d\n",fds[0],fds[1]);
     return 0;
 fail:
     A e = neg();
@@ -1055,7 +1168,12 @@ HCABI A hc_net(A op, A a, A b, A c, A d, A e) {
     case NET_FLAGS: {
         Sock s = sock_of(a);
 #ifdef _WIN32
-        if (s == BAD_SOCK) return D_O_RDWR;   /* other descriptors: no flags to change (ponytail: O_NONBLOCK on pipes) */
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        extern int64_t scion_file_flags(int,int);
+        if (s == BAD_SOCK) return scion_file_flags((int)a,(int)b);
+#else
+        if (s == BAD_SOCK) return D_O_RDWR;
+#endif
         if (b >= 0) set_nonblock(s, b & D_O_NONBLOCK);
         return D_O_RDWR | (info_of(s).nonblock ? D_O_NONBLOCK : 0);
 #else
@@ -1067,6 +1185,13 @@ HCABI A hc_net(A op, A a, A b, A c, A d, A e) {
     }
     case NET_NREAD: {
         Sock s = sock_of(a);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        if (s == BAD_SOCK) {
+            extern int64_t scion_pipe_readable(int);
+            int64_t bytes = scion_pipe_readable((int)a);
+            if (bytes >= 0 || bytes == -D_EPIPE) return bytes >= 0 ? bytes : 0;
+        }
+#endif
         if (s == BAD_SOCK) return -D_ENOTSOCK;
         return nread(s);
     }

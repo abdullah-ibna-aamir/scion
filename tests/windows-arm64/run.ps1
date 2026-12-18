@@ -162,6 +162,7 @@ if ($Supplements) {
     $fixtures = @(
         @{ Name='ports';    Source='ports\test.c';           Libs=@('Ports');           Expected='PORTS OK: 8192 lifetimes on 8 threads' }
         @{ Name='dispatch'; Source='ports\dispatch-test.c'; Libs=@('Ports');           Expected='DISPATCH OK:' }
+        @{ Name='parent_ipc'; Source='ports\parent-ipc-test.c'; Libs=@('Ports');       Expected='PARENT IPC OK:' }
         @{ Name='runloop';  Source='runloop\test.m';         Libs=@('RunLoop');         Expected='(?s)SOURCE OK:.*OBSERVER OK:.*RUNLOOP OK:' }
         @{ Name='reachability'; Source='runloop\reachability-test.m'; Libs=@('RunLoop'); Expected='REACHABILITY OK:' }
         @{ Name='power';    Source='runloop\power-test.m';   Libs=@('RunLoop');         Expected='POWER REGISTER OK:' }
@@ -169,6 +170,7 @@ if ($Supplements) {
         @{ Name='cf';       Source='cf\test.m';              Libs=@('CF');              Expected='PASS ARM64 CF:'; Freestanding=$true }
         @{ Name='zones';    Source='zones\test.c';           Libs=@('Zones');           Expected='PASS ARM64 malloc zones:'; Freestanding=$true }
         @{ Name='darwin';   Source='zones\darwin-test.c';    Libs=@('Zones');           Expected='DARWIN OK:'; Freestanding=$true }
+        @{ Name='locks';    Source='zones\locks-test.c';     Libs=@('Zones');           Expected='LOCKS OK:' }
         @{ Name='bundle';   Source='bundle\test.m';          Libs=@('Bundle');          Expected='PASS bundle'; Freestanding=$true }
         @{ Name='system_config'; Source='bundle\system-configuration-test.m'; Libs=@('Bundle','RunLoop'); Expected='(?s)PASS SystemConfiguration interface.*PASS SystemConfiguration local'; Freestanding=$true; Link=@('-U','_if_nametoindex') }
     )
@@ -189,6 +191,10 @@ New-Guest gcd "$repo\tests\c\gcd.c"
 New-Guest mylib.dylib "$repo\tests\c\dylib\mylib.c" -Extra '-dylib','-install_name','@rpath/mylib.dylib'
 New-Guest tlv "$repo\tests\c\dylib\main.c" -Extra '-rpath','@executable_path',"$run\mylib.dylib"
 New-Guest runtime "$repo\tests\objc\runtime.m" -Kind ObjC
+New-Guest appleevents "$PSScriptRoot\appleevents.m"
+New-Guest proc_exit "$PSScriptRoot\proc_exit.c"
+New-Guest pipes "$PSScriptRoot\pipes.c"
+if ($Pages) { New-Guest shared "$PSScriptRoot\shared.c" -Extra @('-U','_msync','-U','_msync$NOCANCEL') }
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     New-Guest $name "$repo\tests\objc\$name.m"
 }
@@ -198,6 +204,7 @@ if (!$NoGui) {
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
     New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
     New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
+    New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit
 }
 
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
@@ -222,6 +229,10 @@ Invoke-GuestTest atomics 'ATOMICS OK'
 Invoke-GuestTest gcd 'failures=0'
 Invoke-GuestTest tlv 'dylib @rpath OK' 42
 Invoke-GuestTest runtime 'all OK'
+Invoke-GuestTest appleevents 'APPLE EVENTS OK'
+Invoke-GuestTest proc_exit 'PROC EXIT OK:'
+Invoke-GuestTest pipes 'PIPES OK:'
+if ($Pages) { Invoke-GuestTest shared '(?s)SHARED FILE OK:.*SHARED CLEANUP OK:' }
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     Invoke-GuestTest $name ($name.ToUpperInvariant() + ' OK')
 }
@@ -231,6 +242,7 @@ if (!$NoGui) {
     Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
     Invoke-GuestTest eventpump 'EVENT PUMP OK'
     Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
+    Invoke-GuestTest workspace 'WORKSPACE OK'
 }
 if ($HexFiend) {
     [IO.File]::WriteAllBytes("$run\sample.bin",[byte[]](0..255))

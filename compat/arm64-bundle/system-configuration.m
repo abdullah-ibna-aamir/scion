@@ -12,6 +12,7 @@ extern __typeof__(CFRunLoopSourceSignal) CFRunLoopSourceSignal __attribute__((we
 extern __typeof__(CFRunLoopSourceIsValid) CFRunLoopSourceIsValid __attribute__((weak_import));
 
 NSString *const kSCDynamicStoreDomainState = @"State:";
+NSString *const kSCDynamicStoreUseSessionKeys = @"UseSessionKeys";
 NSString *const kSCDynamicStoreDomainSetup = @"Setup:";
 NSString *const kSCDynamicStorePropNetPrimaryInterface = @"PrimaryInterface";
 NSString *const kSCEntNetInterface = @"Interface";
@@ -165,6 +166,19 @@ ScionDynamicStore *SCDynamicStoreCreate(CFAllocatorRef alloc, NSString *name, St
     return store;
 }
 
+ScionDynamicStore *SCDynamicStoreCreateWithOptions(CFAllocatorRef alloc, NSString *name,
+        NSDictionary *options, StoreCallback callback, const StoreContext *context) {
+    // These stores expose a read-only system snapshot. All pending keys
+    // and callback contexts are already scoped to the individual store.
+    if (options && ![options isKindOfClass:[NSDictionary class]]) { status = kInvalidArgument; return nil; }
+    for (id key in options) {
+        if (![key isEqual:kSCDynamicStoreUseSessionKeys] || ![options[key] isKindOfClass:[NSNumber class]]) {
+            status = kInvalidArgument;
+            return nil;
+        }
+    }
+    return SCDynamicStoreCreate(alloc,name,callback,context);
+}
 NSString *SCDynamicStoreKeyCreateNetworkGlobalEntity(CFAllocatorRef alloc, NSString *domain, NSString *entity) {
     (void)alloc;
     if (!validKey(domain) || !validKey(entity)) { status = kInvalidArgument; return nil; }

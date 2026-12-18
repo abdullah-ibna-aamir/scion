@@ -1,6 +1,9 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/clock_types.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -24,6 +27,22 @@ static void displayChanged(CGDirectDisplayID display, uint32_t flags, void *ctx)
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
 static int checkAppKit(void) {
+    typedef kern_return_t (*GetService)(host_t,clock_id_t,clock_serv_t *);
+    typedef kern_return_t (*GetTime)(clock_serv_t,mach_timespec_t *);
+    GetService getClock = (GetService)dlsym(RTLD_DEFAULT, "host_get_clock_service");
+    GetTime getTime = (GetTime)dlsym(RTLD_DEFAULT, "clock_get_time");
+    CHECK(getClock && getTime);
+    clock_serv_t continuous = 0, calendar = 0;
+    CHECK(getClock(mach_host_self(),-1,&calendar));
+    CHECK(!getClock(mach_host_self(),SYSTEM_CLOCK,&continuous));
+    CHECK(!getClock(mach_host_self(),CALENDAR_CLOCK,&calendar));
+    CHECK(calendar && continuous && continuous != calendar);
+    mach_timespec_t now, then;
+    CHECK(!getTime(continuous,&then) && then.tv_nsec < 1000000000);
+    CHECK(!getTime(calendar,&now) && llabs((long long)time(NULL) - now.tv_sec) < 3);
+    CHECK(getTime(MACH_PORT_NULL,&now));
+    CHECK(!mach_port_deallocate(mach_task_self(),continuous));
+    CHECK(!mach_port_deallocate(mach_task_self(),calendar));
     UTType *jpeg = [UTType typeWithMIMEType:@"IMAGE/JPEG"];
     CHECK([jpeg isEqual:UTTypeJPEG] && [jpeg conformsToType:UTTypeImage] && [jpeg conformsToType:UTTypeData]);
     CHECK([jpeg.tags[UTTagClassFilenameExtension] containsObject:@"jpg"]);

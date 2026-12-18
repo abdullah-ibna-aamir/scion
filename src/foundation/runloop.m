@@ -1,8 +1,8 @@
 /* runloop.m — scion Foundation: NSRunLoop, NSTimer, NSNotificationCenter, NSOperation(Queue), NSHashTable,
  * NSNumberFormatter, perform-selector helpers and the CFRunLoop entry points. MRC.
  * The main run loop also drains the main dispatch queue, as on macOS.
- * ponytail: run loop modes are accepted but not separated (every timer fires in every mode); the loop polls the main
- * dispatch queue every millisecond instead of waiting on a port. */
+ * Timer and selector requests honor their registered modes. When AppKit is
+ * loaded the loop polls window events every millisecond. */
 #import "internal.h"
 
 typedef struct dqueue *dq_t; typedef struct dgroup *dg_t;
@@ -61,6 +61,7 @@ static NSTimeInterval now(void) { return [NSDate timeIntervalSinceReferenceDate]
 - (NSTimeInterval)tolerance { return _tolerance; }
 - (void)setTolerance:(NSTimeInterval)t { _tolerance = t; }
 - (id)userInfo { return _info; }
+- (id)_mwTimerTarget { return _target; }
 - (NSTimeInterval)_fireTime { return _fire; }
 - (BOOL)_fireIfDue:(NSTimeInterval)t { /* returns YES if it fired */
     if (!_valid || t < _fire) return NO;
@@ -93,7 +94,26 @@ static void main_rl_wake(void) { [main_rl _signal]; }
 @implementation _MWRunLoopObserver
 - (void)dealloc { [_modes release]; [_block release]; [super dealloc]; }
 @end
-@implementation NSRunLoop { NSMutableArray *_timers, *_blocks, *_observers; pthread_mutex_t _m; pthread_cond_t _cv; BOOL _isMain, _stop, _woken, _waiting; NSString *_mode; }
+@interface _MWQueuedPerform : NSObject {
+    @public SEL selector; id target, argument; NSUInteger order; NSSet *modes;
+}
+@end
+@implementation _MWQueuedPerform
+- (void)dealloc { [target release]; [argument release]; [modes release]; [super dealloc]; }
+- (BOOL)matches:(SEL)s target:(id)t argument:(id)a {
+    return t == target && (!s || (sel_isEqual(s, selector) && (a == argument || [argument isEqual:a])));
+}
+- (void)invoke:(id)unused { ((void (*)(id, SEL, id))objc_msgSend)(target, selector, argument); }
+- (void)invokeDelayed:(NSTimer *)timer {
+    /* The timer owns this request. Disarm it before calling out, so a nested
+     * run loop cannot fire a due one-shot for a second time. */
+    [self retain];
+    [timer invalidate];
+    @try { [self invoke:nil]; }
+    @finally { [self release]; }
+}
+@end
+@implementation NSRunLoop { NSMutableArray *_timers, *_blocks, *_observers, *_performs; pthread_mutex_t _m; pthread_cond_t _cv; BOOL _isMain, _stop, _woken, _waiting; NSString *_mode; }
 + (void)_mwSetup {
     pthread_key_create(&rl_key, 0); main_rl = [[NSRunLoop alloc] _initMain:YES]; pthread_setspecific(rl_key, main_rl);
     _scion_main_rl_wake = main_rl_wake;
@@ -124,6 +144,55 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
 - (void)performBlock:(void (^)(void))b {
     pthread_mutex_lock(&_m); id c = [b copy]; [_blocks addObject:c]; [c release]; _woken = YES; pthread_cond_signal(&_cv); pthread_mutex_unlock(&_m);
     if (_isMain && _scion_main_wake) _scion_main_wake();
+}
+- (void)performSelector:(SEL)s target:(id)t argument:(id)a order:(NSUInteger)n modes:(NSArray *)m {
+    if (!s || !t) return;
+    _MWQueuedPerform *q = [_MWQueuedPerform new];
+    q->target = [t retain]; q->argument = [a retain]; q->selector = s; q->order = n;
+    q->modes = [[NSSet setWithArray:m.count ? m : @[NSDefaultRunLoopMode]] retain];
+    pthread_mutex_lock(&_m);
+    if (!_performs) _performs = [NSMutableArray new];
+    NSUInteger i = 0;
+    for (_MWQueuedPerform *pending in _performs) {
+        if (pending->order > n) break;
+        ++i;
+    }
+    [_performs insertObject:q atIndex:i];
+    pthread_mutex_unlock(&_m);
+    [q release];
+    [self _wake];
+}
+- (void)cancelPerformSelector:(SEL)s target:(id)t argument:(id)a {
+    pthread_mutex_lock(&_m);
+    NSArray *snapshot = [_performs copy];
+    pthread_mutex_unlock(&_m);
+    for (_MWQueuedPerform *q in snapshot) if ([q matches:s target:t argument:a]) {
+        pthread_mutex_lock(&_m);
+        [_performs removeObjectIdenticalTo:q];
+        pthread_mutex_unlock(&_m);
+    }
+    [snapshot release];
+}
+- (void)cancelPerformSelectorsWithTarget:(id)t { [self cancelPerformSelector:NULL target:t argument:nil]; }
+- (void)_mwCancelDelayed:(SEL)s target:(id)t argument:(id)a {
+    pthread_mutex_lock(&_m);
+    NSArray *snapshot = [_timers copy];
+    pthread_mutex_unlock(&_m);
+    for (NSTimer *timer in snapshot) {
+        _MWQueuedPerform *q = [timer _mwTimerTarget];
+        if (object_getClass(q) != [_MWQueuedPerform class]) continue;
+        /* Matching may run user-defined isEqual:, and releasing a target
+         * may call back into the run loop. Keep both outside the lock. */
+        [q retain];
+        if ([q matches:s target:t argument:a]) {
+            [timer invalidate];
+            pthread_mutex_lock(&_m);
+            [_timers removeObjectIdenticalTo:timer];
+            pthread_mutex_unlock(&_m);
+        }
+        [q release];
+    }
+    [snapshot release];
 }
 - (void)_addObserver:(_MWRunLoopObserver *)o mode:(NSString *)mode {
     if (!o || !o->_valid) return;
@@ -173,9 +242,18 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
     [self _observe:4];  /* before sources */
     pthread_mutex_lock(&_m);
     NSArray *blocks = [[_blocks copy] autorelease]; [_blocks removeAllObjects];
+    NSArray *performs = [[_performs copy] autorelease];
     NSArray *timers = [[_timers copy] autorelease];
     pthread_mutex_unlock(&_m);
     for (void (^b)(void) in blocks) { b(); n++; }
+    // Callouts may cancel later requests or enter a nested loop.
+    for (_MWQueuedPerform *q in performs) if (mode_matches(q->modes, _mode)) {
+        pthread_mutex_lock(&_m);
+        BOOL pending = [_performs indexOfObjectIdenticalTo:q] != NSNotFound;
+        if (pending) [_performs removeObjectIdenticalTo:q];
+        pthread_mutex_unlock(&_m);
+        if (pending) { [q invoke:nil]; ++n; }
+    }
     NSTimeInterval t = now();
     for (NSTimer *x in timers) if (mode_matches(objc_getAssociatedObject(x, "mw_modes"), _mode) && [x _fireIfDue:t]) n++;
     pthread_mutex_lock(&_m);
@@ -324,17 +402,25 @@ void CFRunLoopObserverInvalidate(void *obs) { ((_MWRunLoopObserver *)obs)->_vali
 - (void)performSelectorOnMainThread:(SEL)s withObject:(id)o waitUntilDone:(BOOL)w modes:(NSArray *)m { [self performSelectorOnMainThread:s withObject:o waitUntilDone:w]; }
 - (void)performSelectorInBackground:(SEL)s withObject:(id)o { [NSThread detachNewThreadSelector:s toTarget:self withObject:o]; }
 - (void)performSelector:(SEL)s withObject:(id)o afterDelay:(NSTimeInterval)d {
-    [self retain]; [o retain];
-    NSTimer *t = [NSTimer timerWithTimeInterval:d repeats:NO block:^(NSTimer *x) { ((id (*)(id, SEL, id))objc_msgSend)(self, s, o); [o release]; [self release]; }];
-    [[NSRunLoop currentRunLoop] addTimer:t forMode:NSDefaultRunLoopMode];
+    [self performSelector:s withObject:o afterDelay:d inModes:@[NSDefaultRunLoopMode]];
 }
 - (void)performSelector:(SEL)s withObject:(id)o afterDelay:(NSTimeInterval)d inModes:(NSArray *)m {
-    [self retain]; [o retain];
-    NSTimer *t = [NSTimer timerWithTimeInterval:d repeats:NO block:^(NSTimer *x) { ((id (*)(id, SEL, id))objc_msgSend)(self, s, o); [o release]; [self release]; }];
-    for (NSString *mode in ([m count] ? m : @[NSDefaultRunLoopMode])) [[NSRunLoop currentRunLoop] addTimer:t forMode:mode];
+    if (!s) return;
+    _MWQueuedPerform *q = [_MWQueuedPerform new];
+    q->target = [self retain]; q->argument = [o retain]; q->selector = s;
+    NSTimer *timer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:d] interval:d
+                                                target:q selector:@selector(invokeDelayed:) userInfo:nil repeats:NO];
+    [q release];
+    NSRunLoop *loop = [NSRunLoop currentRunLoop];
+    for (NSString *mode in (m.count ? m : @[NSDefaultRunLoopMode])) [loop addTimer:timer forMode:mode];
+    [timer release];
 }
-+ (void)cancelPreviousPerformRequestsWithTarget:(id)t { } /* ponytail: delayed performs cannot be cancelled yet */
-+ (void)cancelPreviousPerformRequestsWithTarget:(id)t selector:(SEL)s object:(id)o { }
++ (void)cancelPreviousPerformRequestsWithTarget:(id)t {
+    [[NSRunLoop currentRunLoop] _mwCancelDelayed:NULL target:t argument:nil];
+}
++ (void)cancelPreviousPerformRequestsWithTarget:(id)t selector:(SEL)s object:(id)o {
+    [[NSRunLoop currentRunLoop] _mwCancelDelayed:s target:t argument:o];
+}
 @end
 
 /* ================================================================ NSNotification / NSNotificationCenter */

@@ -19,7 +19,7 @@ $cflags = @('--no-default-config','--target=arm64-apple-macos11','-ffreestanding
 $lflags = @('-flavor','darwin','-arch','arm64','-platform_version','macos','11.0','11.0')
 Invoke-BundleTool $cc ($cflags + @("$PSScriptRoot/bundle.m",'-o',"$Out/bundle.o"))
 Invoke-BundleTool $cc ($cflags + @("$PSScriptRoot/system-configuration.m",'-o',"$Out/system-configuration.o"))
-$optionalImports = @('-U','_CFRunLoopSourceCreate','-U','_CFRunLoopSourceSignal','-U','_CFRunLoopSourceIsValid','-U','_getifaddrs','-U','_freeifaddrs')
+$optionalImports = @('-U','_CFRunLoopSourceCreate','-U','_CFRunLoopSourceSignal','-U','_CFRunLoopSourceIsValid','-U','_getifaddrs','-U','_freeifaddrs','-U','_scion_current_session')
 Invoke-BundleTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionBundle.dylib','-o',"$Out/libScionBundle.dylib","$Out/bundle.o","$Out/system-configuration.o") + $optionalImports + $libs)
 if ($Test) {
     Invoke-BundleTool $cc ($cflags + @("$PSScriptRoot/test.m",'-o',"$Out/bundle-test.o"))

@@ -6,6 +6,7 @@
  *  - hostcalls: Win32 implementation of the narrow interface in hostcalls.h
  */
 #include "scion.h"
+#include <deque>
 #include "backtrace.h"
 #include "metal/mtlbridge.h"
 #include <bcrypt.h>
@@ -21,6 +22,10 @@
 #include <stddef.h>
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include "arm64_platform.h"
+extern bool import_spawn_ipc(const char *);
+extern bool import_spawn_sockets(const char *);
+extern bool net_spawn_pair(uintptr_t, unsigned &);
+extern void net_finish_stdio(uintptr_t);
 #endif
 
 bool g_trace = false;
@@ -33,6 +38,11 @@ static std::mutex g_fdmu;
 
 enum FdKind { FD_FREE, FD_FILE, FD_DIR, FD_KQ, FD_SOCK };
 struct Fd {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    bool read_only = false;
+    bool close_on_exec = false;
+    std::shared_ptr<void> file_lock;
+#endif
     bool write_only = false;
     bool borrowed = false; // Original standard handles are owned by the host CRT.
     FdKind kind = FD_FREE; HANDLE h = INVALID_HANDLE_VALUE; std::wstring path; bool append = false;
@@ -40,7 +50,9 @@ struct Fd {
     HANDLE find = INVALID_HANDLE_VALUE; bool find_done = false; WIN32_FIND_DATAW fd{};
     uintptr_t sock = ~(uintptr_t)0; std::shared_ptr<void> sock_owner;   /* FD_SOCK: closed with the last descriptor (net.cpp) */
 };
-static std::vector<Fd> g_fds;
+// fd_get releases the table lock before doing I/O. Opening a descriptor
+// on another thread must not invalidate pointers to existing entries.
+static std::deque<Fd> g_fds;
 
 static int64_t err_from_win(DWORD e = GetLastError()) {
     switch (e) {
@@ -218,7 +230,12 @@ static A hc_write(A fd, A buf, A n, A, A, A) {
     if (f->kind == FD_SOCK) return net_sock_io((int)fd, f->sock, (void *)buf, (size_t)n, true);
     if (f->append) { LARGE_INTEGER z{}; SetFilePointerEx(f->h, z, nullptr, FILE_END); }
     DWORD w = 0;
-    if (!WriteFile(f->h, (void *)buf, (DWORD)n, &w, nullptr)) return err_from_win();
+    if (!WriteFile(f->h, (void *)buf, (DWORD)n, &w, nullptr)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) return -D_EPIPE;
+        return err_from_win(err);
+    }
+    if (n && !w && GetFileType(f->h) == FILE_TYPE_PIPE) return -D_EAGAIN;
     return w;
 }
 static A hc_read(A fd, A buf, A n, A, A, A) {
@@ -229,7 +246,11 @@ static A hc_read(A fd, A buf, A n, A, A, A) {
     if (f->dev == 1) { memset((void *)buf, 0, n); return n; }
     if (f->dev == 2) { BCryptGenRandom(nullptr, (PUCHAR)buf, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG); return n; }
     DWORD r = 0;
-    if (!ReadFile(f->h, (void *)buf, (DWORD)n, &r, nullptr)) return err_from_win();
+    if (!n) return 0;
+    if (!ReadFile(f->h, (void *)buf, (DWORD)n, &r, nullptr)) {
+        DWORD err = GetLastError();
+        return err == ERROR_NO_DATA ? -D_EAGAIN : err_from_win(err);
+    }
     return r;
 }
 static A hc_pread(A fd, A buf, A n, A off, A, A) {
@@ -278,6 +299,10 @@ static A open_file(A dirfd, A path, A flags, Fd &result) {
     if (h == INVALID_HANDLE_VALUE) return err_from_win();
     Fd f; f.kind = FD_FILE; f.h = h; f.path = wp; f.append = flags & D_O_APPEND;
     f.write_only = acc == GENERIC_WRITE;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    f.read_only = acc == GENERIC_READ;
+    if (GetFileType(h) == FILE_TYPE_DISK) f.file_lock = std::make_shared<char>();
+#endif
     TRACE("open %s -> ok\n", (const char *)path);
     result = std::move(f);
     return 0;
@@ -285,24 +310,97 @@ static A open_file(A dirfd, A path, A flags, Fd &result) {
 static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
     Fd file;
     A rc = open_file(dirfd, path, flags, file);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    file.close_on_exec = (flags & D_O_CLOEXEC) != 0;
+#endif
     return rc ? rc : fd_alloc(std::move(file));
 }
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+int scion_fd_cloexec(int fd, int flags) {
+    std::lock_guard<std::mutex> l(g_fdmu);
+    if (fd < 0 || fd >= (int)g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
+    if (flags == -1) return g_fds[fd].close_on_exec ? 1 : 0;
+    g_fds[fd].close_on_exec = !!(flags & 1);
+    return 0;
+}
 // A spawn action gets its own non-inheritable reference. Never borrow a
 // HANDLE after unlocking the table or add a temporary open to the parent.
 static unsigned spawn_flags(const Fd &f) {
     return (unsigned)f.append | ((unsigned)f.write_only << 1) | ((unsigned)f.dev << 2);
 }
-A host_spawn_copy(int fd, HANDLE &copy, unsigned &flags) {
+A host_spawn_copy(int fd, HANDLE &copy, unsigned &flags, std::shared_ptr<void> &socket) {
     std::lock_guard<std::mutex> l(g_fdmu);
     if (fd < 0 || fd >= (int)g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
     const Fd &file = g_fds[fd];
-    if (file.kind != FD_FILE) return -45; // sockets and kqueues require a different transport
+    if (file.kind == FD_SOCK && file.sock_owner && net_spawn_pair(file.sock,flags)) {
+        // Keep the endpoint alive until WSADuplicateSocketW can target
+        // the new process. A raw SOCKET never enters our handle list.
+        socket = file.sock_owner;
+        copy = (HANDLE)file.sock;
+        return 0;
+    }
+    if (file.kind != FD_FILE) {
+        TRACE("spawn rejected descriptor %d of kind %d\n",fd,(int)file.kind);
+        return -45;
+    }
     if (!file.h || file.h == INVALID_HANDLE_VALUE) return -D_EBADF;
     if (!DuplicateHandle(GetCurrentProcess(), file.h, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
         return err_from_win();
     flags = spawn_flags(file);
     return 0;
+}
+// Track the endpoint by ownership, not by descriptor number. dup2 can
+// replace fd 1 while the original stream still lives under another fd.
+struct ImportedStdio {
+    std::weak_ptr<void> owner;
+    uintptr_t socket = 0;
+    bool forwarded = false;
+};
+static ImportedStdio imported_stdio[3];
+static unsigned imported_count = 0;
+bool host_spawn_install_socket(unsigned fd, uintptr_t s, const std::shared_ptr<void> &owner) {
+    // Only called in the child before guest threads start.
+    if (!owner || fd > 16383) return false;
+    if (fd >= g_fds.size()) g_fds.resize(fd+1);
+    Fd &file = g_fds[fd];
+    if (file.kind != FD_FREE) return false;
+    file.kind = FD_SOCK;
+    file.sock = s;
+    file.sock_owner = owner;
+    unsigned flags;
+    if (fd < 3 && net_spawn_pair(s,flags) && (flags & 1)) {
+        for (unsigned i=0; i<imported_count; ++i)
+            if (imported_stdio[i].owner.lock() == owner) return true;
+        imported_stdio[imported_count++] = {owner,s,false};
+    }
+    return true;
+}
+void host_forwarded_stdio(const std::shared_ptr<void> &owner) {
+    if (!imported_count) return;
+    std::lock_guard<std::mutex> lock(g_fdmu);
+    for (unsigned i=0; i<imported_count; ++i)
+        if (imported_stdio[i].owner.lock() == owner) imported_stdio[i].forwarded = true;
+}
+static void finish_spawn_stdio() {
+    if (!imported_count) return;
+    std::shared_ptr<void> streams[3];
+    bool finish[3]{};
+    {
+        std::lock_guard<std::mutex> lock(g_fdmu);
+        for (unsigned i=0; i<imported_count; ++i) {
+            streams[i] = imported_stdio[i].owner.lock();
+            if (!streams[i]) continue;
+            // SD_SEND affects the underlying socket in *every* process.
+            // If handed on to a further helper, only release our own refs.
+            finish[i] = !imported_stdio[i].forwarded;
+            for (auto &f : g_fds)
+                if (f.kind == FD_SOCK && f.sock_owner == streams[i]) f = Fd{};
+        }
+    }
+    // Close outside the descriptor lock. Dropping the last owner calls
+    // closesocket before TerminateProcess can discard queued output.
+    for (unsigned i=0; i<imported_count; ++i)
+        if (finish[i]) net_finish_stdio(imported_stdio[i].socket);
 }
 A host_spawn_open(const char *path, int oflag, HANDLE &copy, unsigned &flags) {
     if (!path) return -D_EFAULT;
@@ -358,12 +456,18 @@ static bool import_spawn_files(const char *map, const DWORD stdh[3]) {
     return true;
 }
 #endif
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+#include "arm64_locks.inc"
+#endif
 static A hc_close(A fd, A, A, A, A, A) {
     std::shared_ptr<void> sock;   /* closed (the last reference) outside the table's lock */
     {
         std::lock_guard<std::mutex> l(g_fdmu);
         if (fd < 0 || fd >= (A)g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
         Fd &f = g_fds[fd];
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        if (f.file_lock) scion_locks_close(f);
+#endif
         if (f.find != INVALID_HANDLE_VALUE) FindClose(f.find);
         if (f.h != INVALID_HANDLE_VALUE && !f.borrowed) CloseHandle(f.h);
         sock = std::move(f.sock_owner);
@@ -422,8 +526,22 @@ static A hc_stat(A dirfd, A path, A stp, A flags, A, A) {
 }
 static A hc_dup(A fd, A want, A, A, A, A) {
     Fd *f = fd_get(fd); if (!f) return -D_EBADF;
+    TRACE("dup descriptor %lld kind %d destination %lld\n", (long long)fd, (int)f->kind, (long long)want);
+    if (fd == want) return fd;
     Fd n = *f; n.find = INVALID_HANDLE_VALUE; n.borrowed = false;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    n.close_on_exec = false;
+    if (f->kind == FD_KQ) {
+        extern bool scion_kqueue_dup(int, int);
+        if (want >= 0) hc_close(want, 0, 0, 0, 0, 0);
+        int dest = fd_alloc(std::move(n), (int)want);
+        if (scion_kqueue_dup((int)fd, dest)) return dest;
+        hc_close(dest, 0, 0, 0, 0, 0);
+        return -D_EBADF;
+    }
+#else
     if (f->kind == FD_KQ) return -D_EBADF;   /* ponytail: kqueue state is per descriptor (net.cpp) */
+#endif
     if (f->kind != FD_SOCK && !DuplicateHandle(GetCurrentProcess(), f->h, GetCurrentProcess(), &n.h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return err_from_win();
     if (want >= 0) hc_close(want, 0, 0, 0, 0, 0);
     return fd_alloc(std::move(n), (int)want);
@@ -535,6 +653,103 @@ struct GuestReservation {
 };
 static std::map<uint64_t,GuestReservation> guest_reservations;
 static constexpr uint64_t guest_page_mask = 16383;
+// File views share the reservation lock, but never enter the VirtualAlloc
+// registry or the separate Mach memory-entry table. Windows requires each
+// view to start at a 64 KiB file offset. Hide any extra leading pages.
+struct GuestFileView {
+    uint64_t start; // first guest byte, excluding the hidden prefix
+    GuestReservation pages;
+    std::shared_ptr<void> file; // survives close(fd) and a concurrent msync
+    bool writable;
+};
+static std::map<uint64_t,GuestFileView> guest_file_views; // actual allocation base
+static A map_shared_file(A addr, A len, A prot, A flags, A fd, A off) {
+    if (len <= 0 || off < 0 || (off & guest_page_mask) || (flags & D_MAP_PRIVATE)) return -D_EINVAL;
+    if (prot & ~(D_PROT_READ | D_PROT_WRITE)) return -D_EACCES;
+    uint64_t n = ((uint64_t)len + guest_page_mask) & ~guest_page_mask;
+    uint64_t start = (uint64_t)off & ~65535ull, extra = (uint64_t)off - start;
+    bool fixed = (flags & D_MAP_FIXED) != 0;
+    bool aligned = addr > (A)extra && ((addr - extra) & 65535) == 0 && (uint64_t)addr+n >= (uint64_t)addr;
+    if (fixed && !aligned) return -D_EINVAL;
+    HANDLE copy = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_fdmu);
+        if (fd < 0 || fd >= (A)g_fds.size() || g_fds[fd].kind != FD_FILE) return -D_EBADF;
+        const auto &f = g_fds[fd];
+        if (f.write_only) return -D_EACCES;
+        if (GetFileType(f.h) != FILE_TYPE_DISK) return -19; // ENODEV
+        if (!DuplicateHandle(GetCurrentProcess(),f.h,GetCurrentProcess(),&copy,0,FALSE,DUPLICATE_SAME_ACCESS))
+            return err_from_win();
+    }
+    std::shared_ptr<void> file(copy,[](HANDLE h) { CloseHandle(h); });
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(copy,&size)) return err_from_win();
+    // Resource files frequently end in a partial Darwin page. Ask the
+    // section for bytes up to EOF, without extending a read-only file.
+    if (off > size.QuadPart || len > size.QuadPart - off) return -D_EINVAL;
+    uint64_t bytes = std::min(n,(uint64_t)(size.QuadPart - off));
+    if (bytes != n) {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        uint64_t mask = info.dwPageSize - 1;
+        n = (bytes + mask) & ~mask;
+    }
+    // Ask Windows for the maximum protection the existing file handle
+    // grants. A read-only descriptor must never gain write permission.
+    HANDLE section = CreateFileMappingW(copy,nullptr,PAGE_READWRITE,0,0,nullptr);
+    bool writable = section != nullptr;
+    if (!section && !(prot & D_PROT_WRITE))
+        section = CreateFileMappingW(copy,nullptr,PAGE_READONLY,0,0,nullptr);
+    if (!section) return err_from_win();
+    DWORD access = writable ? FILE_MAP_WRITE : FILE_MAP_READ;
+    std::lock_guard<std::mutex> lock(reservation_mutex);
+    void *base = nullptr;
+    if (aligned) base = MapViewOfFileEx(section,access,(DWORD)(start >> 32),(DWORD)start,bytes+extra,
+                                       (void *)(addr-extra));
+    if (!base && !fixed) base = MapViewOfFile(section,access,(DWORD)(start >> 32),(DWORD)start,bytes+extra);
+    DWORD error = base ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(section); // the view keeps its own section reference
+    if (!base) return fixed ? -D_ENOMEM : err_from_win(error);
+    uint64_t guest = (uint64_t)base + extra;
+    DWORD ignored;
+    if ((extra && !VirtualProtect(base,extra,PAGE_NOACCESS,&ignored)) ||
+        !VirtualProtect((void *)guest,n,winprot(prot),&ignored)) {
+        UnmapViewOfFile(base);
+        return -D_EACCES;
+    }
+    guest_file_views.emplace((uint64_t)base,GuestFileView{guest,{n,{{guest,guest+n}}},std::move(file),writable});
+    TRACE("shared file map fd=%lld offset=%lld length=%llu writable=%d\n",
+          (long long)fd,(long long)off,(unsigned long long)n,(int)writable);
+    return (A)guest;
+}
+static A sync_file_view(uint64_t a, uint64_t len, int flags) {
+    constexpr int async = 1, invalidate = 2, sync = 16;
+    if ((a & guest_page_mask) || !len || len > UINT64_MAX-a ||
+        (flags & ~(async | invalidate | sync)) || ((flags & async) && (flags & sync))) return -D_EINVAL;
+    if (flags & invalidate) return -45; // no equivalent cache invalidation guarantee
+    std::shared_ptr<void> flush;
+    {
+        std::lock_guard<std::mutex> lock(reservation_mutex);
+        auto it = guest_file_views.upper_bound(a);
+        if (it == guest_file_views.begin()) return -D_ENOMEM;
+        auto &view = (--it)->second;
+        if (!view.pages.covers(a,a+len)) return -D_ENOMEM;
+        if (!FlushViewOfFile((void *)a,len)) return err_from_win();
+        if (view.writable && !(flags & async)) flush = view.file;
+    }
+    // Keep the file alive, but do not serialize unrelated memory operations
+    // behind the synchronous storage flush.
+    if (flush && !FlushFileBuffers(flush.get())) return err_from_win();
+    return 0;
+}
+extern "C" int scion_file_msync(void *addr, size_t length, int flags) {
+    A rc = sync_file_view((uint64_t)addr,length,flags);
+    return rc < 0 ? native_platform::guest_error((int)-rc) : 0;
+}
+// On the native main thread the bottom guest page is reserved for
+// language runtimes that install their own stack guard. Windows keeps
+// its stack limit and guard lower down, outside the advertised 8 MiB.
+static thread_local uint64_t main_guard = 0;
 static A hc_munmap(A,A,A,A,A,A);
 #else
 static constexpr uint64_t guest_page_mask = 4095;
@@ -543,6 +758,8 @@ static A hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
     DWORD wp = winprot(prot);
     bool commit = (prot & 7) != 0;
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+    if ((flags & D_MAP_SHARED) && !(flags & D_MAP_ANON))
+        return map_shared_file(addr,len,prot,flags,fd,off);
     if (!(flags & D_MAP_ANON)) {
         Fd *f = fd_get(fd);
         if (!f || f->kind != FD_FILE) return -D_EBADF;
@@ -557,6 +774,15 @@ static A hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     if (flags & D_MAP_FIXED) {
         if (!addr || (addr & guest_page_mask) || (uint64_t)addr + n < (uint64_t)addr) return -D_EINVAL;
+        if (main_guard && (uint64_t)addr == main_guard && n == guest_page_mask+1 &&
+            (flags & D_MAP_ANON) && (flags & D_MAP_PRIVATE) && (prot == 0 || prot == 3)) {
+            DWORD old;
+            if (!VirtualProtect((void *)addr, n, PAGE_READWRITE, &old)) return -D_ENOMEM;
+            memset((void *)addr, 0, n);
+            if (!prot && !VirtualProtect((void *)addr, n, PAGE_NOACCESS, &old)) return -D_ENOMEM;
+            TRACE("mapped main guest stack guard (%llu bytes)\n", (unsigned long long)n);
+            return addr;
+        }
     } else if (addr & 65535) addr = 0; // Windows would round the requested hint down.
 #endif
     void *p = nullptr;
@@ -606,7 +832,7 @@ static A hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
         guest_reservations[(uint64_t)p] = {n,{{(uint64_t)p,(uint64_t)p+n}}};
     }
 #endif
-    if (fd >= 0 && !(flags & D_MAP_ANON)) { /* ponytail: private copy of the file, no shared mappings */
+    if (fd >= 0 && !(flags & D_MAP_ANON)) { /* Private copy of the file. */
         Fd *f = fd_get(fd); if (!f) return -D_EBADF;
         DWORD prev;
 #ifdef SCION_WINDOWS_ARM64_NATIVE
@@ -638,6 +864,24 @@ static A hc_munmap(A addr, A len, A, A, A, A) {
     std::lock_guard<std::mutex> lock(reservation_mutex);
     bool ok = each_region(addr,n,[](uint64_t a,uint64_t l,MEMORY_BASIC_INFORMATION &mi) {
         if (mi.State == MEM_FREE) return true;
+        auto mapped = guest_file_views.find((uint64_t)mi.AllocationBase);
+        if (mapped != guest_file_views.end()) {
+            auto &pages = mapped->second.pages;
+            // A later munmap can cover a previously released hole. It
+            // cannot include the hidden prefix of a Windows file view.
+            if (a < mapped->second.start || a+l > mapped->second.start+pages.length) return false;
+            if (pages.live.begin()->first >= a && pages.live.rbegin()->second <= a+l) {
+                if (!UnmapViewOfFile(mi.AllocationBase)) return false;
+                guest_file_views.erase(mapped);
+            } else {
+                // Windows cannot unmap a subrange. Protect released pages
+                // until the final live subrange releases the entire view.
+                DWORD old;
+                if (!VirtualProtect((void *)a,l,PAGE_NOACCESS,&old)) return false;
+                pages.replace(a,a+l,false);
+            }
+            return true;
+        }
         auto it = guest_reservations.find((uint64_t)mi.AllocationBase);
         if (it == guest_reservations.end()) return false;
         if (mi.State == MEM_COMMIT && !VirtualFree((void *)a,l,MEM_DECOMMIT)) return false;
@@ -674,20 +918,39 @@ static A hc_munmap(A addr, A len, A, A, A, A) {
 }
 static A hc_mprotect(A addr, A len, A prot, A, A, A) {
     DWORD wp = winprot(prot);
+    uint64_t length = ((uint64_t)len + guest_page_mask) & ~guest_page_mask;
     /* an alias (mach_vm_remap without copy) is only a translation: protect the pages it shows.
      * ponytail: so both mappings change, and the range is assumed to lie in one alias */
     if (g_guest_arm) addr = (A)arm64_translate((uint64_t)addr);
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     if (len < 0 || (addr & guest_page_mask)) return -D_EINVAL;
     std::lock_guard<std::mutex> lock(reservation_mutex);
-    if (!each_region(addr,(len + guest_page_mask) & ~guest_page_mask,
-                     [](uint64_t a,uint64_t l,MEMORY_BASIC_INFORMATION &mi) {
+    A denied = -D_ENOMEM;
+    auto next = guest_file_views.upper_bound(addr);
+    if (next != guest_file_views.begin()) {
+        const auto &view = std::prev(next)->second;
+        uint64_t end = view.start + view.pages.length;
+        if ((uint64_t)addr >= view.start && (uint64_t)addr < end && (uint64_t)len <= end-addr)
+            length = std::min(length,end-addr);
+    }
+    if (!each_region(addr,length,
+                     [&](uint64_t a,uint64_t l,MEMORY_BASIC_INFORMATION &mi) {
         if (mi.State == MEM_FREE) return false;
+        auto mapped = guest_file_views.find((uint64_t)mi.AllocationBase);
+        if (mapped != guest_file_views.end()) {
+            if (!mapped->second.pages.covers(a,a+l)) return false;
+            if ((prot & ~(D_PROT_READ | D_PROT_WRITE)) ||
+                ((prot & D_PROT_WRITE) && !mapped->second.writable)) {
+                denied = -D_EACCES;
+                return false;
+            }
+            return true;
+        }
         auto it = guest_reservations.find((uint64_t)mi.AllocationBase);
         return it == guest_reservations.end() || it->second.covers(a,a+l);
-    })) return -D_ENOMEM;
+    })) return denied;
 #endif
-    bool ok = each_region(addr, (len + guest_page_mask) & ~guest_page_mask, [&](uint64_t a, uint64_t l, MEMORY_BASIC_INFORMATION &mi) {
+    bool ok = each_region(addr, length, [&](uint64_t a, uint64_t l, MEMORY_BASIC_INFORMATION &mi) {
         if (mi.State == MEM_RESERVE) return VirtualAlloc((void *)a, l, MEM_COMMIT, wp) != nullptr;
         DWORD old; bool r = VirtualProtect((void *)a, l, wp, &old) != 0;
         if (g_guest_arm && r && ((old | wp) & 0xF0)) arm64_invalidate(a, l);   /* executable code may have changed */
@@ -700,7 +963,15 @@ static void prof_report();
 A hc_exit(A code, A, A, A, A, A) {
     TRACE("exit(%lld)\n", (long long)code);
     prof_report();
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (getenv("SCION_CHILD_DIAGNOSTICS") && getenv("SCION_RAW_ARGS"))
+        fprintf(stderr,"[scion] guest child pid=%lu exit=%lld\n",GetCurrentProcessId(),(long long)code);
+#endif
     if (g_guest_arm) arm64_exit();
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    // Scion encodes fatal Darwin signals and abort as 128 + signal.
+    if (code <= 128 || code >= 160) finish_spawn_stdio();
+#endif
     if (g_trace && !g_missing.empty()) for (auto &m : g_missing) fprintf(stderr, "[scion] unimplemented import: %s\n", m.c_str());
     fflush(stdout); fflush(stderr);
     /* guest atexit handlers already ran (libSystem's exit); skip DLL teardown: Vulkan drivers can deadlock in it
@@ -1175,6 +1446,26 @@ hostfn g_hc[HC_COUNT] = {
     HOSTCALLS(HC_IMPL)
 #undef HC_IMPL
 };
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+// Opt-in diagnostics for opaque errors from language runtimes. Record
+// just the operation and error number, never pointers or buffer contents.
+static const char *call_names[] = {
+#define HC_NAME(n) #n,
+    HOSTCALLS(HC_NAME)
+#undef HC_NAME
+};
+template<int N> static A trace_call(A a,A b,A c,A d,A e,A f) {
+    A result = g_hc[N](a,b,c,d,e,f);
+    if (result < 0 && result >= -4095)
+        fprintf(stderr, "[scion] hostcall %s -> %lld\n", call_names[N], (long long)result);
+    return result;
+}
+static hostfn trace_hc[] = {
+#define HC_TRACE(n) trace_call<HC_##n>,
+    HOSTCALLS(HC_TRACE)
+#undef HC_TRACE
+};
+#endif
 
 static std::mutex g_thrmu;
 static std::vector<struct gthread *> g_threads; /* mach thread port = 0x1000 + index */
@@ -1375,6 +1666,21 @@ static A hc_realpath(A path, A out, A fd, A, A, A) {   /* path == 0: the path of
     return 0;
 }
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+// Set the mode on the Windows pipe itself so dup() and posix_spawn()
+// share the flag, and another reader cannot drain a peek before read().
+int64_t scion_file_flags(int fd, int flags) {
+    std::lock_guard<std::mutex> lock(g_fdmu);
+    if (fd < 0 || (size_t)fd >= g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
+    auto &f = g_fds[fd];
+    if (f.kind != FD_FILE || GetFileType(f.h) != FILE_TYPE_PIPE) return D_O_RDWR;
+    DWORD mode = 0;
+    if (!GetNamedPipeHandleStateW(f.h, &mode, nullptr, nullptr, nullptr, nullptr, 0)) return err_from_win();
+    if (flags >= 0 && !!(flags & D_O_NONBLOCK) != !!(mode & PIPE_NOWAIT)) {
+        mode = (mode & PIPE_READMODE_MESSAGE) | ((flags & D_O_NONBLOCK) ? PIPE_NOWAIT : PIPE_WAIT);
+        if (!SetNamedPipeHandleState(f.h, &mode, nullptr, nullptr)) return err_from_win();
+    }
+    return (f.write_only ? D_O_WRONLY : 0) | ((mode & PIPE_NOWAIT) ? D_O_NONBLOCK : 0);
+}
 int64_t scion_pipe_readable(int fd) {
     std::lock_guard<std::mutex> lock(g_fdmu);
     if (fd < 0 || (size_t)fd >= g_fds.size()) return -D_EBADF;
@@ -1388,7 +1694,7 @@ int64_t scion_pipe_readable(int fd) {
 #endif
 static A hc_pipe(A fds, A, A, A, A, A) {
     HANDLE r, w; if (!CreatePipe(&r, &w, nullptr, 0)) return err_from_win();
-    Fd fr; fr.kind = FD_FILE; fr.h = r; Fd fw; fw.kind = FD_FILE; fw.h = w;
+    Fd fr; fr.kind = FD_FILE; fr.h = r; Fd fw; fw.kind = FD_FILE; fw.h = w; fw.write_only = true;
     ((int *)fds)[0] = fd_alloc(std::move(fr)); ((int *)fds)[1] = fd_alloc(std::move(fw));
     return 0;
 }
@@ -1435,6 +1741,18 @@ asm(".globl jump_unixthread\njump_unixthread:\n mov %rcx, %rsp\n xor %eax, %eax\
 static DWORD WINAPI guest_main(void *p) {
     Startup &s = *(Startup *)p;
     struct gthread *t = enter_gthread(alloc_gthread());
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (t->stack_size >= (8u << 20) + 32768u) {
+        uint64_t start = (t->stack_top - (8u << 20)) & ~guest_page_mask;
+        MEMORY_BASIC_INFORMATION stack{};
+        if (VirtualQuery((void *)start, &stack, sizeof(stack)) &&
+            stack.State == MEM_COMMIT && stack.Protect == PAGE_READWRITE &&
+            start + guest_page_mask < (uintptr_t)stack.BaseAddress + stack.RegionSize) {
+            main_guard = start;
+            t->stack_size = t->stack_top - start;
+        }
+    }
+#endif
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), (HANDLE *)&t->handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
     /* kernel layout, contiguous: argc, argv..., 0, envp..., 0, apple..., 0 (Go walks argv past argc to find envp) */
     std::vector<uint64_t> frame{(uint64_t)s.argc};
@@ -1608,9 +1926,18 @@ int wmain(int wargc, wchar_t **wargv) {
     g_fds.resize(3);
     DWORD stdh[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (const char *map = getenv("SCION_SPAWN_IPC")) {
+        if (wargc < 3 || !getenv("SCION_RAW_ARGS") || !getenv("SCION_SPAWN_FDS") || !import_spawn_ipc(map))
+            die("Invalid child IPC grant");
+        _putenv_s("SCION_SPAWN_IPC", "");
+    }
     if (const char *map = getenv("SCION_SPAWN_FDS")) {
         if (wargc < 3 || !getenv("SCION_RAW_ARGS") || !import_spawn_files(map, stdh))
             die("Invalid child file descriptor map");
+        if (const char *sockets = getenv("SCION_SPAWN_SOCKETS")) {
+            if (!import_spawn_sockets(sockets)) die("Invalid child socketpair grant");
+            _putenv_s("SCION_SPAWN_SOCKETS", "");
+        }
         _putenv_s("SCION_SPAWN_FDS", "");
     } else
 #endif
@@ -1651,7 +1978,8 @@ int wmain(int wargc, wchar_t **wargv) {
         for (int i = 0; i < HC_COUNT; i++) table[i] = (uint64_t)(g_arm_thunks + 2 * i);
         g_missing_stub = (uint64_t)(g_arm_thunks + 2 * HC_exit); /* exit(x0) */
 #else
-        for (int i = 0; i < HC_COUNT; i++) table[i] = (uint64_t)g_hc[i];
+        auto *calls = getenv("SCION_TRACE_ERRORS") ? trace_hc : g_hc;
+        for (int i = 0; i < HC_COUNT; i++) table[i] = (uint64_t)calls[i];
         g_missing_stub = native_missing_import("<unknown>");
 #endif
     } else {
@@ -1672,18 +2000,37 @@ int wmain(int wargc, wchar_t **wargv) {
     for (int i = raw ? 3 : 2; i < wargc; i++) s.argv.push_back(raw ? narrow(wargv[i]) : conv_arg(narrow(wargv[i])));
     s.argc = (int)s.argv.size();
     wchar_t *env = GetEnvironmentStringsW();
+    bool haveHome = false, haveTemp = false;
+    std::string fallbackHome, fallbackTemp;
     for (wchar_t *e = env; *e; e += wcslen(e) + 1) {
         std::string kv = narrow(e);
         if (kv[0] == '=' || !_strnicmp(kv.c_str(), "SCION_RAW_ARGS=", 15) ||
-            !_strnicmp(kv.c_str(), "SCION_SPAWN_FDS=", 16)) continue;
+            !_strnicmp(kv.c_str(), "SCION_SPAWN_FDS=", 16) ||
+            !_strnicmp(kv.c_str(), "SCION_SPAWN_IPC=", 16) ||
+            !_strnicmp(kv.c_str(), "SCION_SPAWN_SOCKETS=", 20)) continue;
         std::string k = kv.substr(0, kv.find('='));
-        if (k == "USERPROFILE") s.envp.push_back("HOME=" + win_to_darwin(kv.substr(k.size() + 1)));
-        if (k == "TEMP") s.envp.push_back("TMPDIR=" + win_to_darwin(kv.substr(k.size() + 1)));
+        if (!_stricmp(k.c_str(),"USERPROFILE")) fallbackHome = win_to_darwin(kv.substr(k.size()+1));
+        if (!_stricmp(k.c_str(),"TEMP")) fallbackTemp = win_to_darwin(kv.substr(k.size()+1));
+        if (!_stricmp(k.c_str(),"HOME") || !_stricmp(k.c_str(),"TMPDIR")) {
+            bool home = !_stricmp(k.c_str(),"HOME");
+            if (home ? haveHome : haveTemp) continue;
+            (home ? haveHome : haveTemp) = true;
+            auto value = kv.substr(k.size()+1);
+            if (value.size() >= 3 && value[1] == ':' && (value[2] == '\\' || value[2] == '/'))
+                value = win_to_darwin(value);
+            kv = std::string(home ? "HOME=" : "TMPDIR=") + value;
+        }
         s.envp.push_back(kv);
     }
     FreeEnvironmentStringsW(env);
+    if (!haveHome && !fallbackHome.empty()) s.envp.push_back("HOME=" + fallbackHome);
+    if (!haveTemp && !fallbackTemp.empty()) s.envp.push_back("TMPDIR=" + fallbackTemp);
     s.apple.push_back("executable_path=" + s.argv[0]);
-    HANDLE h = CreateThread(nullptr, 8 << 20, guest_main, &s, 0, nullptr); /* 8 MB committed main stack */
+    SIZE_T main_commit = 8 << 20;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    main_commit += 65536;
+#endif
+    HANDLE h = CreateThread(nullptr, main_commit, guest_main, &s, 0, nullptr);
     if (!h) die("could not create the guest main thread");
     /* SCION_THREAD_DUMP=<s>: every <s> seconds, where each guest thread is (pc, lr and its frame chain, by image and
      * nearest exported symbol), with its slow memory accesses and JIT compilation per second: for programs that hang
