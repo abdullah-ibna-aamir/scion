@@ -312,7 +312,7 @@ Image *load_all(const std::string &main_path) {
     // The constant literal @{} uses a global object in newer SDKs.
     // Its layout is fixed by NSConstantDictionary in foundation/constlit.m.
     if (Image *foundation = find_image("/Foundation.dylib")) {
-        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib", "libScionTLS.dylib"}) {
+        for (auto name : {"libScionCF.dylib", "libScionBundle.dylib", "libScionRunLoop.dylib", "libScionTLS.dylib", "libScionFSEvents.dylib"}) {
             auto path = g_lib_dir + "/" + name;
             if (!file_exists(path)) continue;
             Image *extra = load_rec(path, cpu);
@@ -321,7 +321,7 @@ Image *load_all(const std::string &main_path) {
             // placeholders intended for Go command-line tools.
             for (auto &[sym, value] : extra->syms) {
                 if (!sym.rfind("_CF", 0)) foundation->syms.try_emplace(sym, value);
-                if (!sym.rfind("_notify_", 0)) g_libsys->syms[sym] = value;
+                if (!sym.rfind("_notify_", 0) || !sym.rfind("_FSEvent", 0)) g_libsys->syms[sym] = value;
             }
         }
         static uint64_t empty_dict[5]{};

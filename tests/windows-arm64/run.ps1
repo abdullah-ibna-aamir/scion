@@ -164,6 +164,7 @@ if ($Supplements) {
         @{ Name='ports';    Source='ports\test.c';           Libs=@('Ports');           Expected='PORTS OK: 8192 lifetimes on 8 threads' }
         @{ Name='dispatch'; Source='ports\dispatch-test.c'; Libs=@('Ports');           Expected='DISPATCH OK:' }
         @{ Name='parent_ipc'; Source='ports\parent-ipc-test.c'; Libs=@('Ports');       Expected='PARENT IPC OK:' }
+        @{ Name='fsevents'; Source='fsevents\test.m'; Libs=@('FSEvents'); Expected='FSEVENTS OK:' }
         @{ Name='runloop';  Source='runloop\test.m';         Libs=@('RunLoop');         Expected='(?s)SOURCE OK:.*OBSERVER OK:.*RUNLOOP OK:' }
         @{ Name='reachability'; Source='runloop\reachability-test.m'; Libs=@('RunLoop'); Expected='REACHABILITY OK:' }
         @{ Name='power';    Source='runloop\power-test.m';   Libs=@('RunLoop');         Expected='POWER REGISTER OK:' }

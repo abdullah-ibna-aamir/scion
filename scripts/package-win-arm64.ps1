@@ -161,7 +161,7 @@ try {
         Copy-Item -LiteralPath "$dest\$framework.dylib" -Destination "$stage\lib\$framework.dylib" -Force
     }
     # Build only runtime modules. arm64-spawn is a host/guest test pair.
-    $modules = foreach ($name in 'bundle','cf','ports','runloop','zones','tls') {
+    $modules = foreach ($name in 'bundle','cf','ports','runloop','zones','tls','fsevents') {
         Get-Item -LiteralPath "$repo\compat\arm64-$name"
     }
     foreach ($module in $modules) {
@@ -176,7 +176,7 @@ try {
             Copy-Item -LiteralPath $product.FullName -Destination "$stage\lib"
         }
     }
-    foreach ($lib in 'Bundle','CF','Ports','RunLoop','Zones','TLS') {
+    foreach ($lib in 'Bundle','CF','Ports','RunLoop','Zones','TLS','FSEvents') {
         if (!(Test-Path -LiteralPath "$stage\lib\libScion$lib.dylib")) { throw "Missing ARM64 $lib supplement" }
     }
     foreach ($library in (Get-ChildItem -LiteralPath "$stage\lib" -File -Filter '*.dylib')) {
