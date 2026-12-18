@@ -146,6 +146,7 @@ enum {
                                text of UI_DROPPED 2) the thing whose id is x | y << 32 */
     UI_EV_OPEN,             /* the app was opened again (scion.h, mw_open_running): ask with UI_DROPPED 1 */
     UI_EV_APPEARANCE,       /* the system went a = 1 dark, 0 light */
+    UI_EV_SCREEN_CHANGE,     /* Windows display topology changed */
 };
 
 /* NSEventModifierFlags */

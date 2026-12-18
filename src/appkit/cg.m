@@ -77,8 +77,10 @@ CGPoint CGPointApplyAffineTransform(CGPoint p, CGAffineTransform t) { return CGP
 /* ======================================================================= CGColor, CGColorSpace (Objective-C objects: CFRetain/CFRelease work) */
 @interface _MWCGColor : NSObject { @public CGFloat _c[4]; size_t _n; } @end
 @implementation _MWCGColor @end
-@interface _MWCGColorSpace : NSObject { @public size_t _n; } @end
-@implementation _MWCGColorSpace @end
+@interface _MWCGColorSpace : NSObject { @public size_t _n; NSString *_name; } @end
+@implementation _MWCGColorSpace
+- (void)dealloc { [_name release]; [super dealloc]; }
+@end
 static CGColorRef color(size_t n, CGFloat a, CGFloat b, CGFloat c, CGFloat d) {
     _MWCGColor *x = [[_MWCGColor alloc] init];
     x->_n = n; x->_c[0] = a; x->_c[1] = b; x->_c[2] = c; x->_c[3] = d;
@@ -110,13 +112,67 @@ CGColorRef CGColorCreateCopyWithAlpha(CGColorRef c, CGFloat a) {
 static CGColorSpaceRef space(size_t n) { _MWCGColorSpace *s = [[_MWCGColorSpace alloc] init]; s->_n = n; return (CGColorSpaceRef)s; }
 CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void) { return space(3); }
 CGColorSpaceRef CGColorSpaceCreateDeviceGray(void) { return space(1); }
-CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef n) { return space([(NSString *)n rangeOfString:@"Gray"].location != NSNotFound ? 1 : 3); }
+CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef n) {
+    if (!n) return NULL;
+    CGColorSpaceRef s = space([(NSString *)n rangeOfString:@"Gray"].location != NSNotFound ? 1 : 3);
+    ((_MWCGColorSpace *)s)->_name = [(NSString *)n copy];
+    return s;
+}
+CGColorSpaceRef CGDisplayCopyColorSpace(CGDirectDisplayID display) {
+    return display && display <= [[NSScreen screens] count] ? CGColorSpaceCreateWithName(kCGColorSpaceSRGB) : NULL;
+}
+CFStringRef CGColorSpaceCopyName(CGColorSpaceRef s) {
+    return s ? (CFStringRef)[((_MWCGColorSpace *)s)->_name copy] : NULL;
+}
+// Named spaces describe the renderer's working colors, without an embedded profile.
+CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef s) { return NULL; }
 size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef s) { return s ? ((_MWCGColorSpace *)s)->_n : 0; }
 CGColorSpaceRef CGColorSpaceRetain(CGColorSpaceRef s) { if (s) [(id)s retain]; return s; }
 void CGColorSpaceRelease(CGColorSpaceRef s) { if (s) [(id)s release]; }
 
 /* ======================================================================= displays, cursor */
 CGDirectDisplayID CGMainDisplayID(void) { return 1; }
+// Each NSScreen represents one distinct desktop source, even if the
+// hardware is duplicating that source to several physical outputs.
+CGDirectDisplayID CGDisplayMirrorsDisplay(CGDirectDisplayID display) { return 0; }
+int CGDisplayUsesForceToGray(void) { return 0; }
+uint32_t CGDisplayIDToOpenGLDisplayMask(CGDirectDisplayID d) {
+    return d && d <= 32 && d <= [[NSScreen screens] count] ? 1u << (d-1) : 0;
+}
+typedef void (*DisplayCallback)(CGDirectDisplayID,uint32_t,void *);
+typedef struct { DisplayCallback fn; void *context; } DisplayListener;
+static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
+static DisplayListener listeners[64];
+static unsigned listener_count;
+CGError CGDisplayRegisterReconfigurationCallback(DisplayCallback fn,void *context) {
+    if (!fn) return kCGErrorFailure;
+    pthread_mutex_lock(&display_lock);
+    int ok = listener_count < 64;
+    if (ok) listeners[listener_count++] = (DisplayListener){fn,context};
+    pthread_mutex_unlock(&display_lock);
+    return ok ? kCGErrorSuccess : kCGErrorFailure;
+}
+CGError CGDisplayRemoveReconfigurationCallback(DisplayCallback fn,void *context) {
+    pthread_mutex_lock(&display_lock);
+    for (unsigned i=0;i<listener_count;++i) {
+        if (listeners[i].fn != fn || listeners[i].context != context) continue;
+        listeners[i] = listeners[--listener_count];
+        pthread_mutex_unlock(&display_lock);
+        return kCGErrorSuccess;
+    }
+    pthread_mutex_unlock(&display_lock);
+    return kCGErrorFailure;
+}
+void mw_display_callbacks(unsigned old_count, unsigned new_count) {
+    DisplayListener list[64];
+    pthread_mutex_lock(&display_lock);
+    unsigned n = listener_count;
+    memcpy(list,listeners,n*sizeof(*list));
+    pthread_mutex_unlock(&display_lock);
+    for (unsigned i=0;i<n;++i)
+        for (unsigned d=1;d<=old_count || d<=new_count;++d)
+            list[i].fn(d,d>new_count ? 32 : d>old_count ? 16 : 8,list[i].context);
+}
 static CGError list_displays(uint32_t max, CGDirectDisplayID *d, uint32_t *count) {
     uint32_t n = (uint32_t)[[NSScreen screens] count];
     if (count) *count = d ? (n < max ? n : max) : n;

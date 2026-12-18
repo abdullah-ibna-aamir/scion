@@ -58,7 +58,10 @@ static void load_screens(void) {
 CGFloat mw_scale0(void) { if (!g_screens) load_screens(); return g_s0; }
 CGFloat mw_height0(void) { if (!g_screens) load_screens(); return g_h0; }
 void mw_screens_changed(void) {
+    extern void mw_display_callbacks(unsigned old_count, unsigned new_count);
+    unsigned old_count = (unsigned)[g_screens count];
     load_screens();
+    mw_display_callbacks(old_count,(unsigned)[g_screens count]);
     [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidChangeScreenParametersNotification object:NSApp];
 }
 
@@ -72,6 +75,7 @@ void mw_screens_changed(void) {
 }
 + (NSScreen *)deepestScreen { return [self mainScreen]; }
 + (BOOL)screensHaveSeparateSpaces { return NO; }
+- (NSColorSpace *)colorSpace { return [NSColorSpace sRGBColorSpace]; }
 - (NSRect)frame { return _frame; }
 - (NSRect)visibleFrame { return _visible; }
 - (CGFloat)backingScaleFactor { return _scale; }
@@ -272,6 +276,7 @@ void mw_appearance_changed(NSWindow *w) {
 static void handle(const MwEvent *h) {
     if (h->type == UI_EV_MENU || h->type == UI_EV_MENU_OPEN) { mw_menu_event(h); return; }
     if (h->type == UI_EV_QUIT) { [NSApp terminate:nil]; return; }
+    if (h->type == UI_EV_SCREEN_CHANGE) { mw_screens_changed(); return; }
     if (h->type == UI_EV_STATUS) { mw_status_event(h); return; }
     if (h->type == UI_EV_APPEARANCE) {
         [NSApp willChangeValueForKey:@"effectiveAppearance"]; g_dark = h->a != 0; [NSApp didChangeValueForKey:@"effectiveAppearance"];
@@ -769,6 +774,9 @@ N(NSMenuDidSendActionNotification) N(NSMenuWillSendActionNotification) N(NSWorks
 N(NSWorkspaceWillSleepNotification) N(NSWorkspaceDidWakeNotification) N(NSWorkspaceScreensDidSleepNotification) N(NSWorkspaceScreensDidWakeNotification)
 N(NSSystemColorsDidChangeNotification) N(NSMenuDidBeginTrackingNotification) N(NSMenuDidEndTrackingNotification)
 N(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification)
+N(NSPreferredScrollerStyleDidChangeNotification) N(NSScreenColorSpaceDidChangeNotification)
+N(NSWorkspaceActiveSpaceDidChangeNotification) N(NSWorkspaceSessionDidResignActiveNotification)
+N(NSWorkspaceSessionDidBecomeActiveNotification) N(NSTextInputContextKeyboardSelectionDidChangeNotification)
 N(NSFontTextStyleLargeTitle) N(NSFontTextStyleTitle1) N(NSFontTextStyleTitle2) N(NSFontTextStyleTitle3) N(NSFontTextStyleHeadline)
 N(NSFontTextStyleSubheadline) N(NSFontTextStyleBody) N(NSFontTextStyleCallout) N(NSFontTextStyleFootnote) N(NSFontTextStyleCaption1) N(NSFontTextStyleCaption2)
 N(NSModalPanelRunLoopMode) N(NSEventTrackingRunLoopMode)
