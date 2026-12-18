@@ -155,6 +155,8 @@ try {
         & "$PSScriptRoot\build-win-arm64.ps1" -Llvm $Llvm -Output $stage -CleanBuild
     }
     Assert-Arm64Host "$stage\scion.exe"
+    & "$PSScriptRoot\build-objc-arm64.ps1" -Llvm $Llvm -GuestDir $stage -Output "$temp\objc"
+    Copy-Item -LiteralPath "$temp\objc\libobjc.A.dylib" -Destination "$stage\lib\libobjc.A.dylib" -Force
     foreach ($framework in 'Foundation','AppKit') {
         $dest = "$temp\$framework"
         & "$PSScriptRoot\build-foundation-arm64.ps1" -Llvm $Llvm -GuestDir $stage -Output $dest -AppKit:($framework -eq 'AppKit')
@@ -205,8 +207,8 @@ together. Scion executes guest code with your user permissions. Use trusted
 inputs only. The launcher keeps a profile and failure logs under
 %LOCALAPPDATA%\ScionHexFiend.
 
-Scion guest libraries are based on v0.4.1 with rebuilt Apple Silicon Foundation
-and AppKit and additional compatibility libraries. See LICENSE,
+Scion guest libraries are based on v0.4.1 with a rebuilt Apple Silicon
+Objective-C runtime, Foundation, AppKit and additional libraries. See LICENSE,
 THIRD_PARTY_NOTICES.md and licenses. Hex Fiend's notice is in
 licenses/Hex-Fiend.txt. The app's 308 regular files match the original image.
 The adjacent .scion-links file records eight internal framework links from
