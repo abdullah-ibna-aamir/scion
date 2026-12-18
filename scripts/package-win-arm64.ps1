@@ -194,6 +194,13 @@ try {
     }
     & "$PSScriptRoot\build-hex-launcher.ps1" -Llvm $Llvm -Output $stage
     Assert-Arm64Host "$stage\Hex Fiend.exe"
+    $testTools = (New-Item -ItemType Directory -Path "$stage\probes").FullName
+    foreach ($file in 'probe-win-arm64.ps1','stage-probe-container.ps1') {
+        Copy-Item -LiteralPath "$PSScriptRoot\$file" -Destination $testTools
+    }
+    foreach ($file in 'verify-zip-bundle.py','probe-electron-cli.ps1') {
+        Copy-Item -LiteralPath "$repo\tests\windows-arm64\$file" -Destination $testTools
+    }
     @"
 Scion for Windows ARM64
 Extract the entire folder before opening Hex Fiend.exe. It starts the bundled
@@ -206,6 +213,24 @@ Keep scion.exe, lib, Hex Fiend.app, Hex Fiend.app.scion-links and the sample
 together. Scion executes guest code with your user permissions. Use trusted
 inputs only. The launcher keeps a profile and failure logs under
 %LOCALAPPDATA%\ScionHexFiend.
+
+Electron and VS Code test utilities
+
+The probes folder includes a ZIP verifier for Python 3 and test scripts
+for PowerShell 7. Use only trusted, original ARM64 Mac releases. Electron
+and VS Code are separate downloads. Run the following in this folder after
+extracting the app with verify-zip-bundle.py and its official SHA-256.
+
+.\probes\probe-electron-cli.ps1 -Scion .\scion.exe -App '.\Visual Studio Code.app'
+.\probes\probe-win-arm64.ps1 -Scion .\scion.exe -App '.\Electron.app' -IsolateChildren -ShortProfile -TimeoutSeconds 12 -WindowReportSeconds 8
+
+Desktop support is experimental. A visible or painted window alone does
+not establish that a renderer works. The optional Windows child-only
+isolation probe uses a restricted read-only application copy, a fresh
+package identity without registration and a single-process job. It can
+leave a large scratch copy and local logs in the probe output folder.
+The parent remains fully trusted. The limited worker policy does not
+provide general macOS Seatbelt or network compatibility.
 
 Scion guest libraries are based on v0.4.1 with a rebuilt Apple Silicon
 Objective-C runtime, Foundation, AppKit and additional libraries. See LICENSE,
