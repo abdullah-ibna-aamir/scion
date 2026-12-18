@@ -14,7 +14,8 @@ param(
     [string] $Scion = "$PSScriptRoot\..\bin\win-arm64\scion.exe",
     [string[]] $File = @(),
     [string] $OutDir = "$PSScriptRoot\..\out\probes",
-    [ValidateRange(5,300)][int] $TimeoutSeconds = 25
+    [ValidateRange(5,300)][int] $TimeoutSeconds = 25,
+    [ValidateRange(0,299)][int] $WindowReportSeconds = 3
 )
 $ErrorActionPreference = 'Stop'
 $hostPath = (Resolve-Path -LiteralPath $Scion).Path
@@ -40,7 +41,9 @@ foreach ($key in 'HOME','USERPROFILE','LOCALAPPDATA','APPDATA') { $start.Environ
 foreach ($key in 'TMP','TEMP') { $start.Environment[$key] = $tmp }
 $start.Environment['SCION_TRACE'] = 'parent'
 $start.Environment['SCION_CHILD_DIAGNOSTICS'] = '1'
-$start.Environment['SCION_TEST_GUI'] = '3'
+if ($WindowReportSeconds -gt 0) {
+    $start.Environment['SCION_TEST_GUI'] = $WindowReportSeconds.ToString()
+}
 $start.Environment['SCION_ARCH'] = 'arm64'
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
@@ -81,6 +84,7 @@ $report = [ordered]@{
     app = $bundle.Name
     host_sha256 = (Get-FileHash -LiteralPath $hostPath).Hash
     elapsed_ms = $watch.ElapsedMilliseconds
+    window_report_seconds = $WindowReportSeconds
     direct_arm64 = $err.Contains('native ARM64 direct execution:')
     timed_out = $timedOut
     exit_code = $rc
@@ -93,6 +97,14 @@ $report = [ordered]@{
     })
     sandbox_diagnostics = @([regex]::Matches($err,'(?im)^.*(?:failed to initialize sandbox|sandbox policy unavailable|sandbox compilation failed).*$') | ForEach-Object { $_.Value.Trim() } | Select-Object -Unique -First 4)
     reached_missing_imports = $encountered
+    reached_missing_selectors = @([regex]::Matches($err,'[-+]\[[^\]\r\n]{1,256}\](?=: unrecognized selector)') |
+        ForEach-Object { $_.Value } | Sort-Object -Unique)
+    mach_send_errors = @([regex]::Matches($err,'mach_msg send[^()\r\n]*\(os/kern\) failure \((0x[0-9a-f]+)\)') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    mach_receive_errors = @([regex]::Matches($err,'mach_msg receive[^()\r\n]*\(os/kern\) failure \((0x[0-9a-f]+)\)') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    child_exits = @([regex]::Matches($err,'\[scion\] guest child pid=(\d+) exit=(-?\d+)') |
+        ForEach-Object { [ordered]@{ pid=[int]$_.Groups[1].Value; exit_code=[long]$_.Groups[2].Value } })
     fatal = @([regex]::Matches($err,'(?m)^.*(?:FATAL:|Terminating app due to uncaught exception|scion: guest exception|scion: unsupported ARM64|\[scion\] abort\(\)).*$') | ForEach-Object { $_.Value.Trim() } | Select-Object -Last 8)
 }
 [IO.File]::WriteAllLines("$run\unresolved.txt",[string[]]$missing)
