@@ -136,4 +136,25 @@ NSString *const NSAccessibilityAnnouncementKey = @"AXAnnouncementKey", *const NS
 void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *n, NSDictionary *info) {
     NSString *s = [n isEqualToString:NSAccessibilityAnnouncementRequestedNotification] ? clean(info[NSAccessibilityAnnouncementKey]) : nil;
     if (g_ax && s.length) ui(UI_AX, 0, U(s.UTF8String), 0, 0, 0);
+    if (s.length) return;
+    mw_ax_update();
+    if (!element || !n) return;
+    unsigned event;
+    if ([n isEqual:@"AXFocusedUIElementChanged"] || [n isEqual:@"AXFocusedWindowChanged"]) event = UI_AX_NOTIFY_FOCUS;
+    else if ([n isEqual:@"AXValueChanged"]) event = UI_AX_NOTIFY_VALUE;
+    else if ([n isEqual:@"AXTitleChanged"]) event = UI_AX_NOTIFY_NAME;
+    else if ([n isEqual:@"AXLayoutChanged"] || [n isEqual:@"AXRowCountChanged"]) event = UI_AX_NOTIFY_LAYOUT;
+    else if ([n isEqual:@"AXMoved"] || [n isEqual:@"AXResized"]) event = UI_AX_NOTIFY_LOCATION;
+    else if ([n hasPrefix:@"AXSelected"] && [n hasSuffix:@"Changed"]) event = UI_AX_NOTIFY_SELECTION;
+    else return;
+    for (unsigned depth=0; element && depth<128; ++depth) {
+        if ([element isKindOfClass:[NSWindow class]]) {
+            ui(UI_ACCESSIBILITY, [(NSWindow *)element _mwId], event, 0, 0, 0);
+            return;
+        }
+        if ([element isKindOfClass:[NSView class]]) element = [element window];
+        else if ([element isKindOfClass:[NSApplication class]]) element = [element keyWindow];
+        else if ([element respondsToSelector:@selector(accessibilityParent)]) element = [element accessibilityParent];
+        else return;
+    }
 }

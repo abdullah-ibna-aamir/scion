@@ -296,6 +296,7 @@ static void handle(const MwEvent *h) {
     if (h->type == UI_EV_DPI) load_screens();
     if (w) mw_window_event(w, h);
 }
+extern void mw_transaction_update(void (*draw)(void));
 static int pump(void) {
     int n = 0;
     MwEvent h;
@@ -307,7 +308,7 @@ static int pump(void) {
     mw_menu_sync();
     /* input that waits is handled before the windows are drawn again, for 30 ms at most: a wheel sends steps faster than a large window draws */
     static NSTimeInterval drawn; NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (![g_queue count] || now - drawn > 0.03 || now < drawn) { mw_windows_update(); drawn = [NSDate timeIntervalSinceReferenceDate]; }
+    if (![g_queue count] || now - drawn > 0.03 || now < drawn) { mw_transaction_update(mw_windows_update); drawn = [NSDate timeIntervalSinceReferenceDate]; }
     if (n) mw_ax_update();   /* (focus, a selection: not everything is drawn again) */
     return n;
 }
@@ -319,7 +320,19 @@ void mw_app_activate(void) {
 }
 
 /* ======================================================================= NSResponder */
+/* A responder can supply a Touch Bar model even on a desktop without
+ * Touch Bar hardware. Keep one model per responder and allow replacement. */
+static char touchBarKey;
 @implementation NSResponder
+- (id)makeTouchBar { return nil; }
+- (void)setTouchBar:(id)bar {
+    objc_setAssociatedObject(self, &touchBarKey, bar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (id)touchBar {
+    id bar = objc_getAssociatedObject(self, &touchBarKey);
+    if (!bar) { bar = [self makeTouchBar]; if (bar) [self setTouchBar:bar]; }
+    return bar;
+}
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return YES; }
 - (BOOL)resignFirstResponder { return YES; }

@@ -12,7 +12,15 @@ Copy-Item .\out\cf\libScionCF.dylib .\bin\lib\
 .\bin\scion.exe .\out\cf\cf-test
 ~~~
 
-The fixture exercises UTF-16 indexing, multibyte conversion, numeric precision, data and collection callbacks, UUID constants, locale objects, the main bundle and notification dispatch.
+The fixture exercises UTF-16 indexing, multibyte conversion, numeric precision, data and collection callbacks, UUID constants, locale objects, the main bundle and notification dispatch. The [keyboard fixture](../../tests/windows-arm64/keyboard.m) also checks CFData copying, byte access, layout snapshots, synthetic space translation, invalid parameters and Touch Bar model behavior. It runs with the AppKit tests.
+
+## Keyboard layout snapshots
+
+The Carbon text input bridge reads the current Windows keyboard layout and lists up to 64 loaded layouts through [GetKeyboardLayoutList](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayoutlist). The host tests synthetic character mappings using [VkKeyScanExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanexw) and [ToUnicodeEx](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-tounicodeex). The test allows Shift and AltGr, requires space, ten decimal digits and each Latin letter in at least one case. It makes no assumption about US punctuation positions. No keys are recorded and no input source is activated.
+
+The ASCII lookup prefers the active layout and then the last eligible layout observed by this process. If neither qualifies, it uses the first eligible loaded layout, or returns null for an empty list. Source properties include the Windows locale, display label, identifier, selection, enablement and ASCII eligibility. CFData holds an opaque token for this bridge's `UCKeyTranslate`. Applications that parse a native Apple layout table directly cannot use the token.
+
+The bridge approximates keyboard geometry with the ANSI type and translates individual keys. Dead keys can produce spacing accents. Full composition, IME candidate selection, system-wide input history and layout change notifications are unsupported. The Touch Bar model has no physical display.
 
 ## Scope
 

@@ -30,6 +30,7 @@ extern int scion_fd_cloexec(int, int);
 extern int64_t scion_tls(int, uint64_t, void *, size_t, size_t *);
 extern int scion_caption_settings(int32_t *, unsigned);
 extern int64_t scion_fsevents(int, uint64_t, const char *, void *, unsigned);
+extern int scion_list_keyboards(MwKeyLayout *, unsigned);
 extern int scion_policy_prepare(const void *,unsigned);
 extern int scion_policy_enforce(const void *,unsigned);
 extern int scion_spelling(int, const wchar_t *, const wchar_t *, unsigned, wchar_t *, unsigned);
@@ -759,6 +760,7 @@ void install() {
     s.emplace("_scion_ipc_channel",(uint64_t)&scion_ipc_channel);
     s.emplace("_scion_depressed_yield",(uint64_t)&scion_depressed_yield);
     s.emplace("_scion_fsevents",(uint64_t)&scion_fsevents);
+    s.emplace("_scion_list_keyboards",(uint64_t)&scion_list_keyboards);
     s.emplace("_scion_policy_prepare",(uint64_t)&scion_policy_prepare);
     s.emplace("_posix_spawnattr_set_csm_np",(uint64_t)&spawn_cpu_security);
     s.emplace("_scion_policy_enforce",(uint64_t)&scion_policy_enforce);

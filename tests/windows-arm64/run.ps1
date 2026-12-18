@@ -233,11 +233,13 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
+    New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
     New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
     New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
     New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit -Extra @('-U','_LSSetDefaultHandlerForURLScheme','-U','_LSRegisterURL')
     New-Guest images "$PSScriptRoot\images.m" -Kind AppKit -Extra @("$lib\Metal.dylib")
+    New-Guest surface "$PSScriptRoot\surface.m" -Kind AppKit
     New-Guest spelling "$PSScriptRoot\spelling.m" -Kind AppKit
 }
 
@@ -287,11 +289,13 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
+    Invoke-GuestTest keyboard 'KEYBOARD OK:'
     Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
     Invoke-GuestTest eventpump 'EVENT PUMP OK'
     Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
     Invoke-GuestTest workspace 'WORKSPACE OK'
     Invoke-GuestTest images 'IMAGES OK'
+    Invoke-GuestTest surface 'SURFACE OK:'
     Invoke-GuestTest spelling 'SPELLING OK'
 }
 if ($HexFiend) {

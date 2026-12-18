@@ -6,6 +6,15 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
+extern NSString *const NSAccessibilityValueChangedNotification;
+extern void NSAccessibilityPostNotification(id element, NSString *name);
+@interface SKPaymentQueue : NSObject
++ (instancetype)defaultQueue;
++ (BOOL)canMakePayments;
+@property(readonly) NSArray *transactions, *transactionObservers;
+- (void)addTransactionObserver:(id)observer;
+- (void)removeTransactionObserver:(id)observer;
+@end
 @interface NSView (TouchTypesTest)
 @property NSUInteger allowedTouchTypes;
 @end
@@ -141,6 +150,20 @@ int main(int argc, char **argv) {
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
         window.title = @"Scion AppKit test";
+        SKPaymentQueue *payments = [SKPaymentQueue defaultQueue];
+        CHECK(payments && payments == [SKPaymentQueue defaultQueue] && ![SKPaymentQueue canMakePayments]);
+        [payments addTransactionObserver:window];
+        [payments addTransactionObserver:window];
+        CHECK(!payments.transactions.count && payments.transactionObservers.count == 1);
+        [payments removeTransactionObserver:window];
+        CHECK(!payments.transactionObservers.count);
+        NSView *initialContent = window.contentView;
+        NSView *frameView = initialContent.superview;
+        CHECK(frameView && !frameView.superview && frameView.window == window);
+        CHECK(initialContent.nextResponder == frameView && frameView.nextResponder == window);
+        CHECK([frameView.subviews containsObject:initialContent]);
+        CHECK([frameView respondsToSelector:@selector(swipeWithEvent:)]);
+        CHECK(NSEqualSizes(frameView.bounds.size, initialContent.frame.size));
         NSButton *close = [window standardWindowButton:NSWindowCloseButton];
         NSButton *mini = [window standardWindowButton:NSWindowMiniaturizeButton];
         NSButton *zoom = [window standardWindowButton:NSWindowZoomButton];
@@ -164,6 +187,10 @@ int main(int argc, char **argv) {
         [local invalidate];
         CHECK(![local canEvaluatePolicy:1 error:&error] && error.code == -10);
         window.contentView = view;
+        CHECK(view.superview == frameView && [frameView.subviews containsObject:view]);
+        CHECK(!initialContent.superview && !initialContent.window && !initialContent.nextResponder);
+        CHECK([NSAccessibilityValueChangedNotification isEqual:@"AXValueChanged"]);
+        NSAccessibilityPostNotification(view, NSAccessibilityValueChangedNotification);
         FocusView *first = [[FocusView alloc] initWithFrame:NSMakeRect(0,0,1,1)];
         FocusView *second = [[FocusView alloc] initWithFrame:NSMakeRect(0,0,1,1)];
         [view addSubview:first]; [view addSubview:second];
