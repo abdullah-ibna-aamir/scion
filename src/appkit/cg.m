@@ -7,6 +7,10 @@
 #include <string.h>
 uint64_t mach_absolute_time(void);
 
+bool CGFontRenderingGetFontSmoothingDisabled(void) {
+    return ui(UI_FONT_SMOOTHING_DISABLED, 0, 0, 0, 0, 0) > 0;
+}
+
 /* ======================================================================= geometry */
 const CGRect CGRectZero = {{0, 0}, {0, 0}};
 const CGRect CGRectNull = {{INFINITY, INFINITY}, {0, 0}};
