@@ -9,6 +9,16 @@
 @interface NSView (TouchTypesTest)
 @property NSUInteger allowedTouchTypes;
 @end
+@interface NSWindow (NavigationTest)
+- (NSUInteger)keyViewSelectionDirection;
+@end
+@interface FocusView : NSView
+@property NSUInteger direction;
+@end
+@implementation FocusView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)becomeFirstResponder { _direction = self.window.keyViewSelectionDirection; return YES; }
+@end
 @interface LAContext : NSObject
 - (BOOL)canEvaluatePolicy:(NSInteger)policy error:(NSError **)error;
 - (void)invalidate;
@@ -154,6 +164,18 @@ int main(int argc, char **argv) {
         [local invalidate];
         CHECK(![local canEvaluatePolicy:1 error:&error] && error.code == -10);
         window.contentView = view;
+        FocusView *first = [[FocusView alloc] initWithFrame:NSMakeRect(0,0,1,1)];
+        FocusView *second = [[FocusView alloc] initWithFrame:NSMakeRect(0,0,1,1)];
+        [view addSubview:first]; [view addSubview:second];
+        first.nextKeyView = second;
+        CHECK([window makeFirstResponder:first]);
+        [window selectNextKeyView:nil];
+        CHECK(window.firstResponder == second && second.direction == 1);
+        [window selectPreviousKeyView:nil];
+        CHECK(window.firstResponder == first && first.direction == 2);
+        CHECK(window.keyViewSelectionDirection == 0);
+        CHECK([window makeFirstResponder:window]);
+        [first removeFromSuperview]; [second removeFromSuperview];
         [window makeKeyAndOrderFront:nil];
         [NSTimer scheduledTimerWithTimeInterval:argc > 1 ? 12.0 : 1.5
               target:view selector:@selector(finished:) userInfo:nil repeats:NO];
