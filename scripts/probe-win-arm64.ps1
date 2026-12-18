@@ -17,6 +17,10 @@ mode for this launch only. This does not change sandbox settings.
 Use a fresh copy with read/execute rights for a Windows low-privilege
 AppContainer. This covers Mach-O children only. The parent retains user
 permissions. Use only trusted offline inputs. Unrecognized policies fail.
+.PARAMETER ReuseBundle
+Use a dedicated, trusted OutDir for repeated tests of the same extracted app.
+Share only a byte-verified copy of that bundle and the corresponding read-only
+worker identity across runs. Each host, library set, profile and log is fresh.
 #>
 [CmdletBinding()]
 param(
@@ -27,10 +31,12 @@ param(
     [ValidateRange(5,300)][int] $TimeoutSeconds = 25,
     [ValidateRange(0,299)][int] $WindowReportSeconds = 3,
     [switch] $IsolateChildren,
+    [switch] $ReuseBundle,
     [switch] $ShortProfile,
     [switch] $SoftwareRendering
 )
 $ErrorActionPreference = 'Stop'
+if ($ReuseBundle -and !$IsolateChildren) { throw 'ReuseBundle requires IsolateChildren' }
 $hostPath = (Resolve-Path -LiteralPath $Scion).Path
 $bundle = Get-Item -LiteralPath $App
 if (!$bundle.PSIsContainer -or $bundle.Extension -ne '.app') { throw "Expected an extracted .app folder" }
@@ -40,7 +46,7 @@ if ($IsolateChildren) {
     if ($LASTEXITCODE -or $version -notmatch 'LPAC probe v1') {
         throw 'This Scion host does not support isolated child probes'
     }
-    $stage = & "$PSScriptRoot\stage-probe-container.ps1" -Run $run -HostPath $hostPath -App $bundle.FullName
+    $stage = & "$PSScriptRoot\stage-probe-container.ps1" -Run $run -HostPath $hostPath -App $bundle.FullName -ReuseBundle:$ReuseBundle
     $hostPath = $stage.HostPath
     $bundle = Get-Item -LiteralPath $stage.App
 }
