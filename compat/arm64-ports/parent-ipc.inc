@@ -14,6 +14,8 @@ extern int scion_ipc_receive_from(uint32_t *,void *,uint32_t,uint64_t *,uint32_t
 extern int scion_ipc_live(uint64_t) __attribute__((weak_import));
 
 static unsigned ipcUsers;
+static int relay_ticket(uint64_t);
+static int grant_relay_locked(Port *,mach_msg_header_t *,unsigned,unsigned);
 static int ipcStarted;
 static pthread_cond_t ipcReady = PTHREAD_COND_INITIALIZER;
 static void *ipc_worker(void *unused);
@@ -128,7 +130,7 @@ static int send_grants_locked(uint64_t reply, mach_msg_header_t *body,unsigned s
         p->reservations || p->inFlight || p->noSenders || p->wake || p->dispatchWake) return -22;
     if (p->queued>8) return -45;
     for (Message *m=p->head;m;m=m->next) {
-        if (m->reply || m->channelReply || m->localOnce || m->size>IPC_LIMIT ||
+        if (m->reply || m->channelReply || m->localOnce || m->extra || m->size>IPC_LIMIT ||
             m->senderPid!=(uint32_t)getpid()) return -45;
         if (!m->localReply) continue;
         if (m!=p->head || MACH_MSGH_BITS_IS_COMPLEX(((mach_msg_header_t *)m->data)->msgh_bits))
@@ -185,13 +187,21 @@ static int send_remote_locked(Port *endpoint, const mach_msg_header_t *h, uint32
         return MACH_SEND_INVALID_RIGHT;
     mach_port_t reply = h->msgh_local_port;
     unsigned local = MACH_MSGH_BITS_LOCAL(h->msgh_bits);
-    if (reply ? (once || endpoint->channel || local != MACH_MSG_TYPE_MAKE_SEND_ONCE) : local != 0)
+    int handshake=reply && relay_ticket(endpoint->channel) && local==MACH_MSG_TYPE_MAKE_SEND &&
+                  !MACH_MSGH_BITS_IS_COMPLEX(h->msgh_bits);
+    if (!handshake && (reply ? (once || endpoint->channel || local != MACH_MSG_TYPE_MAKE_SEND_ONCE) : local != 0))
         return MACH_SEND_INVALID_REPLY;
-    mach_msg_header_t *body = malloc(size);
+    unsigned extra=0;
+    int validation=ool_size(h,size,&extra);
+    if (validation) return validation;
+    if (extra && !endpoint->channel) return MACH_SEND_INVALID_TYPE;
+    mach_msg_header_t *body = malloc(size+extra);
     if (!body) return MACH_SEND_NO_BUFFER;
     memcpy(body,h,size);
     *body = (mach_msg_header_t){.msgh_id=h->msgh_id,.msgh_size=size,
                                 .msgh_bits=h->msgh_bits & MACH_MSGH_BITS_COMPLEX};
+    validation=snapshot_ool(body,size,extra);
+    if (validation) { free(body); return validation; }
     uint64_t token = endpoint->remote;
     mach_port_t dest = endpoint->name;
     int result;
@@ -203,12 +213,25 @@ static int send_remote_locked(Port *endpoint, const mach_msg_header_t *h, uint32
             result = MACH_SEND_INVALID_REPLY;
             break;
         }
-        Message *pending = receiver ? reserve_locked(receiver) : NULL;
-        if (receiver && !pending) { result = MACH_SEND_NO_BUFFER; break; }
+        if (handshake && (receiver->inFlight || receiver->relayRoute ||
+            receiver->flags&(MPO_CONTEXT_AS_GUARD|MPO_IMMOVABLE_RECEIVE|MPO_STRICT))) {
+            result=MACH_SEND_INVALID_REPLY;
+            break;
+        }
+        Message *pending = receiver && !handshake ? reserve_locked(receiver) : NULL;
+        if (receiver && !handshake && !pending) { result = MACH_SEND_NO_BUFFER; break; }
         int rc = once && body->msgh_bits==MACH_MSGH_BITS_COMPLEX ?
-                 send_grants_locked(token,body,size) : scion_ipc_send(token,body,size,reply);
+                 send_grants_locked(token,body,size) :
+                 endpoint->channel && body->msgh_bits==MACH_MSGH_BITS_COMPLEX ?
+                 grant_relay_locked(endpoint,body,size,extra) : scion_ipc_send(token,body,size+extra,reply);
         if (!rc) {
-            if (receiver) {
+            if (handshake) {
+                receiver->channel=token;
+                receiver->channelSender=1;
+                ++receiver->inFlight;
+                ++receiver->makes;
+                ++ipcUsers;
+            } else if (receiver) {
                 receiver->awaiting = token;
                 receiver->pending = pending;
                 ++ipcUsers;
@@ -293,6 +316,7 @@ static Wake accept_ipc_locked(mach_port_t dest, mach_msg_header_t *h,
     if (response) finish_reply_locked(p,0);
     m->next = NULL;
     m->size = size;
+    m->extra = 0;
     m->reply = reply;
     m->channelReply = 0;
     m->senderPid = senderPid;
@@ -310,7 +334,7 @@ static Wake accept_ipc_locked(mach_port_t dest, mach_msg_header_t *h,
 
 static void *ipc_worker(void *unused) {
     (void)unused;
-    static _Alignas(8) uint8_t bytes[IPC_LIMIT];
+    static _Alignas(8) uint8_t bytes[IPC_LIMIT+OOL_LIMIT];
     for (;;) {
         pthread_mutex_lock(&lock);
         while (!ipcUsers) pthread_cond_wait(&ipcReady,&lock);

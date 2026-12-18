@@ -28,7 +28,7 @@ Invoke-PortsTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionPor
                                 '-U','_scion_ipc_publish','-U','_scion_ipc_unpublish','-U','_scion_ipc_lookup',
                                 '-U','_scion_ipc_send','-U','_scion_ipc_receive','-U','_scion_ipc_receive_from',
                                 '-U','_scion_ipc_close','-U','_scion_ipc_live','-U','_scion_ipc_channel',
-                                '-U','_scion_memory_deallocate','-U','_scion_memory_mod_refs','-U','_scion_memory_transfer',
+                                '-U','_scion_memory_deallocate','-U','_scion_memory_mod_refs','-U','_scion_memory_transfer','-U','_scion_fileport',
                                 '-U','_scion_kqueue_generation','-U','_scion_pipe_readable',$system))
 if ($Test) {
     Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/test.c",'-o',"$Out/ports-test.o"))
@@ -45,6 +45,9 @@ if ($Test) {
         Invoke-PortsTool $ld ($lflags + @('-o',"$Out/channel-test","$Out/channel-test.o",$dylib,$system,
                                          '-U','_getppid','-U','_mach_make_memory_entry_64','-U','_mach_vm_map'))
     }
+    Invoke-PortsTool $cc ($cflags + @("$PSScriptRoot/relay-test.c",'-o',"$Out/relay-test.o"))
+    Invoke-PortsTool $ld ($lflags + @('-o',"$Out/relay-test","$Out/relay-test.o",$dylib,$system,
+                                     '-U','_getppid','-U','_mach_make_memory_entry_64','-U','_mach_vm_map'))
     if (Test-Path -LiteralPath "$PSScriptRoot/dispatch-test.c") {
         Invoke-PortsTool $cc ($cflags + @('-fblocks',"$PSScriptRoot/dispatch-test.c",'-o',"$Out/dispatch-test.o"))
         Invoke-PortsTool $ld ($lflags + @('-o',"$Out/dispatch-test","$Out/dispatch-test.o",$dylib,$system))

@@ -1,6 +1,6 @@
 #requires -Version 7.0
-# Exercise the two-process Mach tests under the same isolation used by the
-# app probe. The parent runs normally. Its child receives no capabilities.
+# Exercise Mach tests under the same isolation used by the app probe.
+# The parent runs normally. Each child receives no capabilities.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Scion,
@@ -13,7 +13,7 @@ if ((& $binary --version) -notmatch 'LPAC probe v1' -or $LASTEXITCODE) {
     throw 'An isolated-probe-capable Scion host is required'
 }
 $run = (New-Item -ItemType Directory -Path (Join-Path $Out ([guid]::NewGuid().ToString('N')))).FullName
-$cases = [ordered]@{ 'trailer-test'='TRAILER OK'; 'parent-memory-test'='CHILD MEMORY OK'; 'channel-test'='CHANNEL OK' }
+$cases = [ordered]@{ 'trailer-test'='TRAILER OK'; 'parent-memory-test'='CHILD MEMORY OK'; 'channel-test'='CHANNEL OK'; 'relay-test'='RELAY OK' }
 $source = (New-Item -ItemType Directory -Path "$run\fixtures").FullName
 foreach ($name in $cases.Keys) { Copy-Item -LiteralPath (Join-Path $Fixtures $name) -Destination $source }
 $stage = & "$PSScriptRoot/../../scripts/stage-probe-container.ps1" -Run $run -HostPath $binary -App $source
@@ -50,6 +50,11 @@ foreach ($name in $cases.Keys) {
             $stderr.Result -notmatch 'verified LPAC child pid=[1-9]' -or $stderr.Result -match 'Invalid child') {
             throw "Failed $name. See $run\$name.log"
         }
-        Write-Output "$name passed with a verified isolated child"
+        if ($name -eq 'relay-test') {
+            $ids = [regex]::Matches($stderr.Result, 'verified LPAC child pid=([1-9][0-9]*)') |
+                ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+            if (@($ids).Count -ne 2) { throw "Expected two verified helpers in $run\$name.log" }
+            Write-Output "$name passed with two verified isolated children"
+        } else { Write-Output "$name passed with a verified isolated child" }
     } finally { $p.Dispose() }
 }
