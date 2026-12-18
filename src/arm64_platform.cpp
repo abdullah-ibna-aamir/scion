@@ -27,6 +27,7 @@ extern int scion_file_lock(int, int, void *);
 extern int scion_fd_cloexec(int, int);
 extern int64_t scion_tls(int, uint64_t, void *, size_t, size_t *);
 extern int scion_caption_settings(int32_t *, unsigned);
+extern int scion_spelling(int, const wchar_t *, const wchar_t *, unsigned, wchar_t *, unsigned);
 namespace native_platform {
 uint64_t power_open();
 int power_wait(uint64_t id);
@@ -607,6 +608,7 @@ void install() {
     s.emplace("_scion_power_close",(uint64_t)&power_close);
     s.emplace("_scion_tls",(uint64_t)&scion_tls);
     s.emplace("_scion_caption_settings",(uint64_t)&scion_caption_settings);
+    s.emplace("_scion_spelling",(uint64_t)&scion_spelling);
     if (s.count("_sysctl")) {
         guest_sysctl = (SysCtl)s.at("_sysctl");
         s["_sysctl"] = (uint64_t)&sysctl;
