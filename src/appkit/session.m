@@ -153,7 +153,8 @@ NAME(NSToolbarFlexibleSpaceItemIdentifier, @"NSToolbarFlexibleSpaceItem")
 NAME(NSFileTypeSocket, @"NSFileTypeSocket") NAME(NSFileTypeCharacterSpecial, @"NSFileTypeCharacterSpecial") NAME(NSFileTypeBlockSpecial, @"NSFileTypeBlockSpecial")
 NAME(NSAccessibilityLayoutChangedNotification, @"AXLayoutChanged") NAME(NSAccessibilityTitleChangedNotification, @"AXTitleChanged") NAME(NSAccessibilityValueChangedNotification, @"AXValueChanged")
 NAME(NSAccessibilityUIElementsKey, @"AXUIElementsKey")
-void NSAccessibilityPostNotification(id e, NSString *n) { }
+extern void NSAccessibilityPostNotificationWithUserInfo(id e, NSString *n, NSDictionary *info);
+void NSAccessibilityPostNotification(id e, NSString *n) { NSAccessibilityPostNotificationWithUserInfo(e,n,nil); }
 const CGFloat NSViewNoIntrinsicMetric = -1;
 NAME(NSNoSelectionMarker, @"NSNoSelectionMarker")
 BOOL NSIsControllerMarker(id o) { return o && o == (id)NSNoSelectionMarker; }

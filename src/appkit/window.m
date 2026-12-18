@@ -20,7 +20,15 @@ static NSRect px2pt(int x, int y, int w, int h, CGFloat sc) {
 }
 
 /* ======================================================================= NSWindow */
+/* Windows draws the nonclient chrome. The frame view owns the content in
+ * client coordinates and is a distinct responder for frame-level gestures. */
+@interface MWFrameView : NSView
+@end
+@implementation MWFrameView
+- (void)swipeWithEvent:(NSEvent *)event { [super swipeWithEvent:event]; }
+@end
 @interface NSWindow () {
+    MWFrameView *_frameView;
     uint32_t _wid; uint64_t _hwnd; MwWindowInfo _info; NSRect _frameRect, _contentRect; CGFloat _scale;
     BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _needsRender; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
 }
@@ -88,6 +96,10 @@ static char standardButtonsKey;
            (uint64_t)lround(r.size.width * _scale) | (uint64_t)lround(r.size.height * _scale) << 32), [self _mwRefresh];
     [g_windows_list() addObject:self];
     NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, _contentRect.size.width, _contentRect.size.height)];
+    _frameView = [[MWFrameView alloc] initWithFrame:v.frame];
+    _frameView.autoresizesSubviews = NO;
+    [_frameView _mwSetWindow:self];
+    [_frameView setNextResponder:self];
     [self setContentView:v];
     [v release];
     _first = self;
@@ -99,7 +111,9 @@ static char standardButtonsKey;
     NSView *buttons = objc_getAssociatedObject(self,&standardButtonsKey);
     for (NSButton *button in buttons.subviews) button.target = nil;
     [buttons _mwSetWindow:nil];
-    [_contentView _mwSetWindow:nil];
+    [_frameView _mwSetWindow:nil];
+    [_frameView setNextResponder:nil];
+    [_frameView release];
     [_contentView release]; [_title release]; [_inside release]; [_backgroundColor release]; [_contentViewController release];
     [_subtitle release]; [_representedFilename release]; [_frameAutosaveName release]; [_representedURL release];
     [_toolbar release]; [_appearance release]; [_colorSpace release];
@@ -134,6 +148,7 @@ static char standardButtonsKey;
     NSRect oldFrame = _frameRect;
     CGFloat oldScale = _scale;
     if ([self _mwRefresh]) {
+        [_frameView setFrame:NSMakeRect(0, 0, _contentRect.size.width, _contentRect.size.height)];
         [_contentView setFrame:NSMakeRect(0, 0, _contentRect.size.width, _contentRect.size.height)];
         [_contentView layoutSubtreeIfNeeded];
         [self _mwPost:NSWindowDidResizeNotification];
@@ -192,16 +207,14 @@ static char standardButtonsKey;
     ui(UI_WINDOW_SET, _wid, UI_W_TITLE, U([_title UTF8String]), 0, 0);
 }
 - (void)setContentView:(NSView *)v {
-    if (v == _contentView) return;
+    if (v == _contentView || v == _frameView) return;
     [v retain];
     [v removeFromSuperview];
-    [_contentView _mwSetWindow:nil];
-    [_contentView setNextResponder:nil];
+    [_contentView removeFromSuperview];
     [_contentView release];
     _contentView = v;
     [v setFrame:NSMakeRect(0, 0, _contentRect.size.width, _contentRect.size.height)];
-    [v setNextResponder:self];
-    [v _mwSetWindow:self];
+    [_frameView addSubview:v];
 }
 - (void)setContentViewController:(NSViewController *)vc {
     [vc retain]; [_contentViewController release]; _contentViewController = vc;
@@ -467,6 +480,9 @@ static BOOL key_press(NSWindow *w, NSEvent *e) {
         if (_acceptsMouseMovedEvents) [[self firstResponder] mouseMoved:e];
         break;
     case NSEventTypeScrollWheel: [[_contentView hitTest:e.locationInWindow] scrollWheel:e]; break;
+    case NSEventTypeSwipe: [[_contentView hitTest:e.locationInWindow] swipeWithEvent:e]; break;
+    case NSEventTypeRotate: [[_contentView hitTest:e.locationInWindow] rotateWithEvent:e]; break;
+    case NSEventTypeMagnify: [[_contentView hitTest:e.locationInWindow] magnifyWithEvent:e]; break;
     case NSEventTypeMouseEntered: [(NSResponder *)e.trackingArea.owner mouseEntered:e]; break;
     case NSEventTypeMouseExited: [(NSResponder *)e.trackingArea.owner mouseExited:e]; break;
     default: break;

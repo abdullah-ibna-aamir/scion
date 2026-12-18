@@ -74,8 +74,13 @@ enum {
     UI_DEFAULT_APP,      /* ASCII token, length, kind (0 scheme, 1 extension without dot) -> Darwin executable path
                             (malloc'd, UI_FREE) or 0. Read-only, no launch and no URL or file contents passed. */
     UI_KEYBOARD_PREF,    /* read-only Windows keyboard preference */
+    UI_ACCESSIBILITY,    /* id, UI_AX_NOTIFY_* event for this window's client area */
+    UI_KEY_LAYOUT,       /* MwKeyLayout* out */
+    UI_KEY_TRANSLATE,    /* layout, Mac code, modifiers, UTF-16[8] out -> length (-1 for dead key) */
     UI_OP_COUNT
 };
+enum { UI_AX_NOTIFY_FOCUS = 1, UI_AX_NOTIFY_VALUE, UI_AX_NOTIFY_NAME, UI_AX_NOTIFY_LAYOUT, UI_AX_NOTIFY_LOCATION, UI_AX_NOTIFY_SELECTION };
+typedef struct { uint64_t id_value; char locale[96]; uint16_t label[128]; } MwKeyLayout;
 
 /* Fixed-function OpenGL. The guest submits batches on the context thread. */
 enum {

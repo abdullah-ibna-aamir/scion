@@ -203,6 +203,18 @@ CFRange CFStringGetRangeOfCharacterClusterAtIndex(CFStringRef s, CFIndex i, CFIn
     NSRange r = [(NSString *)s rangeOfComposedCharacterSequenceAtIndex:i];
     return CFRangeMake(r.location, r.length);
 }
+CFDataRef CFDataCreate(CFAllocatorRef allocator, const UInt8 *bytes, CFIndex length) {
+    (void)allocator;
+    if (length < 0 || (!bytes && length)) return NULL;
+    return (CFDataRef)[[NSData alloc] initWithBytes:bytes length:(NSUInteger)length];
+}
+CFIndex CFDataGetLength(CFDataRef data) {
+    return (CFIndex)[(NSData *)data length];
+}
+const UInt8 *CFDataGetBytePtr(CFDataRef data) {
+    // The holder owns the storage. Don't create a temporary or copy here.
+    return (const UInt8 *)[(NSData *)data bytes];
+}
 CFMutableDataRef CFDataCreateMutable(CFAllocatorRef a, CFIndex capacity) {
     (void)a;
     if (capacity < 0) return NULL;
@@ -218,8 +230,8 @@ void CFDataGetBytes(CFDataRef d, CFRange range, UInt8 *out) {
         memcpy(out, (const UInt8 *)[x bytes] + range.location, range.length);
 }
 CFDataRef CFDataCreateWithBytesNoCopy(CFAllocatorRef alloc, const UInt8 *p, CFIndex n, CFAllocatorRef dealloc) {
-    (void)alloc; (void)dealloc;
-    return n < 0 || (!p && n) ? NULL : (CFDataRef)[[NSData alloc] initWithBytes:p length:n];
+    (void)dealloc;
+    return CFDataCreate(alloc, p, n);
 }
 void CFArrayApplyFunction(CFArrayRef array, CFRange r, void (*apply)(const void *, void *), void *context) {
     if (!apply || !valid_range(r, CFArrayGetCount(array))) return;

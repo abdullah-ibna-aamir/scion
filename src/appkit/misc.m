@@ -5,6 +5,40 @@
 #import "internal.h"
 #include <unistd.h>
 
+/* Touch Bar identifiers are opaque to applications. Keep the model
+ * usable without advertising a display or simulating touch input. */
+#define TOUCH_ID(name) NSString *const NSTouchBarItemIdentifier##name = @"NSTouchBarItemIdentifier" @#name
+TOUCH_ID(OtherItemsProxy);
+TOUCH_ID(FixedSpaceSmall);
+TOUCH_ID(FixedSpaceLarge);
+TOUCH_ID(FlexibleSpace);
+TOUCH_ID(CharacterPicker);
+TOUCH_ID(CandidateList);
+#undef TOUCH_ID
+@interface NSTouchBar : NSObject
+@property(assign) id delegate;
+@property(copy) NSArray *defaultItemIdentifiers, *customizationAllowedItemIdentifiers, *customizationRequiredItemIdentifiers;
+@property(copy) NSString *principalItemIdentifier, *escapeKeyReplacementItemIdentifier, *customizationIdentifier;
+@property(copy) NSSet *templateItems;
+@end
+@implementation NSTouchBar
+- (BOOL)isVisible { return NO; }
+- (NSArray *)itemIdentifiers { return _defaultItemIdentifiers ?: @[]; }
+- (id)itemForIdentifier:(NSString *)key {
+    if (!key) return nil;
+    for (id item in _templateItems) if ([[item identifier] isEqual:key]) return item;
+    if ([_delegate respondsToSelector:@selector(touchBar:makeItemForIdentifier:)])
+        return [_delegate touchBar:self makeItemForIdentifier:key];
+    return nil;
+}
+- (void)dealloc {
+    [_defaultItemIdentifiers release]; [_customizationAllowedItemIdentifiers release];
+    [_customizationRequiredItemIdentifiers release]; [_principalItemIdentifier release];
+    [_escapeKeyReplacementItemIdentifier release]; [_customizationIdentifier release];
+    [_templateItems release]; [super dealloc];
+}
+@end
+
 /* No platform authenticator is attached to this guest. Never present
  * authentication UI or accept credentials on an unsupported host. */
 NSString *const LAErrorDomain = @"com.apple.LocalAuthentication";
@@ -679,6 +713,7 @@ NSString *const NSFontFeatureSettingsAttribute = @"NSCTFontFeatureSettingsAttrib
     *const NSFontFeatureSelectorIdentifierKey = @"CTFeatureSelectorIdentifier";
 NSString *const NSMultipleValuesPlaceholderBindingOption = @"NSMultipleValuesPlaceholder", *const NSNoSelectionPlaceholderBindingOption = @"NSNoSelectionPlaceholder",
     *const NSNotApplicablePlaceholderBindingOption = @"NSNotApplicablePlaceholder";
+#include "accessibility_constants.inc"
 
 /* NSDictionaryOfVariableBindings(a, b) -> @{@"a": a, @"b": b} */
 NSDictionary *_NSDictionaryOfVariableBindings(NSString *names, id first, ...) {

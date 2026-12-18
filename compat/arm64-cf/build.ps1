@@ -19,7 +19,8 @@ $cflags = @('--no-default-config','--target=arm64-apple-macos11','-ffreestanding
 $lflags = @('-flavor','darwin','-arch','arm64','-platform_version','macos','11.0','11.0')
 Invoke-CFTool $cc ($cflags + @("$PSScriptRoot/cf.m",'-o',"$Out/cf.o"))
 Invoke-CFTool $cc ($cflags + @("$PSScriptRoot/notify.m",'-o',"$Out/notify.o"))
-Invoke-CFTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionCF.dylib','-o',"$Out/libScionCF.dylib","$Out/cf.o","$Out/notify.o") + $libs)
+Invoke-CFTool $cc ($cflags + @("$PSScriptRoot/keyboard.m",'-o',"$Out/keyboard.o"))
+Invoke-CFTool $ld ($lflags + @('-dylib','-install_name','/usr/lib/libScionCF.dylib','-U','_scion_list_keyboards','-o',"$Out/libScionCF.dylib","$Out/cf.o","$Out/notify.o","$Out/keyboard.o") + $libs)
 if ($Test) {
     Invoke-CFTool $cc ($cflags + @("$PSScriptRoot/test.m",'-o',"$Out/cf-test.o"))
     Invoke-CFTool $ld ($lflags + @('-o',"$Out/cf-test","$Out/cf-test.o","$Out/libScionCF.dylib") + $libs)
