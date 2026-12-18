@@ -566,38 +566,60 @@ static BOOL key_press(NSWindow *w, NSEvent *e) {
     [w orderOut:nil];
     if (h) h(r);
 }
-/* Tab and Shift+Tab: the text fields and text views of the window, by nextKeyView where the app set it, else in reading order */
-static void mw_key_views(NSView *v, NSMutableArray *out) {
-    if (v.isHidden) return;
-    BOOL field = [v isKindOfClass:[NSTextField class]] && [(NSTextField *)v isEditable] && [(NSTextField *)v isEnabled];
-    BOOL text = [v isKindOfClass:[NSTextView class]] && [(NSTextView *)v isEditable] && ![(NSTextView *)v isFieldEditor];
-    if (field || text) { [out addObject:v]; return; }
-    for (NSView *s in v.subviews) mw_key_views(s, out);
+static char keyDirection;
+static void key_views(NSView *view, NSMutableArray *result) {
+    if (!view || [view isHidden]) return;
+    BOOL field = [view isKindOfClass:[NSTextField class]];
+    BOOL text = [view isKindOfClass:[NSTextView class]];
+    if (field && [(NSTextField *)view isEditable] && [(NSTextField *)view isEnabled]) { [result addObject:view]; return; }
+    if (text && [(NSTextView *)view isEditable] && ![(NSTextView *)view isFieldEditor]) { [result addObject:view]; return; }
+    if (!field && !text && view.canBecomeKeyView) [result addObject:view];
+    for (NSView *child in view.subviews) key_views(child,result);
 }
-- (void)_mwSelectKeyView:(int)dir {
-    NSResponder *fr = [self firstResponder];
-    NSView *cur = [fr isKindOfClass:[NSView class]] ? (NSView *)fr : nil;
-    if ([cur isKindOfClass:[NSTextView class]] && [(NSTextView *)cur isFieldEditor] && [(id)[(NSTextView *)cur delegate] isKindOfClass:[NSView class]]) cur = (NSView *)[(NSTextView *)cur delegate];
-    NSMutableArray *all = [NSMutableArray array];
-    if (_contentView) mw_key_views(_contentView, all);
-    if (dir > 0) {
-        NSView *n = cur.nextKeyView;
-        for (int i = 0; n && n != cur && i < 100; i++, n = n.nextKeyView) if ([all indexOfObjectIdenticalTo:n] != NSNotFound) { [self makeFirstResponder:n]; return; }
-    } else for (NSView *v in all) if (v != cur && cur && v.nextKeyView == cur) { [self makeFirstResponder:v]; return; }
-    if (![all count]) return;
-    [all sortUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
+- (NSUInteger)keyViewSelectionDirection {
+    return [objc_getAssociatedObject(self,&keyDirection) unsignedIntegerValue];
+}
+- (void)_mwAdvanceKeyView:(id)current backwards:(BOOL)previous {
+    if ([current isKindOfClass:[NSTextView class]] && [(NSTextView *)current isFieldEditor] &&
+            [(id)[(NSTextView *)current delegate] isKindOfClass:[NSView class]]) current = (NSView *)[(NSTextView *)current delegate];
+    NSMutableArray *views = [NSMutableArray array];
+    key_views(self.contentView,views);
+    [views sortUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
         NSRect p = [a convertRect:a.bounds toView:nil], q = [b convertRect:b.bounds toView:nil];
         if (fabs(NSMidY(p) - NSMidY(q)) > 4) return NSMidY(p) > NSMidY(q) ? NSOrderedAscending : NSOrderedDescending;
         return p.origin.x < q.origin.x ? NSOrderedAscending : p.origin.x > q.origin.x ? NSOrderedDescending : NSOrderedSame;
     }];
-    NSUInteger n = [all count], i = cur ? [all indexOfObjectIdenticalTo:cur] : NSNotFound;
-    i = i == NSNotFound ? (dir > 0 ? 0 : n - 1) : (i + (dir > 0 ? 1 : n - 1)) % n;
-    if (all[i] != cur) [self makeFirstResponder:all[i]];
-    else if ([cur isKindOfClass:[NSTextField class]]) [(NSTextField *)cur selectText:nil];
+    NSUInteger count = views.count;
+    if (!count) return;
+    NSUInteger idx = [views indexOfObjectIdenticalTo:current];
+    NSUInteger dest = [views indexOfObjectIdenticalTo:self.initialFirstResponder];
+    if (idx != NSNotFound) {
+        dest = (idx + (previous ? count-1 : 1)) % count;
+        if (previous) {
+            for (NSView *v in views) if (v.nextKeyView == current) {
+                dest = [views indexOfObjectIdenticalTo:v]; break;
+            }
+        } else {
+            NSView *nextView = [current nextKeyView];
+            for (int i=0; nextView && nextView != current && i<100; i++, nextView=nextView.nextKeyView) {
+                NSUInteger next = [views indexOfObjectIdenticalTo:nextView];
+                if (next != NSNotFound) { dest = next; break; }
+            }
+        }
+    } else if (dest == NSNotFound) dest = previous ? count-1 : 0;
+    NSNumber *saved = [objc_getAssociatedObject(self,&keyDirection) retain];
+    objc_setAssociatedObject(self,&keyDirection,previous ? @2 : @1,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @try { if (views[dest] != current) [self makeFirstResponder:views[dest]]; else if ([current isKindOfClass:[NSTextField class]]) [(NSTextField *)current selectText:nil]; }
+    @finally {
+        objc_setAssociatedObject(self,&keyDirection,saved,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [saved release];
+    }
 }
-- (void)selectNextKeyView:(id)s { [self _mwSelectKeyView:1]; }
-- (void)selectPreviousKeyView:(id)s { [self _mwSelectKeyView:-1]; }
-- (void)recalculateKeyViewLoop { }
+- (void)selectNextKeyView:(id)s { [self _mwAdvanceKeyView:self.firstResponder backwards:NO]; }
+- (void)selectPreviousKeyView:(id)s { [self _mwAdvanceKeyView:self.firstResponder backwards:YES]; }
+- (void)selectKeyViewFollowingView:(NSView *)v { [self _mwAdvanceKeyView:v backwards:NO]; }
+- (void)selectKeyViewPrecedingView:(NSView *)v { [self _mwAdvanceKeyView:v backwards:YES]; }
+- (void)recalculateKeyViewLoop { /* The ordering is rebuilt at every traversal. */ }
 - (void)setDynamicDepthLimit:(BOOL)f { }
 - (void)registerForDraggedTypes:(NSArray *)t { objc_setAssociatedObject(self, "mw_drag_types", t, OBJC_ASSOCIATION_COPY_NONATOMIC); }
 - (void)unregisterDraggedTypes { [self registerForDraggedTypes:nil]; }
