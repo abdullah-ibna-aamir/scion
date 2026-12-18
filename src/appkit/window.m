@@ -11,6 +11,47 @@ NSWindow *mw_window_by_id(uint32_t id) { for (NSWindow *w in g_windows) if ([w _
 static BOOL g_needs_update;  /* some view needs layout or display */
 static NSSize g_insets = {0, 28}; /* frame - content of the last titled window (points), for +frameRectForContentRect: */
 
+/* A layer-hosting view need not be the layer's delegate. Keep a weak
+ * association with the root so nested layer changes invalidate the same
+ * window as a normal view redraw, without taking ownership of a view. */
+static char mwLayerOwners;
+static void observe_layer(CALayer *layer, NSView *view, BOOL add) {
+    if (!layer) return;
+    NSHashTable *owners = objc_getAssociatedObject(layer, &mwLayerOwners);
+    if (!add) { [owners removeObject:view]; return; }
+    if (!owners) {
+        owners = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(layer, &mwLayerOwners, owners, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [owners addObject:view];
+}
+@interface NSView (MWDisplayChange)
+- (void)_mwLayerChanged;
+@end
+@interface CALayer (MWDisplayChange)
+- (void)resizeSublayersWithOldSize:(CGSize)size;
+@end
+@implementation CALayer (MWDisplayChange)
+- (void)_mwChanged {
+    CALayer *node = self;
+    id traced = getenv("SCION_TRACE") ? self.contents : nil;
+    BOOL attached = NO;
+    for (unsigned depth = 0; node && depth < 128; ++depth, node = node.superlayer) {
+        NSHashTable *owners = objc_getAssociatedObject(node, &mwLayerOwners);
+        for (NSView *view in owners.allObjects) {
+            attached = YES;
+            if (traced) mw_trace_surface("layer", traced, [view.window _mwId], depth,
+                                          view.window.isVisible && !view.isHiddenOrHasHiddenAncestor);
+            [view _mwLayerChanged];
+        }
+    }
+    if (traced && !attached) mw_trace_surface("unattached", traced, 0, 0, NO);
+}
+- (void)setContentsChanged { [self _mwChanged]; }
+- (void)setNeedsDisplay { [self _mwChanged]; }
+- (void)setNeedsDisplayInRect:(CGRect)rect { [self _mwChanged]; }
+@end
+
 static NSRect px2pt(int x, int y, int w, int h, CGFloat sc) {
     CGFloat s0 = mw_scale0();
     return NSMakeRect(x / s0, mw_height0() - y / s0 - h / sc, w / sc, h / sc);
@@ -681,6 +722,7 @@ static char touchMaskKey;
 - (instancetype)initWithCoder:(NSCoder *)c { return mw_nib_init_view(self, c); }
 - (void)dealloc {
     for (NSView *v in _subs) { v->_super = nil; [v setNextResponder:nil]; }
+    if (_layer.delegate == self) _layer.delegate = nil;
     [_subs release]; [_areas release]; [_cons release]; [_layer release]; [_prio release];
     [_identifier release]; [_toolTip release]; [_appearance release];
     [_accessibilityLabel release]; [_accessibilityIdentifier release]; [_accessibilityHelp release]; [_accessibilityTitle release]; [_accessibilityValue release];
@@ -747,7 +789,10 @@ static char touchMaskKey;
     [_win _mwSetNeedsRender];
     _bounds.size = s;
     if (_autoresizesSubviews) [self resizeSubviewsWithOldSize:old];
-    if (_layer && _backing) _layer.frame = NSMakeRect(0, 0, s.width, s.height);
+    if (_layer && _backing) {
+        _layer.frame = NSMakeRect(0, 0, s.width, s.height);
+        [_layer resizeSublayersWithOldSize:old];
+    }
     _needsLayout = YES; g_needs_update = YES;
     _needsDisplay = YES;
     if (_postsFrameChangedNotifications) [[NSNotificationCenter defaultCenter] postNotificationName:NSViewFrameDidChangeNotification object:self];
@@ -898,15 +943,21 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
         _backing = YES;
         _layer.frame = NSMakeRect(0, 0, _frame.size.width, _frame.size.height);
         _layer.delegate = self;
+        observe_layer(_layer, self, YES);
         [self _mwBindLayer];
+        [_win _mwSetNeedsRender];
     }
 }
 - (void)setLayer:(CALayer *)l {
     if (l == _layer) return;
+    observe_layer(_layer, self, NO);
+    if (_layer.delegate == self) _layer.delegate = nil;
     [l retain]; [_layer release]; _layer = l;
     _backing = NO;
     if (l && NSIsEmptyRect(l.frame)) l.frame = NSMakeRect(0, 0, _frame.size.width, _frame.size.height);
+    observe_layer(l, self, YES);
     [self _mwBindLayer];
+    [_win _mwSetNeedsRender];
 }
 
 /* ---------------------------------------------------------------- display and layout */

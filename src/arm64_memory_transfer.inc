@@ -1,8 +1,10 @@
 // Local Mach queues own rights independently of the guest's visible names.
 // Validate all descriptors before committing any of them, including repeated
 // names. Delivery and discard both end the queue's ownership.
+int fileport_queue(unsigned,const uint32_t *,uint64_t,unsigned);
 static int memory_transfer(unsigned action, const uint32_t *names, uint64_t moves, unsigned count) {
     if (action > 2 || !names || !count || count > 64) return 4;
+    if ((names[0]>>28)==7) return fileport_queue(action,names,moves,count);
     struct Change { uint32_t name; unsigned count, moved; MemoryEntry *entry; };
     Change changes[64]{};
     unsigned used = 0;
@@ -100,6 +102,43 @@ int ipc_export_memory(HANDLE child, unsigned count, const uint32_t *names, const
 
 void ipc_drop_queued(const uint32_t *names,unsigned n) {
     if (n) memory_transfer(2,names,0,n);
+}
+
+// Broker imports start as queued references. Use them only for the
+// immediate outgoing grant and unwind on a full queue or failed send.
+bool relay_take(const uint32_t *names,unsigned count) {
+    return !memory_transfer(1,names,0,count);
+}
+void relay_release(const uint32_t *names,unsigned count) {
+    for (unsigned i=0;i<count;++i) release_memory(self_task(),names[i]);
+}
+
+// Validate the entire batch and commit moves only after every entry is
+// proven to be a whole section minted by this channel's parent.
+int child_tickets(uint64_t channel,unsigned count,const uint32_t *names,
+                  const unsigned *moves,const unsigned *required,uint32_t *tickets,unsigned *rights) {
+    if (!channel || !count || count>64) return -45;
+    std::lock_guard<std::mutex> lock(memory_mutex);
+    for (unsigned i=0;i<count;++i) {
+        auto it=entries.find(names[i]);
+        if (it==entries.end() || !required[i] || required[i]<moves[i] ||
+            it->second.refs<required[i]) return -22;
+        auto &m=it->second;
+        if (!m.lease || m.lease->channel!=channel || m.lease->length!=m.size ||
+            !whole_ipc_section(m.file,m.size,m.rights)) return -45;
+        tickets[i]=m.lease->ticket;
+        rights[i]=m.rights;
+    }
+    for (unsigned i=0;i<count;++i) {
+        auto it=entries.find(names[i]);
+        auto &m=it->second;
+        m.refs-=moves[i];
+        if (!m.refs && !m.queued) {
+            CloseHandle(m.file);
+            entries.erase(it);
+        }
+    }
+    return 0;
 }
 
 // The parent-owned grant page is read-only in the receiving child. New

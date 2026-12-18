@@ -438,7 +438,7 @@ static A spawn_arm64(const dspawn *s, const std::wstring &app, std::wstring &cmd
             TRACE("LPAC launch failed error=%lu\n",assignment);
             return werr(assignment);
         }
-        TRACE("verified LPAC child pid=%lu\n",pi.dwProcessId);
+        if (g_trace) scion_lpac::diagnostic("[scion] verified LPAC child pid=%lu\n",pi.dwProcessId);
     } else {
         ok = CreateProcessW(app.empty() ? nullptr : app.c_str(), cmd.data(), nullptr, nullptr,
                             inherit, flags, block.data(), cwd.empty() ? nullptr : cwd.c_str(),
@@ -558,7 +558,7 @@ static A proc_spawn(dspawn *s) {
             if (arg.rfind("--type=",0) != 0) continue;
             for (const char *kind : {"renderer","gpu-process","utility","zygote","broker","plugin","crashpad-handler"})
                 if (arg.compare(7,std::string::npos,kind) == 0) {
-                    TRACE("child role pid=%ld type=%s\n",(long)result,kind);
+                    scion_lpac::diagnostic("[scion] child role pid=%ld type=%s\n",(long)result,kind);
                     break;
                 }
             break;
@@ -609,18 +609,38 @@ static A proc_wait(A pid, A status, A options) {
     if (r == WAIT_TIMEOUT) return 0;
     if (r >= WAIT_OBJECT_0 + hs.size()) return werr();
     DWORD code = 0, which = pids[r - WAIT_OBJECT_0];
-    GetExitCodeProcess(hs[r - WAIT_OBJECT_0], &code);
-    TRACE("waitpid child %lu exited %#lx\n",which,code);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    const bool diagnostics = g_trace || getenv("SCION_CHILD_DIAGNOSTICS");
+    ULONGLONG elapsed = 0;
+#endif
     {
         std::lock_guard<std::mutex> l(g_pmu);
         auto it = g_children.find(which);
-        if (it == g_children.end()) return -D_ECHILD;   /* another thread reaped it */
+        if (it == g_children.end() || it->second != hs[r-WAIT_OBJECT_0]) return -D_ECHILD;
+        if (!GetExitCodeProcess(it->second,&code)) return werr();
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+        if (diagnostics) {
+            FILETIME start{}, finish{}, kernel{}, user{};
+            if (GetProcessTimes(it->second,&start,&finish,&kernel,&user)) {
+                auto ticks = [](FILETIME t) { return ((ULONGLONG)t.dwHighDateTime<<32) | t.dwLowDateTime; };
+                if (ticks(finish) > ticks(start)) elapsed = (ticks(finish)-ticks(start))/10000;
+            }
+        }
         child_term_events.erase(which);
 #endif
         CloseHandle(it->second);
         g_children.erase(it);
     }
+    TRACE("waitpid child %lu exited %#lx\n",which,code);
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+    if (diagnostics) {
+        // A kill request may race a normal exit. Only the actual wait
+        // result identifies a guest signal delivered by Scion.
+        unsigned signal = (code & 0xFFFFFF00) == KILLED ? code & 0x7f : 0;
+        scion_lpac::diagnostic("[scion:child] parent=%lu pid=%lu exit=%lu signal=%u elapsed_ms=%llu\n",
+                               GetCurrentProcessId(),which,code,signal,elapsed);
+    }
+#endif
     if (int *st = GP<int>(status)) *st = (code & 0xFFFFFF00) == KILLED ? (int)(code & 0x7f) : (int)((code & 0xff) << 8);
     return which;
 }
@@ -629,8 +649,8 @@ static A proc_kill(A pid, A sig) {
     HANDLE h = nullptr; bool own = false;
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     if (g_trace || getenv("SCION_CHILD_DIAGNOSTICS"))
-        fprintf(stderr,"[scion] kill sender=%lu target=%lld signal=%lld\n",GetCurrentProcessId(),
-                (long long)pid,(long long)sig);
+        scion_lpac::diagnostic("[scion] kill sender=%lu target=%lld signal=%lld\n",GetCurrentProcessId(),
+                               (long long)pid,(long long)sig);
 #endif
     {
         std::lock_guard<std::mutex> l(g_pmu);

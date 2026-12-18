@@ -99,7 +99,8 @@ function New-Guest {
 function Invoke-GuestTest {
     param([string]$Name, [string]$Expected, [int]$ExitCode = 0,
           [string]$TestDir = $run, [string]$Program = "$TestDir\$Name", [string[]]$Parameters = @(),
-          [string]$Launcher = $hostPath, [string]$ExpectedTrace = '', [switch]$HostTool)
+          [string]$Launcher = $hostPath, [string]$ExpectedTrace = '', [switch]$HostTool,
+          [string]$WorkerSid)
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Launcher
     $start.WorkingDirectory = $TestDir
@@ -121,6 +122,12 @@ function Invoke-GuestTest {
     }
     $start.Environment['SCION_ARCH'] = 'arm64'
     $start.Environment['SCION_TRACE'] = '1'
+    if ($WorkerSid) {
+        $start.Environment['SCION_PROBE_CONTAINER_SID'] = $WorkerSid
+        $start.Environment['SCION_TRACE'] = 'parent'
+        $start.Environment['SCION_CHILD_DIAGNOSTICS'] = '1'
+        $start.RedirectStandardInput = $true
+    }
     if ($Name -eq 'hexfiend') {
         $start.Environment['SCION_TEST_GUI'] = '3'
         $start.Environment['SCION_TEST_FRAMES'] = '1'
@@ -128,6 +135,7 @@ function Invoke-GuestTest {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $process = [Diagnostics.Process]::Start($start)
     try {
+        if ($WorkerSid) { $process.StandardInput.Close() }
         $outTask = $process.StandardOutput.ReadToEndAsync()
         $errTask = $process.StandardError.ReadToEndAsync()
         $timeout = !$process.WaitForExit($TimeoutSec * 1000)
@@ -249,6 +257,16 @@ foreach ($check in $nested) { Invoke-GuestTest @check }
 if ($Isolation) {
     Invoke-GuestTest lpac 'LPAC OK: ARM64' -HostTool -Launcher "$PSHOME\pwsh.exe" -Program '-NoProfile' -Parameters @(
         '-File',"$PSScriptRoot\test-lpac.ps1",'-Llvm',(Resolve-Path -LiteralPath $Llvm).Path,'-Out',"$run\lpac")
+    if ($Supplements) {
+        # The guest is a single headless Mach-O. Only the private executable
+        # and libraries are readable by the fresh capability-free worker.
+        New-Guest surface_channel "$PSScriptRoot\surface-channel.m" -Kind AppKit -Extra @(
+            "$lib\libScionPorts.dylib",'-U','_getppid','-U','_mach_vm_map',
+            '-U','_CGSSetDenyWindowServerConnections','-U','_SetApplicationIsDaemon')
+        $stage = & "$repo\scripts\stage-probe-container.ps1" -Run $run -HostPath $hostPath -App "$run\surface_channel"
+        $trace = '(?s)\[scion\] verified LPAC child pid=(\d+)\b.*\[scion:worker\] pid=\1 parent=\d+ role=0 lpac=1 job=1'
+        Invoke-GuestTest surface_channel 'SURFACE CHANNEL OK:' -Launcher $stage.HostPath -Program $stage.App -WorkerSid $stage.Sid -ExpectedTrace $trace
+    }
 }
 if ($Python) {
     Invoke-GuestTest zip_bundle '^ZIP BUNDLE OK:' -HostTool -Launcher $Python -Program '-I' -Parameters @('-B',"$PSScriptRoot\test-zip-bundle.py")
@@ -294,6 +312,9 @@ if (!$NoGui) {
     Invoke-GuestTest workspace 'WORKSPACE OK'
     Invoke-GuestTest images 'IMAGES OK'
     Invoke-GuestTest surface 'SURFACE OK:'
+    if ($Supplements) {
+        Invoke-GuestTest surface_window 'SURFACE HWND OK:' -Program "$run\surface" -Parameters @('--window') -ExpectedTrace 'window painted'
+    }
     Invoke-GuestTest spelling 'SPELLING OK'
 }
 if ($HexFiend) {

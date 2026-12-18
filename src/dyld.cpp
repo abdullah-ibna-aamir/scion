@@ -243,7 +243,8 @@ Image *load_all(const std::string &main_path) {
             if (!ports->syms.count(symbol)) die("incompatible libScionPorts");
             g_libsys->syms[symbol] = ports->syms.at(symbol);
         }
-        for (auto symbol : {"_mig_get_reply_port","_mig_put_reply_port","_mig_dealloc_reply_port","_mach_reply_port","_pid_for_task"}) {
+        for (auto symbol : {"_mig_get_reply_port","_mig_put_reply_port","_mig_dealloc_reply_port","_mach_reply_port","_pid_for_task",
+                            "_fileport_makeport","_fileport_makefd"}) {
             auto entry = ports->syms.find(symbol);
             if (entry != ports->syms.end()) g_libsys->syms[symbol] = entry->second;
         }

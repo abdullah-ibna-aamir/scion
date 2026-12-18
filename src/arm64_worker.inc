@@ -90,8 +90,8 @@ static void initialize(int argc, wchar_t **argv) {
         _putenv_s("SCION_LPAC_POLICY","");
     }
     restricted = true;
-    fprintf(stderr,"[scion:worker] pid=%lu parent=%lu role=%u lpac=1 job=1\n",
-            GetCurrentProcessId(),parent,role);
+    scion_lpac::diagnostic("[scion:worker] pid=%lu parent=%lu role=%u lpac=1 job=1\n",
+                           GetCurrentProcessId(),parent,role);
 }
 
 static bool copy_record(ScionPolicyRecord &record, const void *src, unsigned size) {
@@ -126,7 +126,7 @@ int scion_policy_enforce(const void *src, unsigned size) {
     // UI restrictions are set by the parent while the child is suspended.
     // Verify the transition only once. The extra host calls remain denied.
     if (worker::applied.exchange(true)) return -1;
-    fprintf(stderr,"[scion:worker] pid=%lu role=%u Windows lockdown active job_ui=all\n",
-            GetCurrentProcessId(),worker::role);
+    scion_lpac::diagnostic("[scion:worker] pid=%lu role=%u Windows lockdown active job_ui=all\n",
+                           GetCurrentProcessId(),worker::role);
     return 0;
 }

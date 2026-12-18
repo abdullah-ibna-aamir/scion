@@ -975,7 +975,104 @@ static void draw_image_hints(NSImage *i, NSRect r, NSColor *tint, CGFloat alpha,
 }
 
 /* ======================================================================= the window compositor */
-static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer **metal);
+extern CGImageRef mw_copy_surface_image(id object);
+extern BOOL mw_blit_surface(CGContextRef c, CGRect r, CGImageRef image);
+extern NSString *const kCAGravityTopLeft;
+@interface CALayer (MWCompositor)
+- (unsigned)autoresizingMask;
+@end
+
+/* Incoming BGRA rows are top first. Core Graphics draws upright into a
+ * y-up CTM. A geometry-flipped parent changes child placement only. */
+static void render_layer_image(CALayer *layer, CGContextRef c, CGRect bounds, BOOL flipped, unsigned *surfaces) {
+    id contents = layer.contents;
+    if (!contents || CGRectIsEmpty(bounds)) return;
+    if ([contents isKindOfClass:[NSImage class]]) { mw_draw_image(contents, bounds, nil, 1); return; }
+    BOOL surface = ![contents isKindOfClass:NSClassFromString(@"_MWCGImage")];
+    CGImageRef image = surface ? mw_copy_surface_image(contents) : CGImageRetain((CGImageRef)contents);
+    if (!image) return;
+    CGRect dest = bounds;
+    NSString *gravity = layer.contentsGravity;
+    CGFloat width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    CGFloat scale = layer.contentsScale;
+    if (!(scale > 0) || !isfinite(scale)) scale = 1;
+    if ([gravity isEqual:kCAGravityTopLeft] || [gravity isEqual:kCAGravityCenter]) {
+        dest.size = CGSizeMake(width / scale, height / scale);
+        if ([gravity isEqual:kCAGravityTopLeft]) {
+            dest.origin.y += bounds.size.height - dest.size.height;
+        } else {
+            dest.origin.x += (bounds.size.width - dest.size.width) / 2;
+            dest.origin.y += (bounds.size.height - dest.size.height) / 2;
+        }
+    } else if ([gravity isEqual:kCAGravityResizeAspect] || [gravity isEqual:kCAGravityResizeAspectFill]) {
+        CGFloat sx = bounds.size.width / width, sy = bounds.size.height / height;
+        CGFloat factor = [gravity isEqual:kCAGravityResizeAspect] ? fmin(sx,sy) : fmax(sx,sy);
+        dest.size = CGSizeMake(width * factor, height * factor);
+        dest.origin.x += (bounds.size.width - dest.size.width) / 2;
+        dest.origin.y += (bounds.size.height - dest.size.height) / 2;
+    }
+    CGContextSaveGState(c);
+    _mwCGContextClipToRectAligned(c, bounds);
+    if (flipped) {
+        CGContextTranslateCTM(c, 0, 2 * bounds.origin.y + bounds.size.height);
+        CGContextScaleCTM(c, 1, -1);
+    }
+    if (CGRectIntersectsRect(CGContextGetClipBoundingBox(c), dest)) {
+        if (!surface || !mw_blit_surface(c, dest, image)) CGContextDrawImage(c, dest, image);
+        if (surface && surfaces) ++*surfaces;
+    }
+    CGContextRestoreGState(c);
+    CGImageRelease(image);
+}
+
+/* The view compositor already handles its root layer. Descend only into
+ * explicitly attached CALayers, not each view's separate backing layer. */
+static void render_sublayers(CALayer *parent, CGContextRef c, CGRect bounds,
+                             BOOL flipped, CGFloat alpha, unsigned depth, unsigned *surfaces) {
+    if (!parent || depth >= 128) return;
+    NSArray *children = parent.sublayers;
+    if (!children.count) return;
+    CGFloat last = -INFINITY;
+    for (CALayer *child in children) {
+        if (child.zPosition < last) {
+            children = [children sortedArrayUsingComparator:^NSComparisonResult(CALayer *a, CALayer *b) {
+                return a.zPosition < b.zPosition ? NSOrderedAscending :
+                       a.zPosition > b.zPosition ? NSOrderedDescending : NSOrderedSame;
+            }];
+            break;
+        }
+        last = child.zPosition;
+    }
+    for (CALayer *layer in children) {
+        CGFloat opacity = layer.opacity * alpha;
+        if (layer.isHidden || !(opacity > 0)) continue;
+        CGRect frame = layer.frame, b = layer.bounds;
+        /* Chromium uses a transparent, initially zero-sized container
+         * with width/height autoresizing and a top-left child at (0,0). */
+        if (frame.size.width == 0 && ([layer autoresizingMask] & 2))
+            frame.size.width = b.size.width = bounds.size.width;
+        if (frame.size.height == 0 && ([layer autoresizingMask] & 16))
+            frame.size.height = b.size.height = bounds.size.height;
+        if (flipped) frame.origin.y = 2 * bounds.origin.y + bounds.size.height - frame.origin.y - frame.size.height;
+        CGContextSaveGState(c);
+        CGContextTranslateCTM(c, frame.origin.x - b.origin.x, frame.origin.y - b.origin.y);
+        CGContextSetAlpha(c, opacity);
+        CGFloat radius = fmin(layer.cornerRadius, fmin(b.size.width, b.size.height) / 2);
+        if (layer.masksToBounds) {
+            if (radius > 0) {
+                CGPathRef clip = CGPathCreateWithRoundedRect(b, radius, radius, NULL);
+                CGContextBeginPath(c); CGContextAddPath(c, clip); CGContextClip(c); CGPathRelease(clip);
+            } else _mwCGContextClipToRectAligned(c, b);
+        }
+        if (layer.backgroundColor) mw_fill_round(b, radius, [NSColor colorWithCGColor:layer.backgroundColor]);
+        render_layer_image(layer, c, b, NO, surfaces);
+        render_sublayers(layer, c, b, layer.geometryFlipped, opacity, depth + 1, surfaces);
+        if (layer.borderWidth > 0 && layer.borderColor)
+            mw_stroke_round(b, radius, layer.borderWidth, [NSColor colorWithCGColor:layer.borderColor]);
+        CGContextRestoreGState(c);
+    }
+}
+static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer **metal, unsigned *surfaces);
 /* c's CTM: the superview's coordinates */
 /* the cell's class comes from outside AppKit and draws something itself (the control's own -drawRect: is AppKit's) */
 static BOOL mw_cell_is_custom(NSCell *cell, NSView *v) {
@@ -987,7 +1084,7 @@ static BOOL mw_cell_is_custom(NSCell *cell, NSView *v) {
     return class_getMethodImplementation(vc, @selector(drawRect:)) == class_getMethodImplementation([NSControl class], @selector(drawRect:))
         || !strcmp(class_getImageName(vc) ?: "", appkit);
 }
-static void render_view(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer **metal) {
+static void render_view(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer **metal, unsigned *surfaces) {
     if (v.isHidden || v.alphaValue <= 0) return;
     CALayer *L = v.layer;
     if (L && (L.isHidden || L.opacity <= 0)) return;
@@ -999,11 +1096,11 @@ static void render_view(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer *
     if (b.size.width > 0 && b.size.height > 0 && (b.size.width != f.size.width || b.size.height != f.size.height))
         CGContextScaleCTM(c, f.size.width / b.size.width, f.size.height / b.size.height);
     CGContextTranslateCTM(c, -b.origin.x, -b.origin.y);
-    render_body(v, c, alpha, metal);
+    render_body(v, c, alpha, metal, surfaces);
     CGContextRestoreGState(c);
 }
 /* c's CTM: the view's own (bounds) coordinates */
-static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer **metal) {
+static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer **metal, unsigned *surfaces) {
     CALayer *L = v.layer;
     NSRect b = v.bounds;
     CGContextSaveGState(c);
@@ -1020,14 +1117,7 @@ static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer *
     else {
         if (L && v.wantsUpdateLayer) [v updateLayer];
         if (L.backgroundColor) mw_fill_round(b, radius, [NSColor colorWithCGColor:L.backgroundColor]);
-        id contents = L.contents;
-        if ([contents isKindOfClass:[NSImage class]]) mw_draw_image(contents, b, nil, 1);
-        else if ([contents isKindOfClass:NSClassFromString(@"_MWCGImage")]) {
-            CGContextSaveGState(c);
-            if (v.isFlipped) { CGContextTranslateCTM(c, 0, 2 * b.origin.y + b.size.height); CGContextScaleCTM(c, 1, -1); }
-            CGContextDrawImage(c, b, (CGImageRef)contents);
-            CGContextRestoreGState(c);
-        }
+        if (L) render_layer_image(L, c, b, v.isFlipped, surfaces);
         NSCell *cell = [v isKindOfClass:[NSControl class]] ? [(NSControl *)v cell] : nil;
         if (cell && mw_cell_is_custom(cell, v)) {   /* a cell subclass of the app's draws its control */
             CGContextSaveGState(c);
@@ -1040,9 +1130,18 @@ static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer *
             CGContextRestoreGState(c);
             [NSGraphicsContext setCurrentContext:g];
         }
+        if (L) {
+            CGContextSaveGState(c);
+            if (v.isFlipped) {
+                CGContextTranslateCTM(c, 0, 2 * b.origin.y + b.size.height);
+                CGContextScaleCTM(c, 1, -1);
+            }
+            render_sublayers(L, c, b, L.geometryFlipped || v.isFlipped, alpha, 0, surfaces);
+            CGContextRestoreGState(c);
+        }
         if (L.borderWidth > 0 && L.borderColor) mw_stroke_round(b, radius, L.borderWidth, [NSColor colorWithCGColor:L.borderColor]);
     }
-    for (NSView *s in v.subviews) render_view(s, c, alpha, metal);
+    for (NSView *s in v.subviews) render_view(s, c, alpha, metal, surfaces);
     CGContextRestoreGState(c);
 }
 /* -[NSView cacheDisplayInRect:toBitmapImageRep:]: the view and its subviews, without the window behind them */
@@ -1055,18 +1154,21 @@ void mw_cache_display(NSView *v, NSRect r, NSBitmapImageRep *rep) {
     CGContextTranslateCTM(c, -r.origin.x, -r.origin.y);
     NSGraphicsContext *saved = [[NSGraphicsContext currentContext] retain];
     CAMetalLayer *m = nil;
-    render_body(v, c, 1, &m);
+    render_body(v, c, 1, &m, NULL);
     [NSGraphicsContext setCurrentContext:saved];
     [saved release];
     CGContextRelease(c);
 }
 /* draws a view tree into c (CTM: the view's superview coordinates); used by the compositor and cacheDisplayInRect: */
-void mw_render_view_into(NSView *v, CGContextRef c, CAMetalLayer **metal) {
+static void render_tree(NSView *v, CGContextRef c, CAMetalLayer **metal, unsigned *surfaces) {
     NSGraphicsContext *saved = [[NSGraphicsContext currentContext] retain];
     CAMetalLayer *m = nil;
-    render_view(v, c, 1, metal ? metal : &m);
+    render_view(v, c, 1, metal ? metal : &m, surfaces);
     [NSGraphicsContext setCurrentContext:saved];
     [saved release];
+}
+void mw_render_view_into(NSView *v, CGContextRef c, CAMetalLayer **metal) {
+    render_tree(v, c, metal, NULL);
 }
 static CAMetalLayer *find_metal(NSView *v) {
     if (v.isHidden) return nil;
@@ -1095,7 +1197,8 @@ void mw_render_window(NSWindow *w) {
         CGContextSetFillColorWithColor(c, bg.CGColor);
         CGContextFillRect(c, root.frame);
     }
-    mw_render_view_into(root, c, &metal);
+    unsigned surfaces = 0;
+    render_tree(root, c, &metal, &surfaces);
     const uint8_t *px = CGBitmapContextGetData(c);
     if (metal) {
         BOOL any = NO;
@@ -1106,7 +1209,7 @@ void mw_render_window(NSWindow *w) {
         /* a borderless window that is not opaque and has a see-through background: per-pixel alpha on the host */
         BOOL clear = !w.isOpaque && !(w.styleMask & NSWindowStyleMaskTitled) && (!w.backgroundColor || w.backgroundColor.alphaComponent < 1);
         if (clear != [w _mwTransparent]) { [w _mwSetTransparent:clear]; ui(UI_WINDOW_SET, [w _mwId], UI_W_TRANSPARENT, clear, 0, 0); }
-        ui(UI_PRESENT, [w _mwId], U(&img), 0, 0, 0);
+        ui(UI_PRESENT, [w _mwId], U(&img), surfaces, 0, 0);
     }
     CGContextRelease(c);
 }

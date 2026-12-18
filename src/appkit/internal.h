@@ -25,6 +25,7 @@ void mw_screens_changed(void);
 void mw_app_activate(void);   /* starts the event pump (first window / NSApplication) */
 NSWindow *mw_window_by_id(uint32_t id);
 void mw_render_view_into(NSView *v, CGContextRef c, CAMetalLayer **metal);
+void mw_trace_surface(const char *event, id object, uint32_t window, unsigned depth, BOOL visible);
 void mw_window_event(NSWindow *w, const MwEvent *e);     /* resize, move, focus, close... */
 void mw_menu_mark_dirty(void);
 void mw_menu_sync(void);                                 /* sends the menu bar to the host if it changed */

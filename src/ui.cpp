@@ -120,6 +120,7 @@ struct Win {
     std::mutex pmu; std::vector<uint32_t> px; int pw = 0, ph = 0; /* UI_PRESENT: what WM_PAINT shows */
     bool layered = false;     /* UI_W_TRANSPARENT: the pixels go to UpdateLayeredWindow instead */
     bool tracedFrame = false;
+    unsigned surfaceLayers = 0, tracedSurfaces = 0;
 };
 // Keep window diagnostics observable even when a guest aborts before its
 // run-loop report. Do not log titles, pixels, or app-specific content.
@@ -127,6 +128,10 @@ static void trace_presented(Win *w, HWND h) {
     if (g_trace && !w->tracedFrame && IsWindowVisible(h) && !IsIconic(h)) {
         w->tracedFrame = true;
         TRACE("window painted id=%u size=%dx%d\n",w->id,w->pw,w->ph);
+    }
+    if (g_trace && w->surfaceLayers && w->tracedSurfaces < 8 && IsWindowVisible(h) && !IsIconic(h)) {
+        ++w->tracedSurfaces;
+        TRACE("window surface painted id=%u size=%dx%d layers=%u\n",w->id,w->pw,w->ph,w->surfaceLayers);
     }
 }
 static std::mutex g_wmu;
@@ -1321,10 +1326,11 @@ static A image_encode(const MwImage *img, A type, float quality, uint64_t *size)
     for (IUnknown *u : {(IUnknown *)src, (IUnknown *)props, (IUnknown *)fr, (IUnknown *)enc, (IUnknown *)st}) if (u) u->Release();
     return r;
 }
-static A present(Win *w, const MwImage *img) {
+static A present(Win *w, const MwImage *img, unsigned surfaces) {
     if (!w || !w->hwnd) return -1;
     {
         std::lock_guard<std::mutex> l(w->pmu);
+        w->surfaceLayers = surfaces;
         if (!img) { w->pw = w->ph = 0; w->px.clear(); return 0; }
         w->px.assign((const uint32_t *)img->pixels, (const uint32_t *)img->pixels + (size_t)img->w * img->h);
         w->pw = (int)img->w; w->ph = (int)img->h;
@@ -1397,6 +1403,10 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
     case UI_KEYBOARD_PREF: {
         BOOL enabled = FALSE;
         return SystemParametersInfoW(SPI_GETKEYBOARDPREF,0,&enabled,0) && enabled;
+    }
+    case UI_FONT_SMOOTHING_DISABLED: {
+        BOOL enabled = FALSE;
+        return SystemParametersInfoW(SPI_GETFONTSMOOTHING,0,&enabled,0) && !enabled;
     }
     case UI_OPEN: {
         { std::lock_guard<std::mutex> l(g_test_mu); g_test_open = std::to_string((int)b) + " " + (a ? (const char *)a : ""); if (g_test_open_dry) return 1; }
@@ -1588,7 +1598,7 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
     case UI_FONT_ADD: return font_add((const char *)a, (char *)b, (size_t)c);
     case UI_IMAGE_DECODE: return image_decode((const void *)a, b, (MwImage *)c);
     case UI_IMAGE_ENCODE: { float q; memcpy(&q, &c, sizeof q); return image_encode((const MwImage *)a, b, q, (uint64_t *)d); }
-    case UI_PRESENT: return present(win_by_id((uint32_t)a), (const MwImage *)b);
+    case UI_PRESENT: return present(win_by_id((uint32_t)a), (const MwImage *)b, (unsigned)c);
     }
     return -38;
 }

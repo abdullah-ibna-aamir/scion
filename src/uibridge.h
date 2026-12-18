@@ -47,7 +47,7 @@ enum {
     UI_TEXT,             /* MwText*: measures the text (mask == 0) or renders it into mask (w * h coverage bytes) -> 1 ok */
     UI_IMAGE_DECODE,     /* const void *data, size, MwImage *out (pixels malloc'd by the host, UI_FREE) -> 1 ok */
     UI_IMAGE_ENCODE,     /* const MwImage*, type (UI_IMG_*), float quality, uint64_t *size out -> data (malloc'd, UI_FREE) | 0 */
-    UI_PRESENT,          /* window id, const MwImage* (0: none): the window's client area shows these pixels (non-Metal windows) */
+    UI_PRESENT,          /* window id, const MwImage* (0: none), CPU surface layer count (diagnostics) */
     UI_STATUS_ITEM,      /* id (> 0), op (1 set, 0 remove), const MwImage *icon (0: keep), const char *tooltip (0: keep):
                             an icon in the notification area (NSStatusItem); clicks come back as UI_EV_STATUS */
     UI_FONT_ADD,         /* const char *path (a TrueType/OpenType file or collection), char *names out, cap -> faces added (their
@@ -64,6 +64,7 @@ enum {
     UI_ACCESSIBILITY,    /* id, UI_AX_* event for this window's client area */
     UI_KEY_LAYOUT,       /* MwKeyLayout* out */
     UI_KEY_TRANSLATE,    /* layout, Mac code, modifiers, UTF-16[8] out -> length (-1 for dead key) */
+    UI_FONT_SMOOTHING_DISABLED, /* read-only Windows text smoothing preference */
     UI_OP_COUNT
 };
 enum { UI_AX_FOCUS = 1, UI_AX_VALUE, UI_AX_NAME, UI_AX_LAYOUT, UI_AX_LOCATION, UI_AX_SELECTION };

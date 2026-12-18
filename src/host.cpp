@@ -29,6 +29,7 @@ struct RedirectedWriter {
 #include <stddef.h>
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include "arm64_platform.h"
+#include "uibridge.h"
 extern bool import_spawn_ipc(const char *);
 extern bool import_spawn_sockets(const char *);
 extern bool net_spawn_pair(uintptr_t, unsigned &);
@@ -50,6 +51,7 @@ enum FdKind { FD_FREE, FD_FILE, FD_DIR, FD_KQ, FD_SOCK };
 struct Fd {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     bool read_only = false;
+    bool fresh_temp = false;
     bool close_on_exec = false;
     std::shared_ptr<void> file_lock;
     std::shared_ptr<RedirectedWriter> redirected;
@@ -330,6 +332,35 @@ static A open_file(A dirfd, A path, A flags, Fd &result) {
     f.write_only = acc == GENERIC_WRITE;
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     f.read_only = acc == GENERIC_READ;
+    if (!worker::restricted) {
+        auto tmp=darwin_to_win("/tmp/",-1);
+        if (!tmp.empty() && wp.starts_with(tmp) && wp.size()>tmp.size() &&
+            wp.find_first_of(L"\\/:",tmp.size())==std::wstring::npos) {
+            f.fresh_temp=disp==CREATE_NEW;
+            // Some callers close and immediately truncate their fresh
+            // scratch file. Track its NTFS identity across that transition.
+            // Never promote an ordinary reopen or an existing file by path.
+            if (disp==CREATE_NEW || disp==CREATE_ALWAYS) {
+                struct Created { std::wstring path; FILE_ID_INFO id; };
+                static std::mutex createdLock;
+                static Created created[128];
+                static unsigned cursor=0;
+                FILE_ID_INFO id{};
+                if (GetFileInformationByHandleEx(h,FileIdInfo,&id,sizeof(id))) {
+                    std::lock_guard<std::mutex> lock(createdLock);
+                    if (disp==CREATE_NEW) created[cursor++%128]={wp,id};
+                    else for (auto &item:created) {
+                        if (item.path==wp && !memcmp(&item.id,&id,sizeof(id))) {
+                            f.fresh_temp=true;
+                            item.path.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            TRACE("temp open flags=%llx disposition=%u created=%d\n",(long long)flags,(unsigned)disp,f.fresh_temp);
+        }
+    }
     if (GetFileType(h) == FILE_TYPE_DISK) f.file_lock = std::make_shared<char>();
 #endif
     TRACE("open %s -> ok\n", (const char *)path);
@@ -349,6 +380,7 @@ static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
     return rc ? rc : fd_alloc(std::move(file));
 }
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+#include "arm64_fileport.inc"
 int scion_fd_cloexec(int fd, int flags) {
     std::lock_guard<std::mutex> l(g_fdmu);
     if (fd < 0 || fd >= (int)g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
@@ -983,6 +1015,13 @@ static A hc_mprotect(A addr, A len, A prot, A, A, A) {
     if (len < 0 || (addr & guest_page_mask)) return -D_EINVAL;
     std::lock_guard<std::mutex> lock(reservation_mutex);
     A denied = -D_ENOMEM;
+    auto failed = [&](const char *step, DWORD state, DWORD error = 0) {
+        if (worker::restricted && getenv("SCION_CHILD_DIAGNOSTICS"))
+            scion_lpac::diagnostic("[scion:vm] pid=%lu role=%u mprotect=%s bytes=%llu prot=%u state=%lu error=%lu\n",
+                                   GetCurrentProcessId(),worker::role,step,(unsigned long long)length,
+                                   (unsigned)prot,state,error);
+        return false;
+    };
     auto next = guest_file_views.upper_bound(addr);
     if (next != guest_file_views.begin()) {
         const auto &view = std::prev(next)->second;
@@ -992,10 +1031,10 @@ static A hc_mprotect(A addr, A len, A prot, A, A, A) {
     }
     if (!each_region(addr,length,
                      [&](uint64_t a,uint64_t l,MEMORY_BASIC_INFORMATION &mi) {
-        if (mi.State == MEM_FREE) return false;
+        if (mi.State == MEM_FREE) return failed("free",mi.State);
         auto mapped = guest_file_views.find((uint64_t)mi.AllocationBase);
         if (mapped != guest_file_views.end()) {
-            if (!mapped->second.pages.covers(a,a+l)) return false;
+            if (!mapped->second.pages.covers(a,a+l)) return failed("file-hole",mi.State);
             if ((prot & ~(D_PROT_READ | D_PROT_WRITE)) ||
                 ((prot & D_PROT_WRITE) && !mapped->second.writable)) {
                 denied = -D_EACCES;
@@ -1004,12 +1043,20 @@ static A hc_mprotect(A addr, A len, A prot, A, A, A) {
             return true;
         }
         auto it = guest_reservations.find((uint64_t)mi.AllocationBase);
-        return it == guest_reservations.end() || it->second.covers(a,a+l);
+        return it == guest_reservations.end() || it->second.covers(a,a+l) || failed("unmapped",mi.State);
     })) return denied;
 #endif
     bool ok = each_region(addr, length, [&](uint64_t a, uint64_t l, MEMORY_BASIC_INFORMATION &mi) {
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        if (mi.State == MEM_RESERVE) return VirtualAlloc((void *)a,l,MEM_COMMIT,wp) != nullptr ||
+                                           failed("commit",mi.State,GetLastError());
+#else
         if (mi.State == MEM_RESERVE) return VirtualAlloc((void *)a, l, MEM_COMMIT, wp) != nullptr;
+#endif
         DWORD old; bool r = VirtualProtect((void *)a, l, wp, &old) != 0;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        if (!r) return failed("protect",mi.State,GetLastError());
+#endif
         if (g_guest_arm && r && ((old | wp) & 0xF0)) arm64_invalidate(a, l);   /* executable code may have changed */
         return r;
     });
@@ -1022,7 +1069,8 @@ A hc_exit(A code, A, A, A, A, A) {
     prof_report();
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     if (getenv("SCION_CHILD_DIAGNOSTICS") && getenv("SCION_RAW_ARGS"))
-        fprintf(stderr,"[scion] guest child pid=%lu exit=%lld\n",GetCurrentProcessId(),(long long)code);
+        scion_lpac::diagnostic("[scion] guest child pid=%lu exit=%lld role=%u\n",
+                               GetCurrentProcessId(),(long long)code,worker::role);
 #endif
     if (g_guest_arm) arm64_exit();
 #ifdef SCION_WINDOWS_ARM64_NATIVE
@@ -1315,8 +1363,9 @@ static LONG CALLBACK guest_veh(PEXCEPTION_POINTERS ep) {
     const uint64_t addr = r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ? r->ExceptionInformation[1] : c->Pc;
     if (missing_base && (addr - missing_base) / 4096 < slot_count) {
         const char *name = missing_names[(addr - missing_base) / 4096];
-        fprintf(stderr, "scion: unsupported ARM64 import %s (%s)\n", name ? name : "?",
-            c->Pc == addr ? "call" : "data");
+        scion_lpac::diagnostic("scion: unsupported ARM64 import %.170s (%s) pid=%lu role=%u\n",
+                               name ? name : "?",c->Pc == addr ? "call" : "data",
+                               GetCurrentProcessId(),worker::role);
         guest_backtrace(c->Pc, c->Fp, c->Lr);
         fflush(stderr);
         TerminateProcess(GetCurrentProcess(), 78);
@@ -1327,7 +1376,8 @@ static LONG CALLBACK guest_veh(PEXCEPTION_POINTERS ep) {
     switch (r->ExceptionCode) {
     case EXCEPTION_ACCESS_VIOLATION: case EXCEPTION_STACK_OVERFLOW: case EXCEPTION_ILLEGAL_INSTRUCTION:
     case EXCEPTION_BREAKPOINT: case EXCEPTION_INT_DIVIDE_BY_ZERO:
-        fprintf(stderr,"scion: guest exception 0x%lx address 0x%llx\n",r->ExceptionCode,(unsigned long long)addr);
+        scion_lpac::diagnostic("scion: guest exception 0x%lx address 0x%llx pid=%lu role=%u\n",
+                               r->ExceptionCode,(unsigned long long)addr,GetCurrentProcessId(),worker::role);
         if (g_trace) for (int i = 0; i < 28; i+=4)
             fprintf(stderr,"    x%d..%d %llx %llx %llx %llx\n",i,i+3,c->X[i],c->X[i+1],c->X[i+2],c->X[i+3]);
         guest_backtrace(c->Pc,c->Fp,c->Lr);
@@ -1508,7 +1558,24 @@ hostfn g_hc[HC_COUNT] = {
 // No outbound services, desktop operations, new processes, disk mutations
 // or sockets in the isolated worker. File reads still require kernel access.
 static A denied_worker_call(A,A,A,A,A,A) { return -D_EACCES; }
-static A worker_ui(A,A,A,A,A,A) { return 0; }
+static A worker_metal(A,A,A,A,A,A) { return 0; }
+static A worker_ui(A op,A,A,A,A,A) {
+    // The LPAC worker has no compositor. Pace CoreVideo's existing 60 Hz
+    // fallback on a monotonic clock without querying or opening a display.
+    // Returning immediately would queue millions of callbacks per second.
+    if (op == UI_VSYNC_WAIT) {
+        constexpr A period = 1000000000 / 60;
+        static thread_local A next = 0;
+        A now = hc_clock(1,0,0,0,0,0);
+        if (!next || now >= next + period) next = now + period;
+        while (now < next) {
+            Sleep((DWORD)((next-now+999999)/1000000));
+            now = hc_clock(1,0,0,0,0,0);
+        }
+        next += period;
+    }
+    return 0;
+}
 static A worker_network(A op,A a,A b,A c,A d,A e) {
     if (op != NET_FLAGS && op != NET_NREAD && op != NET_POLL) return -D_EACCES;
     return hc_net(op,a,b,c,d,e);
@@ -1516,8 +1583,26 @@ static A worker_network(A op,A a,A b,A c,A d,A e) {
 static void restrict_worker_calls() {
     for (int index : {HC_mkdir,HC_unlink,HC_ftruncate,HC_rename,HC_link,HC_xattr,HC_proc})
         g_hc[index] = denied_worker_call;
-    g_hc[HC_ui] = g_hc[HC_metal] = worker_ui;
+    g_hc[HC_ui] = worker_ui;
+    g_hc[HC_metal] = worker_metal;
     g_hc[HC_net] = worker_network;
+}
+
+// Chromium asks CoreGraphics to verify no display connection exists and
+// prevent future connections. Only a verified, already locked-down worker
+// qualifies. Its UI and Metal slots have been closed since before guest
+// loading and the Windows job permanently restricts desktop access.
+bool scion_worker_restricted() {
+    return worker::restricted && g_hc[HC_ui] == worker_ui &&
+           g_hc[HC_metal] == worker_metal && g_hc[HC_proc] == denied_worker_call;
+}
+int scion_deny_window_server(bool deny) {
+    constexpr int cannotComplete = 1004; // kCGErrorCannotComplete
+    if (!deny || !scion_worker_restricted() || !worker::applied.load())
+        return cannotComplete;
+    scion_lpac::diagnostic("[scion:worker] pid=%lu role=%u display=denied\n",
+                           GetCurrentProcessId(), worker::role);
+    return 0;
 }
 // Opt-in diagnostics for opaque errors from language runtimes. Record
 // just the operation and error number, never pointers or buffer contents.

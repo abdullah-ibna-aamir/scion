@@ -6,12 +6,14 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mig.h>
+#include <mach/mach_vm.h>
 #include <mach/notify.h>
 #include <mach/semaphore.h>
 #include <mach/sync_policy.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
@@ -24,7 +26,7 @@ typedef struct Message {
     uint64_t reply, channelReply;
     struct Message *localOnce;
     mach_port_name_t localReply;
-    mach_msg_size_t size;
+    mach_msg_size_t size, extra;
     uint32_t senderPid;
     _Alignas(8) uint8_t data[];
 } Message;
@@ -49,6 +51,7 @@ typedef struct {
     unsigned published, holdsGrant;
     uint64_t remote, awaiting;
     uint64_t channel;
+    uint64_t relayRoute;
     unsigned channelPending, channelSender;
     uint32_t foreignPid;
     Message *pending;
@@ -69,6 +72,7 @@ static void unexport_ipc_locked(Port *p);
 extern void scion_ipc_close(uint64_t) __attribute__((weak_import));
 extern int64_t scion_ipc_channel(uint64_t,unsigned,uint32_t) __attribute__((weak_import));
 static int transfer_channel_locked(mach_msg_port_descriptor_t *,unsigned);
+enum { RELAY_MARKER=0x5352 };
 static void detach_channel_locked(Port *);
 static void discard_channel_reply_locked(Message *);
 
@@ -77,6 +81,19 @@ static void discard_channel_reply_locked(Message *);
 extern int scion_memory_deallocate(unsigned, unsigned) __attribute__((weak_import));
 extern int scion_memory_mod_refs(unsigned, unsigned, unsigned, int) __attribute__((weak_import));
 static int memory_entry(mach_port_name_t name) { return (name >> 28) == 6; }
+static int file_entry(mach_port_name_t name) { return (name >> 28) == 7; }
+extern int scion_fileport(int,unsigned,int) __attribute__((weak_import));
+int fileport_makeport(int fd,mach_port_t *out) {
+    if (!out) return EINVAL;
+    int rc=scion_fileport ? scion_fileport(0,0,fd) : -ENOTSUP;
+    *out=rc>0 ? (mach_port_t)rc : MACH_PORT_NULL;
+    return rc<0 ? -rc : 0;
+}
+int fileport_makefd(mach_port_t name) {
+    int rc=file_entry(name)&&scion_fileport ? scion_fileport(1,name,0) : -EINVAL;
+    if (rc<0) { errno=-rc; return -1; }
+    return rc;
+}
 
 #define CHECK_TASK() do { if (task != mach_task_self()) return KERN_INVALID_TASK; } while (0)
 static void unlock_notify(void);
@@ -214,6 +231,12 @@ static uint32_t rights(const Port *p) {
 
 kern_return_t mach_port_type(ipc_space_t task, mach_port_name_t name, mach_port_type_t *type) {
     if (!type) return KERN_INVALID_ARGUMENT;
+    if (file_entry(name)) {
+        CHECK_TASK();
+        if (!scion_fileport || scion_fileport(3,name,0)<1) return KERN_INVALID_NAME;
+        *type=MACH_PORT_TYPE_SEND;
+        return KERN_SUCCESS;
+    }
     LOOKUP();
     *type = rights(p);
     RETURN(KERN_SUCCESS);
@@ -222,6 +245,13 @@ kern_return_t mach_port_type(ipc_space_t task, mach_port_name_t name, mach_port_
 kern_return_t mach_port_get_refs(ipc_space_t task, mach_port_name_t name, mach_port_right_t right,
                                 mach_port_urefs_t *refs) {
     if (!refs || right > MACH_PORT_RIGHT_DEAD_NAME) return KERN_INVALID_ARGUMENT;
+    if (file_entry(name)) {
+        CHECK_TASK();
+        int count=scion_fileport ? scion_fileport(3,name,0) : -1;
+        if (count<1) return KERN_INVALID_NAME;
+        *refs=right==MACH_PORT_RIGHT_SEND ? (unsigned)count : 0;
+        return KERN_SUCCESS;
+    }
     LOOKUP();
     *refs = !(rights(p) & MACH_PORT_TYPE(right)) ? 0 :
             (right == MACH_PORT_RIGHT_RECEIVE || right == MACH_PORT_RIGHT_PORT_SET) ? 1 : p->refs;
@@ -240,7 +270,7 @@ static void dequeue(Port *p) {
     if (!(p->head = m->next)) p->tail = NULL;
     p->queued--;
     p->sequence++;
-    buffered -= sizeof(*m) + m->size;
+    buffered -= sizeof(*m) + m->size + m->extra;
     free(m);
 }
 
@@ -296,6 +326,11 @@ kern_return_t mach_port_mod_refs(ipc_space_t task, mach_port_name_t name, mach_p
     CHECK_TASK();
     if (memory_entry(name)) return scion_memory_mod_refs ?
         scion_memory_mod_refs(task, name, right, delta) : KERN_INVALID_NAME;
+    if (file_entry(name)) {
+        if (right!=MACH_PORT_RIGHT_SEND) return KERN_INVALID_RIGHT;
+        int rc=scion_fileport ? scion_fileport(2,name,delta) : -1;
+        return !rc ? KERN_SUCCESS : rc==-34 ? KERN_UREFS_OVERFLOW : KERN_INVALID_NAME;
+    }
     LOOKUP();
     if (right > MACH_PORT_RIGHT_DEAD_NAME || !(rights(p) & MACH_PORT_TYPE(right)))
         RETURN(KERN_INVALID_RIGHT);
@@ -320,6 +355,7 @@ kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name) {
     CHECK_TASK();
     if (memory_entry(name)) return scion_memory_deallocate ?
         scion_memory_deallocate(task, name) : KERN_INVALID_NAME;
+    if (file_entry(name)) return mach_port_mod_refs(task,name,MACH_PORT_RIGHT_SEND,-1);
     // Persistent tokens for self, host, the default processor set and clocks.
     if (!MACH_PORT_VALID(name) || name == task || name == mach_host_self() ||
         name == mach_thread_self() || name == 0x404 || name == 0x505 || name == 0x506) return KERN_SUCCESS;
@@ -711,8 +747,11 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
         if (p->queued < p->qlimit && p->queued + p->reservations < MACH_PORT_QLIMIT_MAX) break;
         if (!wait_for_change(deadline)) RETURN(MACH_SEND_TIMED_OUT);
     }
-    if (sizeof(Message) + size > MAX_BUFFER - buffered) RETURN(MACH_SEND_NO_BUFFER);
-    Message *m = malloc(sizeof(*m) + size);
+    unsigned extra=0;
+    int validation=ool_size(h,size,&extra);
+    if (validation) RETURN(validation);
+    if (sizeof(Message) + size + extra > MAX_BUFFER - buffered) RETURN(MACH_SEND_NO_BUFFER);
+    Message *m = malloc(sizeof(*m) + size + extra);
     if (!m) RETURN(MACH_SEND_NO_BUFFER);
     m->next = NULL;
     m->reply = 0;
@@ -720,6 +759,7 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     m->localOnce = NULL;
     m->localReply = 0;
     m->size = size;
+    m->extra = extra;
     m->senderPid = (uint32_t)getpid();
     memcpy(m->data, h, size);
     mach_msg_header_t *copy = (mach_msg_header_t *)m->data;
@@ -727,11 +767,12 @@ static mach_msg_return_t send_inline(mach_msg_header_t *h, mach_msg_size_t size,
     copy->msgh_local_port = p->name;
     copy->msgh_remote_port = MACH_PORT_NULL;
     copy->msgh_bits = MACH_MSGH_BITS(0, once ? MACH_MSG_TYPE_PORT_SEND_ONCE : MACH_MSG_TYPE_PORT_SEND);
-    buffered += sizeof(*m) + size;
+    buffered += sizeof(*m) + size + extra;
     if (isComplex) copy->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
-    int error = isComplex ? memory_message(copy,size,MEMORY_QUEUE) : queue_local_reply(m,h,p,disp);
+    int error = snapshot_ool(copy,size,extra);
+    if (!error) error = isComplex ? memory_message(copy,size,MEMORY_QUEUE) : queue_local_reply(m,h,p,disp);
     if (error) {
-        buffered -= sizeof(*m) + size;
+        buffered -= sizeof(*m) + size + extra;
         free(m);
         RETURN(error);
     }
@@ -794,8 +835,23 @@ static mach_msg_return_t deliver_locked(Port *p, mach_msg_header_t *h, mach_msg_
         }
         mach_msg_header_t *copy = (void *)m->data;
         if (MACH_MSGH_BITS_IS_COMPLEX(copy->msgh_bits)) {
+            mach_vm_address_t owned=0;
+            mach_msg_ool_descriptor_t *d=ool_tail(copy,m->size);
+            if (d) {
+                if (!m->extra || d->size!=m->extra || d->address ||
+                    mach_vm_allocate(mach_task_self(),&owned,m->extra,VM_FLAGS_ANYWHERE))
+                    return MACH_RCV_BODY_ERROR | MACH_MSG_VM_SPACE;
+                memcpy((void *)(uintptr_t)owned,m->data+m->size,m->extra);
+            }
             int error = memory_message(copy,m->size,MEMORY_DELIVER);
-            if (error) return error;
+            if (error) {
+                if (owned) mach_vm_deallocate(mach_task_self(),owned,m->extra);
+                return error;
+            }
+            if (d) {
+                d->address=(void *)(uintptr_t)owned;
+                d->deallocate=1;
+            }
         }
         memcpy(h, m->data, m->size);
         copy->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX; /* transferred, not discarded */
@@ -841,6 +897,23 @@ mach_msg_return_t mach_msg_overwrite(mach_msg_header_t *msg, mach_msg_option_t o
     if (opt & MACH_SEND_TRAILER) return MACH_SEND_INVALID_TRAILER;
     if (opt & MACH_SEND_MSG) {
         mach_msg_return_t r = send_inline(msg, ss, opt, timeout);
+        if (r && r!=MACH_SEND_TIMED_OUT && msg && ss>=sizeof(mach_msg_base_t) &&
+            MACH_MSGH_BITS_IS_COMPLEX(msg->msgh_bits) && getenv("SCION_CHILD_DIAGNOSTICS")) {
+            const mach_msg_base_t *b=(const void *)msg;
+            const unsigned count=b->body.msgh_descriptor_count;
+            const unsigned char *p=(const void *)(b+1);
+            size_t remain=ss-sizeof(*b);
+            for (unsigned i=0;i<count && i<8 && remain>=12;++i) {
+                unsigned type=p[11],name=0;
+                if (type==MACH_MSG_PORT_DESCRIPTOR) memcpy(&name,p,4);
+                fprintf(stderr,"[scion:mach] pid=%d error=%x id=%x dest=%x size=%u descriptor=%u/%u type=%u name=%x disp=%u\n",
+                        getpid(),(unsigned)r,(unsigned)msg->msgh_id,msg->msgh_remote_port,ss,i+1,count,type,name,p[10]);
+                unsigned step=type==MACH_MSG_PORT_DESCRIPTOR ? 12 : 16;
+                if (step>remain) break;
+                remain-=step;
+                p+=step;
+            }
+        }
         if (r) return r;
     }
     if (opt & MACH_RCV_MSG) return receive_inline(received ? received : msg, rs, name, opt, timeout);

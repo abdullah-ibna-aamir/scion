@@ -23,6 +23,12 @@ The hash above applies only to the tested 1.151.0 ZIP. Add `--verify-only` to ch
 
 Use a trusted bundle only. The parent executes with the caller's rights. The opt-in worker probe stages a read-only copy for restricted helper processes with a Windows Low Privilege AppContainer token and job limits. It recognizes a limited set of worker profiles. Other versions may fail policy validation. This is not a general substitute for macOS sandboxing. Check local logs for sensitive paths before sharing them. A probe may leave a large scratch directory.
 
-Current blockers include an unsupported out-of-line Mach message in Chromium's Mojo transport and the lack of a usable accelerated rendering context. The IOSurface subset implements local, single-plane CPU pixel storage and read/write locking. Sharing surfaces by Mach port, purgeability and hardware rendering remain unsupported. Additional work is needed on networking and system services.
+## Software rendering and IPC
+
+For Electron diagnostics, add `-SoftwareRendering` to the isolated desktop command above. A dedicated output folder with `-ReuseBundle` permits repeated probes of the same trusted package. Scion verifies the cached copy and reuses its read-only worker identity. Logs and host copies still consume disk space.
+
+The ARM64 bridge now supports bounded out-of-line messages, paired helper channels, callbacks, selected file descriptors and shared CPU surfaces. The original Electron and VS Code packages reached real Windows surface presentation. The observed pixels were uniform and VS Code logged a near-heap-limit warning. The editor remains unusable. Check the surface samples as well as the window count. A successful probe exit alone is insufficient.
+
+Run `compat/arm64-ports/test-isolated.ps1` and `test-fileport.ps1` for additional coverage. See the [transport limitations](../compat/arm64-ports/README.md).
 
 For the regression suite see [Windows ARM64](windows-arm64.md). Add `-Isolation -RequireZipVerifier` to exercise restricted workers and require the archive verification tests.

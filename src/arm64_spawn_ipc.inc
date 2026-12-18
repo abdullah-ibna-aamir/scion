@@ -4,10 +4,15 @@
  * Only bounded, untrusted inline data crosses the bidirectional mapping.
  * All replies use a separate parent-authored page, read-only in the child. */
 #include <memory>
+#include "arm64_broker.h"
 namespace native_platform {
+int export_fileports(HANDLE,unsigned,const uint32_t *,const unsigned *,const unsigned *,HANDLE *,unsigned *,volatile LONG *);
+bool import_fileports(unsigned,const HANDLE *,const unsigned *,uint32_t *,const unsigned *);
 int ipc_export_memory(HANDLE, unsigned, const uint32_t *, const unsigned *, const unsigned *, const unsigned *,
                       HANDLE *, uint64_t *, unsigned *, volatile LONG *);
 void ipc_drop_queued(const uint32_t *,unsigned);
+bool relay_take(const uint32_t *,unsigned);
+void relay_release(const uint32_t *,unsigned);
 bool ipc_import_memory(unsigned, const HANDLE *, const uint64_t *, const unsigned *,
                        const unsigned *, uint32_t *);
 }
@@ -18,8 +23,11 @@ enum : LONG { Empty, Request, InService, Reply, Abandoned };
 constexpr uint32_t complexBit = 0x80000000u;
 constexpr unsigned max_sections = 64;
 constexpr unsigned slots = 8;
+constexpr unsigned bulkCapacity = 4u * 1024u * 1024u;
+constexpr unsigned routeLimit=128, routeBase=0x40000000u;
+constexpr unsigned callbackLimit=64;
 struct ChannelMessage {
-    uint32_t size, handshake, memory;
+    uint32_t size, handshake, memory, extra, route, sender;
     uint8_t bytes[capacity];
 };
 // Each side writes its own lane only. A child cannot select the parent's
@@ -32,9 +40,24 @@ static uint32_t readCounter(const uint32_t &n) { return __atomic_load_n(&n,__ATO
 static void writeCounter(uint32_t &n,uint32_t value) { __atomic_store_n(&n,value,__ATOMIC_RELEASE); }
 struct SectionGrant {
     volatile LONG issued;
+    uint32_t files;
     HANDLE sections[max_sections];
     uint64_t sizes[max_sections];
     unsigned rights[max_sections];
+};
+// Private request mailbox. Only the parent can write the response.
+struct AllocationRequest {
+    uint32_t serial, bytes, rights, released[max_sections];
+};
+struct AllocationResponse {
+    uint32_t serial, slot, ticket;
+    HANDLE allocation;
+};
+struct BrokerSlot {
+    HANDLE file = nullptr;
+    uint32_t bytes = 0, rights = 0, ticket = 0;
+    std::weak_ptr<Lease> issued;
+    ~BrokerSlot() { if (file) CloseHandle(file); }
 };
 struct GrantPage {
     uint64_t serial;
@@ -47,12 +70,18 @@ struct GrantPage {
     uint32_t initial;
     Lane lane;
     SectionGrant batches[slots];
+    uint8_t bulk[bulkCapacity];
+    AllocationResponse response;
+    uint32_t closedRoutes[routeLimit+callbackLimit+1];
 };
 struct Frame {
     volatile LONG state;
     volatile uint32_t size, wantsReply;
     uint8_t bytes[capacity];
     Lane lane;
+    uint8_t bulk[bulkCapacity];
+    AllocationRequest request;
+    uint32_t closedRoutes[routeLimit+callbackLimit+1];
 };
 static LONG state(Frame *frame) { return InterlockedCompareExchange(&frame->state,Empty,Empty); }
 struct Service {
@@ -61,6 +90,11 @@ struct Service {
     uint64_t generation;
 };
 struct Link {
+    unsigned callbackCount=0;
+    struct Endpoint { uint32_t side=0, dest=0, callback=0; bool reverse=false; } endpoints[routeLimit+callbackLimit+1];
+    BrokerSlot broker[max_sections];
+    uint32_t lastTicket = 0;
+    bool brokerTimeout = false;
     HANDLE section = nullptr, incoming = nullptr, outgoing = nullptr;
     HANDLE revoked = nullptr, peer = nullptr, manifest = nullptr;
     Frame *frame = nullptr;
@@ -321,6 +355,21 @@ static unsigned descriptors(const uint8_t *bytes, unsigned size) {
     memcpy(&n,bytes+24,sizeof(n));
     return n <= max_sections && n <= (size-28)/sizeof(Descriptor) ? n : 0;
 }
+// A normalized OOL message ends its descriptor list with one 16-byte
+// Darwin data descriptor. Its address is always zero on the wire. Source
+// pointers and the sender's deallocation policy never cross this boundary.
+static bool bulk_shape(const uint8_t *bytes,unsigned size,unsigned extra) {
+    unsigned n=descriptors(bytes,size);
+    if (!extra || extra>bulkCapacity || !n || size<28+n*sizeof(Descriptor)+4) return false;
+    for (unsigned i=0;i<n-1;++i)
+        if (bytes[28+i*sizeof(Descriptor)+11]) return false;
+    const uint8_t *tail=bytes+28+(n-1)*sizeof(Descriptor);
+    uint64_t address;
+    uint32_t length;
+    memcpy(&address,tail,8);
+    memcpy(&length,tail+12,4);
+    return !address && !tail[8] && tail[9]==1 && !tail[10] && tail[11]==1 && length==extra;
+}
 static int grant_memory(Link &link, const void *bytes, unsigned size) {
     if (!link.server() || !link.reply || !link.grants || !link.peerPid) return -45;
     // Snapshot this process's own outgoing request, never the writable
@@ -463,17 +512,35 @@ static bool identity_only(const uint8_t *bytes,unsigned size) {
     memcpy(&d,bytes+28,sizeof(d));
     return d.name==0x203 && !d.pad && !d.pad2 && d.disposition==17 && !d.kind;
 }
+#include "arm64_relay.inc"
+#include "arm64_callback.inc"
 static int grant_live(Link &link,ChannelMessage &msg,unsigned slot) {
     unsigned n=descriptors(msg.bytes,msg.size);
     if (!n) return -45;
+    if (msg.extra) {
+        if (!bulk_shape(msg.bytes,msg.size,msg.extra)) return -45;
+        if (!--n) return 0;
+    }
     uint32_t names[max_sections]{};
     unsigned required[max_sections]{}, moves[max_sections]{}, queued[max_sections]{}, unique=0;
+    unsigned key=0;
+    uint32_t source=0,side=0;
     for (unsigned i=0;i<n;++i) {
         auto *ptr=msg.bytes+28+sizeof(Descriptor)*i;
         Descriptor d;
         memcpy(&d,ptr,sizeof(d));
+        if (d.pad2==0x5352) {
+            int rc=prepare_route(link,d,key);
+            if (rc) TRACE("helper route reject port=%x leg=%u pid=%lu rc=%d\n",d.name,d.disposition,link.peerPid,rc);
+            if (rc) return rc;
+            source=d.name; side=d.disposition;
+            d.name=routeBase+key;
+            memcpy(ptr,&d,sizeof(d));
+            continue;
+        }
         if (d.kind || (d.disposition!=17 && d.disposition!=19)) return -45;
-        if ((d.name>>28)!=6) return -22;
+        if ((d.name>>28)!=6 && (d.name>>28)!=7) return -22;
+        if (unique && (d.name>>28)!=(names[0]>>28)) return -45;
         unsigned index=0;
         while (index<unique && names[index]!=d.name) ++index;
         if (index==unique) names[unique++]=d.name;
@@ -484,8 +551,13 @@ static int grant_live(Link &link,ChannelMessage &msg,unsigned slot) {
     }
     auto &grant=link.grants->batches[slot];
     __atomic_store_n(&grant.issued,0,__ATOMIC_RELEASE);
-    int rc=native_platform::ipc_export_memory(link.peer,unique,names,required,moves,queued,
+    grant.files=(names[0]>>28)==7;
+    int rc=!unique ? 0 : grant.files ?
+        native_platform::export_fileports(link.peer,unique,names,required,moves,grant.sections,grant.rights,&grant.issued) :
+        native_platform::ipc_export_memory(link.peer,unique,names,required,moves,queued,
         grant.sections,grant.sizes,grant.rights,&grant.issued);
+    if (!rc && key) activate_route(link,key,source,side);
+    if (rc) TRACE("helper section reject count=%u first=%x pid=%lu rc=%d\n",unique,names[0],link.peerPid,rc);
     if (rc && grant.issued) {
         auto &lane=link.output();
         lane.messages[slot].size=0;
@@ -494,33 +566,55 @@ static int grant_live(Link &link,ChannelMessage &msg,unsigned slot) {
     }
     return rc;
 }
-static int send_channel(Link &link,const void *bytes,unsigned size,uint32_t handshake,bool complex) {
+#include "arm64_channel_memory.inc"
+static int send_channel(Link &link,const void *bytes,unsigned size,uint32_t handshake,bool complex,unsigned extra,unsigned route=0,uint32_t sender=0) {
     if (!link.alive() || (readCounter(link.input().closed)&1)) return -2;
     auto &own=link.active ? link.output() : *link.staged;
     if (own.closed & 2) return -2;
-    if (complex && !link.server() && !identity_only((const uint8_t *)bytes,size)) return -45;
-    if (handshake && (!link.server() || link.active || handshake!=link.channelDest || own.written)) return -45;
+    const auto *data=static_cast<const uint8_t *>(bytes);
+    if (extra && (!link.active || handshake || !bulk_shape(data,size,extra))) return -45;
+    bool childGrant=complex && !link.server() && (extra ? descriptors(data,size)>1 : !identity_only(data,size));
+    if (!route && handshake && (!link.server() || link.active || handshake!=link.channelDest || own.written)) return -45;
     uint32_t used = own.written - (link.active ? readCounter(link.input().consumed) : 0);
     if (used>=slots) return -35;
+    // One bounded bulk arena per direction. A second data transfer
+    // observes ordinary queue pressure until its predecessor is consumed.
+    if (extra) for (unsigned i=1;i<=used;++i)
+        if (own.messages[(own.written-i)%slots].extra) return -35;
     auto &msg=own.messages[own.written%slots];
-    msg.memory=complex && link.active && link.server();
-    if (msg.memory) {
+    msg.route=route;
+    msg.sender=sender;
+    msg.extra=extra;
+    msg.memory=complex && link.active && link.server() && (!extra || descriptors(data,size)>1);
+    Descriptor candidate{};
+    int result=0;
+    if (childGrant && !route && !extra && callback_shape(bytes,size,candidate)) {
+        result=prepare_callback(link,msg,bytes,size,candidate);
+        if (result<0) return result;
+    } else if (childGrant) {
+        int rc=send_child_memory(link,msg,bytes,size,extra!=0);
+        if (rc) return rc;
+    } else if (msg.memory) {
         std::unique_ptr<ChannelMessage> copy(new (std::nothrow) ChannelMessage);
         if (!copy) return -12;
         copy->size=size;
+        copy->extra=extra;
         memcpy(copy->bytes,bytes,size);
         int rc=grant_live(link,*copy,own.written%slots);
         if (rc) return rc;
         memcpy(msg.bytes,copy->bytes,size);
     } else memcpy(msg.bytes,bytes,size);
+    if (extra) memcpy(link.server() ? link.grants->bulk : link.frame->bulk,data+size,extra);
     msg.size=size;
     msg.handshake=!!handshake;
     writeCounter(own.written,own.written+1);
     if (link.active) SetEvent(link.outgoing);
-    return 0;
+    return result;
 }
+#include "arm64_relay_messages.inc"
 static int read_channel(Link &link,uint32_t *dest,void *bytes,unsigned maxSize,uint64_t *token,uint32_t *pid) {
     if (!link.active || !link.channelDest || !pid) return 0;
+    if (link.server()) service_allocations(link);
     auto &own=link.output();
     if (own.closed&1) return 0;
     unsigned pending=readCounter(link.input().written)-own.consumed;
@@ -528,35 +622,70 @@ static int read_channel(Link &link,uint32_t *dest,void *bytes,unsigned maxSize,u
     if (pending>slots) return -45;
     auto &msg=link.input().messages[own.consumed%slots];
     // Child-controlled bytes are copied once and checked in parent memory.
-    unsigned size=msg.size;
-    if (size<24 || size>capacity || size%4) return -45;
-    if (size>maxSize) return -40;
+    unsigned size=msg.size,extra=msg.extra,route=msg.route;
+    if (route) {
+        if (route>routeLimit+callbackLimit) return -45;
+        if (link.server() && route<=routeLimit) return forward_route(link,msg,route,size,extra,bytes,maxSize);
+        if (!link.endpoints[route].side || (!link.server() && !msg.sender)) return -45;
+        if (link.server() && (!link.endpoints[route].dest || !link.endpoints[route].reverse)) return -45;
+        if (!link.endpoints[route].dest) return 0;
+    }
+    if (size<24 || size>capacity || size%4 || extra>bulkCapacity) return -45;
+    if (size+extra>maxSize) return -40;
     memcpy(bytes,msg.bytes,size);
-    if (!header(bytes,size)) {
+    bool bulkOnly=false;
+    if (extra) {
+        auto *data=static_cast<uint8_t *>(bytes);
+        if (!bulk_shape(data,size,extra)) return -45;
+        bulkOnly=descriptors(data,size)==1;
+        if (!bulkOnly && !link.server() && !msg.memory) return -45;
+        memcpy(data+size,link.server() ? link.frame->bulk : link.grants->bulk,extra);
+    }
+    if (!bulkOnly && !header(bytes,size)) {
         if (link.server()) {
-            if (!identity_only((const uint8_t *)bytes,size)) return -45;
+            Descriptor callback{};
+            if (!route && !extra && callback_shape(bytes,size,callback)) {
+                int rc=receive_callback(link,bytes,callback);
+                if (rc) return rc;
+            } else if (route && identity_only((const uint8_t *)bytes,size)) {
+                return -45;
+            } else if (!identity_only((const uint8_t *)bytes,size)) {
+                int rc=read_child_memory(link,msg,bytes,size,extra!=0);
+                if (rc) return rc;
+            }
             *pid=link.peerPid;
-            *dest=link.channelDest;
+            *dest=route ? link.endpoints[route].dest : link.channelDest;
             writeCounter(own.consumed,own.consumed+1);
-            return (int)size;
+            return (int)(size+extra);
         }
         unsigned n=descriptors((const uint8_t *)bytes,size);
+        if (extra) --n;
         if (msg.memory) {
             auto &grant=link.grants->batches[own.consumed%slots];
             unsigned unique=(unsigned)__atomic_load_n(&grant.issued,__ATOMIC_ACQUIRE);
-            if (!unique || !n || unique>n || n>max_sections) return -45;
+            if (!n || unique>n || n>max_sections) return -45;
+            unsigned key=0,side=0;
             unsigned aliases[max_sections]{}, indices[max_sections]{};
             for (unsigned i=0;i<n;++i) {
                 Descriptor d;
                 memcpy(&d,(uint8_t *)bytes+28+sizeof(d)*i,sizeof(d));
+                if (d.pad2==0x5352) {
+                    if (key || (route && route<=routeLimit) || d.kind || d.pad || !(key=route_index(d.name)) ||
+                        link.endpoints[key].side || (d.disposition!=17 && d.disposition!=16)) return -45;
+                    side=d.disposition;
+                    indices[i]=max_sections;
+                    continue;
+                }
                 if (d.kind || d.disposition!=17 || d.name>=unique) return -45;
                 indices[i]=d.name;
                 ++aliases[d.name];
             }
             uint32_t names[max_sections]{};
-            if (!native_platform::ipc_import_memory(unique,grant.sections,grant.sizes,grant.rights,aliases,names))
+            if (unique && !(grant.files ? native_platform::import_fileports(unique,grant.sections,aliases,names,grant.rights) :
+                  native_platform::ipc_import_memory(unique,grant.sections,grant.sizes,grant.rights,aliases,names)))
                 return -12;
-            for (unsigned i=0;i<n;++i)
+            if (key) link.endpoints[key].side=side;
+            for (unsigned i=0;i<n;++i) if (indices[i]<max_sections)
                 memcpy((uint8_t *)bytes+28+i*sizeof(Descriptor),names+indices[i],sizeof(uint32_t));
         } else {
             if (!n || n>link.queuedCount) return -45;
@@ -566,11 +695,16 @@ static int read_channel(Link &link,uint32_t *dest,void *bytes,unsigned maxSize,u
             memmove(link.queuedNames,link.queuedNames+n,link.queuedCount*sizeof(uint32_t));
         }
     }
-    if (!link.server() && msg.handshake) *token=link.channel;
-    *pid=link.peerPid;
-    *dest=link.channelDest;
+    if (!link.server() && msg.handshake) {
+        *token=route>routeLimit ? link.endpoints[route].callback :
+               route ? uint64_t(routeBase+route) : link.channel;
+        if (route) link.endpoints[route].reverse=true;
+    }
+    *pid=route && !link.server() ? msg.sender : link.peerPid;
+    *dest=route ? link.endpoints[route].dest : link.channelDest;
+    if (route) SetEvent(link.outgoing);
     writeCounter(own.consumed,own.consumed+1);
-    return (int)size;
+    return (int)(size+extra);
 }
 }
 
@@ -579,6 +713,9 @@ extern "C" int64_t scion_ipc_channel(uint64_t token,unsigned op,uint32_t arg) {
     std::lock_guard<std::mutex> lock(mutex);
     if (!token) return -22;
     for (auto &c:links) {
+        unsigned key=route_index(token);
+        if (key && !c->server() && c->endpoints[key].side) return route_op(*c,key,op,arg);
+        if (unsigned callback=callback_key(*c,token)) return callback_op(*c,callback,op);
         if (op==5 && token==c->reply && c->server() && c->grants && !c->channel && c->alive()) {
             c->staged.reset(new (std::nothrow) Lane{});
             if (!c->staged) return -12;
@@ -738,14 +875,42 @@ extern "C" void scion_ipc_close(uint64_t token) {
 extern "C" int scion_ipc_send(uint64_t token, const void *bytes, uint32_t size, uint32_t localReply) {
     using namespace spawn_ipc;
     if (!token || !bytes) return -22;
-    if (size > capacity) return -40;
+    if (size > capacity+bulkCapacity) return -40;
+    if (size < 24) return -45;
+    uint32_t declared;
+    memcpy(&declared,(const uint8_t *)bytes+4,4);
+    if (declared>size || declared>capacity) return -45;
+    const unsigned extra=size-declared;
+    size=declared;
     bool memory = header(bytes,size,complexBit);
+    if (extra && !memory) return -45;
     if (!memory && !header(bytes,size)) return -45;
     std::lock_guard<std::mutex> lock(mutex);
     purge();
     for (auto &c : links) {
-        if (token==c->channel) return send_channel(*c,bytes,size,localReply,memory);
+        unsigned key=route_index(token);
+        if (key && !c->server() && c->endpoints[key].side) {
+            auto &e=c->endpoints[key];
+            if (!c->active || (e.side==16 && !e.reverse) ||
+                (localReply && (memory || e.side!=17 || e.dest))) return -45;
+            if (readCounter(c->grants->closedRoutes[key])&1) return -2;
+            int rc=send_channel(*c,bytes,size,localReply,memory,extra,key);
+            if (!rc && localReply) e.dest=localReply;
+            return rc;
+        }
+        if (unsigned callback=callback_key(*c,token)) {
+            auto &e=c->endpoints[callback];
+            if (!c->active || (!c->server() && !e.reverse) ||
+                (localReply && (memory || !c->server() || e.dest))) return -45;
+            auto &status=c->server() ? c->frame->closedRoutes[callback] : c->grants->closedRoutes[callback];
+            if (readCounter(status)&1) return -2;
+            int rc=send_channel(*c,bytes,size,localReply,memory,extra,callback,GetCurrentProcessId());
+            if (!rc && localReply) { e.dest=localReply; e.reverse=true; }
+            return rc;
+        }
+        if (token==c->channel) return send_channel(*c,bytes,size,localReply,memory,extra);
         if (token != c->remote && token != c->reply) continue;
+        if (extra) return -45;
         if (!c->alive()) return -2;
         Frame *frame = c->frame;
         if (c->server()) {
@@ -788,6 +953,7 @@ extern "C" int scion_ipc_receive_from(uint32_t *dest, void *bytes, uint32_t maxS
         {
             std::lock_guard<std::mutex> lock(mutex);
             purge();
+            publish_route_status();
             for (auto &c : links) {
                 Frame *frame = c->frame;
                 LONG phase = state(frame);
@@ -798,6 +964,7 @@ extern "C" int scion_ipc_receive_from(uint32_t *dest, void *bytes, uint32_t maxS
                 }
                 if (c->active) {
                     int n=read_channel(*c,dest,bytes,maxSize,replyToken,senderPid);
+                    if (n==-100) { SetEvent(changed()); continue; }
                     if (n<0 && n!=-40) { c->failed=true; if (c->server()) SetEvent(c->revoked); }
                     if (n) return n;
                 }

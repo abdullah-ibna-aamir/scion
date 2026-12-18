@@ -861,6 +861,43 @@ CGRect CGContextGetClipBoundingBox(CGContextRef c) {
 }
 
 /* ---------------------------------------------------------------- images */
+/* Software compositor frames are typically already at the backing scale.
+ * Blit a private BGRA snapshot directly when the target uses identical
+ * pixels. Other formats, transforms, masks and opacity use the rasterizer. */
+BOOL mw_blit_surface(CGContextRef c, CGRect r, CGImageRef image) {
+    _MWCGContext *target = C(c);
+    _MWCGImage *source = I(image);
+    uint32_t format = kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
+    if (!target || !source || target->_info != format || source->_info != format ||
+        target->_bitsPP != 32 || source->_bpp != 32 || source->_mask ||
+        target->_bpr < target->_w * 4 || source->_bpr < source->_w * 4) return NO;
+    GState *g = target->_gs;
+    if (g->mask || g->alpha != 1 || g->blend != kCGBlendModeNormal) return NO;
+    CGAffineTransform t = g->ctm;
+    if (t.b || t.c || t.a * r.size.width != source->_w || t.d * r.size.height != source->_h) return NO;
+    CGFloat x = t.tx + t.a * r.origin.x;
+    CGFloat y = (CGFloat)target->_h - t.ty - t.d * (r.origin.y + r.size.height);
+    if (x != round(x) || y != round(y) || fabs(x) > 1000000 || fabs(y) > 1000000) return NO;
+    int left = (int)x, top = (int)y;
+    int lo = left < g->cx0 ? g->cx0 : left, hi = left + (int)source->_w;
+    int first = top < g->cy0 ? g->cy0 : top, last = top + (int)source->_h;
+    if (hi > g->cx1) hi = g->cx1;
+    if (last > g->cy1) last = g->cy1;
+    if (lo >= hi || first >= last) return YES;
+    for (int row = first; row < last; ++row) {
+        const uint8_t *src = source->_px + (size_t)(row - top) * source->_bpr + (lo - left) * 4;
+        uint8_t *dst = target->_data + (size_t)row * target->_bpr + lo * 4;
+        for (int col = lo; col < hi; ++col, src += 4, dst += 4) {
+            unsigned inverse = 255 - src[3];
+            if (!inverse) memcpy(dst, src, 4);
+            else if (inverse < 255) for (int k = 0; k < 4; ++k) {
+                unsigned value = src[k] + (dst[k] * inverse + 127) / 255;
+                dst[k] = value > 255 ? 255 : (uint8_t)value;
+            }
+        }
+    }
+    return YES;
+}
 static void texel(const _MWCGImage *i, int u, int v, float out[4]) {
     if (u < 0) u = 0; if (v < 0) v = 0;
     if (u >= (int)i->_w) u = (int)i->_w - 1; if (v >= (int)i->_h) v = (int)i->_h - 1;

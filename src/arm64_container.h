@@ -4,11 +4,27 @@
 #include <windows.h>
 #include <sddl.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 namespace scion_lpac {
+// Worker stderr can be a shared pipe. Format the entire bounded record
+// before writing so another process cannot split a field between calls.
+template<typename... Args>
+inline void diagnostic(const char *format, Args... args) {
+    DWORD last = GetLastError();
+    char line[256];
+    int length = std::snprintf(line,sizeof line,format,args...);
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err && err != INVALID_HANDLE_VALUE && length > 0 && (size_t)length < sizeof line) {
+        DWORD written;
+        WriteFile(err,line,(DWORD)length,&written,nullptr);
+    }
+    SetLastError(last);
+}
+
 struct Handle {
     HANDLE value = nullptr;
     Handle() = default;
