@@ -383,6 +383,21 @@ CGImageRef CGImageCreateWithImageInRect(CGImageRef src, CGRect r) {
     return (CGImageRef)i;
 }
 CGImageRef CGImageCreateCopy(CGImageRef i) { return i ? (CGImageRef)[(id)i retain] : NULL; }
+CGImageRef CGImageCreateCopyWithColorSpace(CGImageRef image, CGColorSpaceRef cs) {
+    _MWCGImage *s = (id)image;
+    if (!s || s->_mask || !s->_cs || !cs ||
+        CGColorSpaceGetNumberOfComponents(s->_cs) != CGColorSpaceGetNumberOfComponents(cs)) return NULL;
+    // Reinterpret existing samples without converting them. Preserve the
+    // original provider and the actual image pointer: a cropped image may
+    // start partway through a padded row of its retained provider.
+    _MWCGImage *i = [[_MWCGImage alloc] init];
+    if (!i) return NULL;
+    i->_w = s->_w; i->_h = s->_h; i->_bpc = s->_bpc; i->_bpp = s->_bpp; i->_bpr = s->_bpr;
+    i->_info = s->_info; i->_f = s->_f; i->_mask = s->_mask;
+    i->_prov = [s->_prov retain]; i->_px = s->_px;
+    i->_cs = CGColorSpaceRetain(cs);
+    return (CGImageRef)i;
+}
 CGImageRef CGImageRetain(CGImageRef i) { if (i) [(id)i retain]; return i; }
 void CGImageRelease(CGImageRef i) { if (i) [(id)i release]; }
 #define I(x) ((_MWCGImage *)(x))
@@ -414,12 +429,13 @@ typedef struct GState {
     struct GState *prev;
 } GState;
 @interface _MWCGContext : NSObject {
-@public uint8_t *_data; size_t _w, _h, _bpr, _bpc, _bitsPP; uint32_t _info; Fmt _f; BOOL _owns; BOOL _allowsSubpixelPosition, _allowsSubpixelQuantize; GState *_gs; _MWCGPath *_path;
+@public uint8_t *_data; size_t _w, _h, _bpr, _bpc, _bitsPP; uint32_t _info; Fmt _f; BOOL _owns; BOOL _allowsSubpixelPosition, _allowsSubpixelQuantize; GState *_gs; _MWCGPath *_path; CGColorSpaceRef _cs;
 } @end
 @implementation _MWCGContext
 - (void)dealloc {
     while (_gs) { GState *p = _gs->prev; [_gs->font release]; free(_gs->mask); free(_gs); _gs = p; }
     [_path release];
+    CGColorSpaceRelease(_cs);
     if (_owns) free(_data);
     [super dealloc];
 }
@@ -434,6 +450,10 @@ CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bpc, s
     if (!w || !h || !f.ok || (comps == 3 && f.bpp != 4)) { NSLog(@"scion: CGBitmapContextCreate: format not supported (%zu bpc, info 0x%x)", bpc, info); return NULL; }
     _MWCGContext *c = [[_MWCGContext alloc] init];
     c->_w = w; c->_h = h; c->_bpc = bpc; c->_bitsPP = bitsPP; c->_info = info; c->_f = f;
+    // Preserve the caller's declared space through snapshots and the context
+    // lifetime. Alpha-only samples have no color space. Keep the existing
+    // effective DeviceRGB interpretation of legacy nil-space RGB bitmaps.
+    c->_cs = alpha == kCGImageAlphaOnly ? NULL : cs ? CGColorSpaceRetain(cs) : CGColorSpaceCreateDeviceRGB();
     c->_bpr = bpr ? bpr : w * f.bpp;
     if (data) c->_data = data; else { c->_data = calloc(c->_bpr, h); c->_owns = YES; }
     if (!c->_data) { /* out of memory: no context (drawing into it would write through NULL) */
@@ -456,15 +476,16 @@ size_t CGBitmapContextGetBytesPerRow(CGContextRef c) { return c ? C(c)->_bpr : 0
 size_t CGBitmapContextGetBitsPerComponent(CGContextRef c) { return c ? C(c)->_bpc : 0; }
 size_t CGBitmapContextGetBitsPerPixel(CGContextRef c) { return c ? C(c)->_bitsPP : 0; }
 CGBitmapInfo CGBitmapContextGetBitmapInfo(CGContextRef c) { return c ? C(c)->_info : 0; }
+CGImageAlphaInfo CGBitmapContextGetAlphaInfo(CGContextRef c) { return c ? C(c)->_info & kCGBitmapAlphaInfoMask : kCGImageAlphaNone; }
+CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef c) { return c ? C(c)->_cs : NULL; }
 CGImageRef CGBitmapContextCreateImage(CGContextRef c) {
     if (!c) return NULL;
     _MWCGContext *x = C(c);
     NSData *d = [[NSData alloc] initWithBytes:x->_data length:x->_bpr * x->_h];
     CGDataProviderRef p = CGDataProviderCreateWithCFData((CFTypeRef)d);
     [d release];
-    CGColorSpaceRef cs = x->_f.gray ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB();
-    CGImageRef i = CGImageCreate(x->_w, x->_h, x->_bpc, x->_bitsPP, x->_bpr, cs, x->_info, p, NULL, true, 0);
-    CGColorSpaceRelease(cs); CGDataProviderRelease(p);
+    CGImageRef i = CGImageCreate(x->_w, x->_h, x->_bpc, x->_bitsPP, x->_bpr, x->_cs, x->_info, p, NULL, true, 0);
+    CGDataProviderRelease(p);
     return i;
 }
 CGContextRef CGContextRetain(CGContextRef c) { if (c) [(id)c retain]; return c; }

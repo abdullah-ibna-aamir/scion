@@ -986,6 +986,8 @@ APPKIT_EXTERN NSString *const NSImageCompressionFactor;
 @property(readonly, getter=isPlanar) BOOL planar;
 - (NSColor *)colorAtX:(NSInteger)x y:(NSInteger)y;
 - (void)setColor:(NSColor *)c atX:(NSInteger)x y:(NSInteger)y;
+- (void)getPixel:(NSUInteger [])p atX:(NSInteger)x y:(NSInteger)y;
+- (void)setPixel:(NSUInteger [])p atX:(NSInteger)x y:(NSInteger)y;
 - (NSData *)TIFFRepresentation;
 @property(readonly) unsigned char *bitmapData;
 @property(readonly) NSInteger bytesPerRow, bitsPerPixel, samplesPerPixel;

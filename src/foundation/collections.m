@@ -654,6 +654,65 @@ BOOL mw_number_is_real(NSNumber *n) { char t = [n _mwType]; return t == 'd' || t
 - (id)objectAtIndexedSubscript:(NSUInteger)i { return [_a objectAtIndex:i]; }
 - (NSUInteger)indexOfObject:(id)o { return [_a indexOfObject:o]; }
 - (BOOL)containsObject:(id)o { return [_a containsObject:o]; }
+- (BOOL)isEqualToOrderedSet:(NSOrderedSet *)other {
+    if (other == self) return YES;
+    if (!other) return NO;
+    NSUInteger n = [self count];
+    if ([other count] != n) return NO;
+    for (NSUInteger i = 0; i < n; ++i) {
+        id a = [self objectAtIndex:i], b = [other objectAtIndex:i];
+        if (a != b && ![a isEqual:b]) return NO;
+    }
+    return YES;
+}
+
+- (BOOL)isEqual:(id)other {
+    return other == self ||
+           ([other isKindOfClass:[NSOrderedSet class]] &&
+            [self isEqualToOrderedSet:(NSOrderedSet *)other]);
+}
+
+- (NSUInteger)hash {
+    // Documented equality/hash contract: equal ordered contents must
+    // have equal hashes. Order contributes to this simple in-process mix.
+    // No fixed numeric value or collision-free guarantee is required.
+    NSUInteger n = [self count], h = n;
+    for (NSUInteger i = 0; i < n; ++i)
+        h = h * (NSUInteger)31 + [[self objectAtIndex:i] hash];
+    return h;
+}
+
+- (BOOL)isSubsetOfOrderedSet:(NSOrderedSet *)other {
+    if (!other) return NO;
+    NSUInteger n = [self count];
+    if (n > [other count]) return NO;
+    for (NSUInteger i = 0; i < n; ++i)
+        if (![other containsObject:[self objectAtIndex:i]]) return NO;
+    return YES;
+}
+
+- (BOOL)intersectsOrderedSet:(NSOrderedSet *)other {
+    NSUInteger n = [self count];
+    for (NSUInteger i = 0; i < n; ++i)
+        if ([other containsObject:[self objectAtIndex:i]]) return YES;
+    return NO;
+}
+
+- (BOOL)isSubsetOfSet:(NSSet *)other {
+    if (!other) return NO;
+    NSUInteger n = [self count];
+    if (n > [other count]) return NO;
+    for (NSUInteger i = 0; i < n; ++i)
+        if (![other containsObject:[self objectAtIndex:i]]) return NO;
+    return YES;
+}
+
+- (BOOL)intersectsSet:(NSSet *)other {
+    NSUInteger n = [self count];
+    for (NSUInteger i = 0; i < n; ++i)
+        if ([other containsObject:[self objectAtIndex:i]]) return YES;
+    return NO;
+}
 - (id)firstObject { return _a.firstObject; }
 - (id)lastObject { return _a.lastObject; }
 - (NSArray *)array { return [[_a copy] autorelease]; }

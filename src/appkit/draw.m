@@ -564,12 +564,19 @@ static void draw_image_hints(NSImage *image, NSRect rect, NSColor *tint, CGFloat
 - (NSInteger)bitsPerSample { return 8; }
 @end
 /* pixels: 8 bits per sample, RGBA (or RGB / gray), alpha premultiplied and last, like AppKit's default */
-@implementation NSBitmapImageRep { unsigned char *_data; NSInteger _bpr, _bpp, _spp, _bps; BOOL _owns, _alpha; CGImageRef _cg; NSString *_spaceName; }
+@implementation NSBitmapImageRep {
+    unsigned char *_data; NSInteger _bpr, _bpp, _spp, _bps;
+    BOOL _owns, _alpha; CGImageRef _cg; NSString *_spaceName;
+    NSInteger _rawStorageWidth, _rawStorageHeight; BOOL _rawFormatSupported;
+}
 - (instancetype)initWithBitmapDataPlanes:(unsigned char **)planes pixelsWide:(NSInteger)w pixelsHigh:(NSInteger)h bitsPerSample:(NSInteger)bps
     samplesPerPixel:(NSInteger)spp hasAlpha:(BOOL)a isPlanar:(BOOL)p colorSpaceName:(NSString *)cs bytesPerRow:(NSInteger)bpr bitsPerPixel:(NSInteger)bpp {
     if (!(self = [super init])) return nil;
     if (w <= 0 || h <= 0 || p) { [self release]; return nil; }
     self.pixelsWide = w; self.pixelsHigh = h; self.size = NSMakeSize(w, h);
+    // Raw sample access must use the original supplied/allocated bitmap extent,
+    // not assume changing the public dimension metadata resizes its storage.
+    _rawStorageWidth = w; _rawStorageHeight = h; _rawFormatSupported = YES;
     _spp = spp; _bps = bps ? bps : 8; _alpha = a; _bpp = bpp ? bpp : _bps * spp; _bpr = bpr ? bpr : (w * _bpp + 7) / 8;
     _spaceName = [(cs ?: (spp < 3 ? NSDeviceWhiteColorSpace : NSDeviceRGBColorSpace)) copy];
     if (planes && planes[0]) _data = planes[0];
@@ -579,7 +586,12 @@ static void draw_image_hints(NSImage *image, NSRect rect, NSColor *tint, CGFloat
 - (instancetype)initWithBitmapDataPlanes:(unsigned char **)planes pixelsWide:(NSInteger)w pixelsHigh:(NSInteger)h bitsPerSample:(NSInteger)bps
     samplesPerPixel:(NSInteger)spp hasAlpha:(BOOL)a isPlanar:(BOOL)p colorSpaceName:(NSString *)cs bitmapFormat:(NSBitmapFormat)f
     bytesPerRow:(NSInteger)bpr bitsPerPixel:(NSInteger)bpp {
-    return [self initWithBitmapDataPlanes:planes pixelsWide:w pixelsHigh:h bitsPerSample:bps samplesPerPixel:spp hasAlpha:a isPlanar:p colorSpaceName:cs bytesPerRow:bpr bitsPerPixel:bpp];
+    self = [self initWithBitmapDataPlanes:planes pixelsWide:w pixelsHigh:h bitsPerSample:bps samplesPerPixel:spp hasAlpha:a isPlanar:p colorSpaceName:cs bytesPerRow:bpr bitsPerPixel:bpp];
+    // Other bitmap formats are not currently implemented by this class.
+    // Do not advertise them through the new raw accessors merely because
+    // the legacy initializer accepts the format argument.
+    if (self && f != 0) _rawFormatSupported = NO;
+    return self;
 }
 - (instancetype)_mwInitWidth:(size_t)w height:(size_t)h {
     return [self initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)w pixelsHigh:(NSInteger)h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
@@ -651,6 +663,47 @@ static void draw_image_hints(NSImage *image, NSRect rect, NSColor *tint, CGFloat
     CGImageRef image = [self CGImage];
     [(id)CGImageRetain(image) autorelease];
     return image;
+}
+// Raw pixel sample access for the existing byte-aligned 8-bit layouts.
+// Coordinates count rows from the top. Alpha and color bytes are raw samples,
+// including premultiplied color, rather than the unpremultiplied NSColor values.
+- (unsigned char *)_mwRawPixelAtX:(NSInteger)x y:(NSInteger)y {
+    if (x < 0 || y < 0 || x >= self.pixelsWide || y >= self.pixelsHigh ||
+        x >= _rawStorageWidth || y >= _rawStorageHeight) {
+        [NSException raise:NSRangeException format:@"Pixel (%ld,%ld) outside bitmap", (long)x, (long)y];
+        return NULL;
+    }
+    BOOL layout = _bps == 8 && _rawFormatSupported && (
+        (_spp == 1 && !_alpha && _bpp == 8) ||
+        (_spp == 2 && _alpha && _bpp == 16) ||
+        (_spp == 3 && !_alpha && (_bpp == 24 || _bpp == 32)) ||
+        (_spp == 4 && _alpha && _bpp == 32));
+    if (!layout || !_data || _bpr <= 0 || _rawStorageWidth <= 0 || _rawStorageHeight <= 0 ||
+        _rawStorageWidth > _bpr / (_bpp / 8) || _rawStorageHeight > NSIntegerMax / _bpr) {
+        [NSException raise:NSInvalidArgumentException format:@"Raw pixel access requires a supported 8-bit interleaved bitmap"];
+        return NULL;
+    }
+    return _data + (NSUInteger)y * (NSUInteger)_bpr + (NSUInteger)x * (NSUInteger)(_bpp / 8);
+}
+- (void)getPixel:(NSUInteger [])p atX:(NSInteger)x y:(NSInteger)y {
+    if (!p) { [NSException raise:NSInvalidArgumentException format:@"Missing pixel sample array"]; return; }
+    const unsigned char *pixel = [self _mwRawPixelAtX:x y:y];
+    if (!pixel) return;
+    unsigned char values[4]; memcpy(values, pixel, (size_t)_spp);
+    for (NSInteger i = 0; i < _spp; ++i) p[i] = values[i];
+}
+- (void)setPixel:(NSUInteger [])p atX:(NSInteger)x y:(NSInteger)y {
+    if (!p) { [NSException raise:NSInvalidArgumentException format:@"Missing pixel sample array"]; return; }
+    unsigned char *pixel = [self _mwRawPixelAtX:x y:y];
+    if (!pixel) return;
+    unsigned char values[4];
+    for (NSInteger i = 0; i < _spp; ++i) {
+        if (p[i] > UINT8_MAX) { [NSException raise:NSInvalidArgumentException format:@"8-bit pixel sample exceeds 255"]; return; }
+        values[i] = (unsigned char)p[i];
+    }
+    // Validate every sample before writing; row padding and unused bytes in
+    // a padded RGB pixel are not samples and remain untouched.
+    memcpy(pixel, values, (size_t)_spp);
 }
 - (NSColor *)colorAtX:(NSInteger)x y:(NSInteger)y {
     if (x < 0 || y < 0 || x >= self.pixelsWide || y >= self.pixelsHigh || _bps != 8) return nil;

@@ -341,6 +341,11 @@ NS_SWIFT_BRIDGE(Swift.Set)
 @property (readonly) NSUInteger count;
 - (ObjectType)objectAtIndex:(NSUInteger)i; - (ObjectType)objectAtIndexedSubscript:(NSUInteger)i;
 - (NSUInteger)indexOfObject:(ObjectType)o; - (BOOL)containsObject:(ObjectType)o;
+- (BOOL)isEqualToOrderedSet:(NSOrderedSet<ObjectType> *)other;
+- (BOOL)isSubsetOfOrderedSet:(NSOrderedSet<ObjectType> *)other;
+- (BOOL)intersectsOrderedSet:(NSOrderedSet<ObjectType> *)other;
+- (BOOL)isSubsetOfSet:(NSSet<ObjectType> *)other;
+- (BOOL)intersectsSet:(NSSet<ObjectType> *)other;
 @property (readonly) ObjectType firstObject; @property (readonly) ObjectType lastObject;
 @property (readonly, copy) NSArray<ObjectType> *array;
 - (NSEnumerator *)objectEnumerator;

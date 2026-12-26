@@ -1246,7 +1246,7 @@ SET_VAL(Bordered, _bordered, BOOL)
 @end
 @implementation NSSearchField @end
 
-@implementation NSSegmentedControl { NSMutableArray *_labels, *_widths, *_tags, *_images, *_enabledSegs; NSMutableSet *_sel; NSInteger _pressed; }
+@implementation NSSegmentedControl { NSMutableArray *_labels, *_widths, *_tags, *_images, *_enabledSegs; NSMutableArray *_sel; NSInteger _pressed; }
 + (instancetype)segmentedControlWithLabels:(NSArray *)l trackingMode:(NSSegmentSwitchTracking)m target:(id)t action:(SEL)a {
     NSSegmentedControl *c = [[[self alloc] initWithFrame:NSZeroRect] autorelease];
     c.segmentCount = (NSInteger)[l count];
@@ -1265,22 +1265,43 @@ SET_VAL(Bordered, _bordered, BOOL)
 - (instancetype)initWithFrame:(NSRect)r {
     if ((self = [super initWithFrame:r])) {
         _labels = [[NSMutableArray alloc] init]; _widths = [[NSMutableArray alloc] init]; _tags = [[NSMutableArray alloc] init];
-        _images = [[NSMutableArray alloc] init]; _enabledSegs = [[NSMutableArray alloc] init]; _sel = [[NSMutableSet alloc] init];
+        _images = [[NSMutableArray alloc] init]; _enabledSegs = [[NSMutableArray alloc] init]; _sel = [[NSMutableArray alloc] init];
         _selectedSegment = -1; _pressed = -1;
     }
     return self;
 }
 - (void)dealloc { [_labels release]; [_widths release]; [_tags release]; [_images release]; [_enabledSegs release]; [_sel release]; [_selectedSegmentBezelColor release]; [super dealloc]; }
+- (void)_mwUpdateSelectedSegment {
+    NSNumber *last = [_sel lastObject];
+    _selectedSegment = last ? [last integerValue] : -1;
+}
+- (void)_mwCheckSelectionIndex:(NSInteger)s {
+    if (s < 0 || s >= _segmentCount)
+        [NSException raise:NSRangeException format:@"Segment index %ld outside %ld segments", (long)s, (long)_segmentCount];
+}
 - (void)setSegmentCount:(NSInteger)n {
+    if (n < 0 || n > 2049) {
+        [NSException raise:NSRangeException format:@"Segment count %ld outside 0...2049", (long)n]; return;
+    }
     _segmentCount = n;
     while ((NSInteger)[_labels count] < n) { [_labels addObject:@""]; [_widths addObject:@0]; [_tags addObject:@0]; [_images addObject:[NSNull null]]; [_enabledSegs addObject:@YES]; }
     while ((NSInteger)[_labels count] > n) { [_labels removeLastObject]; [_widths removeLastObject]; [_tags removeLastObject]; [_images removeLastObject]; [_enabledSegs removeLastObject]; }
+    // Remove deleted segments, retaining both membership and recency of survivors.
+    for (NSUInteger i = [_sel count]; i > 0; --i)
+        if ([[_sel objectAtIndex:i - 1] integerValue] >= n) [_sel removeObjectAtIndex:i - 1];
+    [self _mwUpdateSelectedSegment];
+    if (_pressed >= n) _pressed = -1;
     [self invalidateIntrinsicContentSize]; self.needsDisplay = YES;
 }
 - (void)setSelectedSegment:(NSInteger)s {
-    _selectedSegment = s;
-    if (_trackingMode != NSSegmentSwitchTrackingSelectAny) [_sel removeAllObjects];
-    if (s >= 0) [_sel addObject:@(s)];
+    if (s != -1) [self _mwCheckSelectionIndex:s];
+    if (s == -1 || _trackingMode != NSSegmentSwitchTrackingSelectAny) [_sel removeAllObjects];
+    if (s >= 0) {
+        // A unique ordered list also records the most recent surviving selection.
+        [_sel removeObject:@(s)];
+        [_sel addObject:@(s)];
+    }
+    [self _mwUpdateSelectedSegment];
     self.needsDisplay = YES;
 }
 SET_VAL(SegmentDistribution, _segmentDistribution, NSSegmentDistribution)
@@ -1293,11 +1314,19 @@ SET_OBJ(SelectedSegmentBezelColor, _selectedSegmentBezelColor, NSColor *)
 - (void)setEnabled:(BOOL)e forSegment:(NSInteger)s { if (s >= 0 && s < _segmentCount) { _enabledSegs[(NSUInteger)s] = @(e); self.needsDisplay = YES; } }
 - (BOOL)isEnabledForSegment:(NSInteger)s { return s >= 0 && s < _segmentCount && [_enabledSegs[(NSUInteger)s] boolValue]; }
 - (void)setSelected:(BOOL)f forSegment:(NSInteger)s {
-    if (f) { if (_trackingMode != NSSegmentSwitchTrackingSelectAny) [_sel removeAllObjects]; [_sel addObject:@(s)]; _selectedSegment = s; }
-    else { [_sel removeObject:@(s)]; if (_selectedSegment == s) _selectedSegment = -1; }
+    [self _mwCheckSelectionIndex:s];
+    // Momentary tracking has a transient active segment during its ordinary
+    // action path. This public programmatic method does not set persistent selection.
+    if (_trackingMode == NSSegmentSwitchTrackingMomentary) return;
+    if (f) { [self setSelectedSegment:s]; return; }
+    [_sel removeObject:@(s)];
+    [self _mwUpdateSelectedSegment];
     self.needsDisplay = YES;
 }
-- (BOOL)isSelectedForSegment:(NSInteger)s { return [_sel containsObject:@(s)]; }
+- (BOOL)isSelectedForSegment:(NSInteger)s {
+    [self _mwCheckSelectionIndex:s];
+    return [_sel containsObject:@(s)];
+}
 - (void)setImage:(NSImage *)i forSegment:(NSInteger)s { if (s >= 0 && s < _segmentCount) { _images[(NSUInteger)s] = i ? (id)i : [NSNull null]; [self invalidateIntrinsicContentSize]; self.needsDisplay = YES; } }
 - (NSImage *)imageForSegment:(NSInteger)s { id i = s >= 0 && s < _segmentCount ? _images[(NSUInteger)s] : nil; return i == [NSNull null] ? nil : i; }
 - (void)setToolTip:(NSString *)t forSegment:(NSInteger)s { }

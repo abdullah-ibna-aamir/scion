@@ -73,6 +73,7 @@ CGColorRef CGColorCreateCopyWithAlpha(CGColorRef c, CGFloat a);
 CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void); CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef name);
 void CGColorSpaceRelease(CGColorSpaceRef s); CGColorSpaceRef CGColorSpaceRetain(CGColorSpaceRef s);
 CGColorSpaceRef CGColorSpaceCreateDeviceGray(void); size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef s);
+CFStringRef CGColorSpaceCopyName(CGColorSpaceRef s);
 extern const CFStringRef kCGColorSpaceGenericGray, kCGColorSpaceLinearGray;
 extern const CFStringRef kCGColorBlack, kCGColorWhite, kCGColorClear;
 
@@ -172,6 +173,7 @@ CGImageRef CGImageCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t bpr,
                          CGDataProviderRef provider, const CGFloat *decode, bool interpolate, CGColorRenderingIntent intent);
 CGImageRef CGImageCreateWithImageInRect(CGImageRef i, CGRect r);
 CGImageRef CGImageCreateCopy(CGImageRef i);
+CGImageRef CGImageCreateCopyWithColorSpace(CGImageRef i, CGColorSpaceRef space);
 CGImageRef CGImageRetain(CGImageRef i); void CGImageRelease(CGImageRef i);
 size_t CGImageGetWidth(CGImageRef i); size_t CGImageGetHeight(CGImageRef i); size_t CGImageGetBytesPerRow(CGImageRef i);
 size_t CGImageGetBitsPerPixel(CGImageRef i); size_t CGImageGetBitsPerComponent(CGImageRef i);
@@ -182,6 +184,8 @@ CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bpc, s
 void *CGBitmapContextGetData(CGContextRef c);
 size_t CGBitmapContextGetWidth(CGContextRef c); size_t CGBitmapContextGetHeight(CGContextRef c); size_t CGBitmapContextGetBytesPerRow(CGContextRef c);
 CGBitmapInfo CGBitmapContextGetBitmapInfo(CGContextRef c);
+CGImageAlphaInfo CGBitmapContextGetAlphaInfo(CGContextRef c);
+CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef c);
 size_t CGBitmapContextGetBitsPerComponent(CGContextRef c); size_t CGBitmapContextGetBitsPerPixel(CGContextRef c);
 CGImageRef CGBitmapContextCreateImage(CGContextRef c);
 CGContextRef CGContextRetain(CGContextRef c); void CGContextRelease(CGContextRef c);
