@@ -939,6 +939,9 @@ SET_VAL(LineBreakMode, _lineBreakMode, NSLineBreakMode)
 - (void)takeStringValueFrom:(id)s { self.stringValue = [s stringValue]; }
 - (void)takeIntValueFrom:(id)s { self.intValue = [s intValue]; }
 - (void)takeDoubleValueFrom:(id)s { self.doubleValue = [s doubleValue]; }
+- (void)takeObjectValueFrom:(id)s { self.objectValue = [s objectValue]; }
+- (void)takeFloatValueFrom:(id)s { self.floatValue = [s floatValue]; }
+- (void)takeIntegerValueFrom:(id)s { self.integerValue = [s integerValue]; }
 /* pressed while the mouse is down inside; a click is a release inside */
 - (void)mouseDown:(NSEvent *)e { if (_enabled) self.highlighted = YES; }
 - (void)mouseDragged:(NSEvent *)e { if (_enabled && inside(self, e) != _highlighted) self.highlighted = !_highlighted; }
@@ -2362,6 +2365,21 @@ static NSGridCellPlacement place(NSGridCellPlacement cell, NSGridCellPlacement l
     if (v) { v.frame = self.bounds; v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [self addSubview:v]; }
 }
 - (NSArray *)tabViewItems { return _items ? [[_items copy] autorelease] : @[]; }
+- (NSInteger)numberOfTabViewItems { return (NSInteger)[_items count]; }
+- (NSInteger)indexOfTabViewItem:(NSTabViewItem *)item {
+    if (!item || !_items) return NSNotFound;
+    return (NSInteger)[_items indexOfObjectIdenticalTo:item];
+}
+- (NSInteger)indexOfTabViewItemWithIdentifier:(id)identifier {
+    if (!identifier) return NSNotFound;
+    NSInteger n = 0;
+    for (NSTabViewItem *item in _items) {
+        id value = item.identifier;
+        if (value == identifier || [value isEqual:identifier]) return n;
+        ++n;
+    }
+    return NSNotFound;
+}
 - (NSTabViewItem *)selectedTabViewItem { return _sel >= 0 && _sel < (NSInteger)[_items count] ? _items[(NSUInteger)_sel] : nil; }
 @end
 

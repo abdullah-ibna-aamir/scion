@@ -2214,6 +2214,16 @@ static NSAffineTransformStruct mul(NSAffineTransformStruct a, NSAffineTransformS
 @end
 @implementation NSDateIntervalFormatter
 - (void)dealloc { [_locale release]; [_calendar release]; [_timeZone release]; [_dateTemplate release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)z {
+    NSDateIntervalFormatter *f = [[NSDateIntervalFormatter allocWithZone:z] init];
+    f.dateStyle = _dateStyle;
+    f.timeStyle = _timeStyle;
+    f.locale = _locale;
+    f.calendar = _calendar;
+    f.timeZone = _timeZone;
+    f.dateTemplate = _dateTemplate;
+    return f;
+}
 - (NSDateFormatter *)_mwFormatter:(NSDateFormatterStyle)ds {
     NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
     if (_locale) f.locale = _locale;

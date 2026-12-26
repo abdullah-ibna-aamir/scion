@@ -1630,6 +1630,7 @@ typedef NS_ENUM(NSUInteger, NSSaveOperationType) { NSSaveOperation = 0, NSSaveAs
 - (void)sizeToFit;
 - (NSSize)sizeThatFits:(NSSize)s;
 - (void)takeStringValueFrom:(nullable id)s; - (void)takeIntValueFrom:(nullable id)s; - (void)takeDoubleValueFrom:(nullable id)s;
+- (void)takeObjectValueFrom:(nullable id)s; - (void)takeFloatValueFrom:(nullable id)s; - (void)takeIntegerValueFrom:(nullable id)s;
 - (void)performClick:(nullable id)s;
 @end
 @interface NSButton : NSControl <NSUserInterfaceValidations>
@@ -2145,6 +2146,9 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 @interface NSTabView : NSView
 - (void)addTabViewItem:(NSTabViewItem *)i; - (void)selectTabViewItemAtIndex:(NSInteger)i;
 @property(readonly, copy) NSArray<NSTabViewItem *> *tabViewItems;
+@property(readonly) NSInteger numberOfTabViewItems;
+- (NSInteger)indexOfTabViewItem:(NSTabViewItem *)item;
+- (NSInteger)indexOfTabViewItemWithIdentifier:(id)identifier;
 @property(nullable, readonly, retain) NSTabViewItem *selectedTabViewItem;
 @end
 

@@ -583,6 +583,7 @@ ACC(quarter, setQuarter, 10) ACC(weekOfMonth, setWeekOfMonth, 11) ACC(weekOfYear
 @implementation NSFormatter
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
 - (NSString *)stringForObjectValue:(id)o { return [o description]; }
+- (NSString *)editingStringForObjectValue:(id)o { return [self stringForObjectValue:o]; }
 - (BOOL)getObjectValue:(id *)obj forString:(NSString *)s errorDescription:(NSString **)e { if (obj) *obj = s; return YES; }
 @end
 // Use the same ordinary formatting and standalone label tables for writing
@@ -844,6 +845,12 @@ static NSString *style_format(NSDateFormatterStyle ds, NSDateFormatterStyle ts) 
 @end
 @implementation NSISO8601DateFormatter { NSTimeZone *_tz; NSISO8601DateFormatOptions _opt; }
 - (instancetype)init { _opt = NSISO8601DateFormatWithInternetDateTime; _tz = [[NSTimeZone timeZoneForSecondsFromGMT:0] retain]; return self; }
+- (id)copyWithZone:(NSZone *)z {
+    NSISO8601DateFormatter *f = [[NSISO8601DateFormatter allocWithZone:z] init];
+    f.timeZone = _tz;
+    f.formatOptions = _opt;
+    return f;
+}
 - (void)dealloc { [_tz release]; [super dealloc]; }
 - (NSTimeZone *)timeZone { return _tz; } - (void)setTimeZone:(NSTimeZone *)t { [_tz release]; _tz = [(t ? t : [NSTimeZone timeZoneForSecondsFromGMT:0]) retain]; }
 - (NSISO8601DateFormatOptions)formatOptions { return _opt; } - (void)setFormatOptions:(NSISO8601DateFormatOptions)o { _opt = o; }

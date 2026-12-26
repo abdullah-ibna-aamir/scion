@@ -1420,6 +1420,7 @@ FOUNDATION_EXPORT NSStringTransform const NSStringTransformLatinToKatakana, NSSt
 NS_SWIFT_NAME(Formatter)
 @interface NSFormatter : NSObject <NSCopying>
 - (nullable NSString *)stringForObjectValue:(id)obj;
+- (nullable NSString *)editingStringForObjectValue:(id)obj;
 - (BOOL)getObjectValue:(out id *)obj forString:(NSString *)string errorDescription:(out NSString * _Nullable * _Nullable)error;
 @end
 typedef NS_ENUM(NSUInteger, NSDateFormatterStyle) {
