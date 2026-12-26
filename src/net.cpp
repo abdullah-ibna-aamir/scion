@@ -1,4 +1,4 @@
-/* net.cpp — sockets, name resolution, poll and kqueue for the guest, on both hosts (Winsock on Windows, the kernel's
+/* net.cpp â€” sockets, name resolution, poll and kqueue for the guest, on both hosts (Winsock on Windows, the kernel's
  * sockets on Linux). The guest passes Darwin's values (domains, options, flags, sockaddrs with their length byte) and
  * gets Darwin's errnos back; this file translates.
  *
@@ -899,6 +899,8 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
 #endif
             } else err = D_EINVAL;   /* ponytail: EVFILT_TIMER, EVFILT_PROC, EVFILT_SIGNAL, EVFILT_VNODE */
             if (err || (c.flags & D_EV_RECEIPT)) {
+                if (err) TRACE("kevent registration rejected queue=%lld id=%llu filter=%d flags=%x fflags=%x error=%d\n",
+                    (long long)kqfd,(unsigned long long)c.ident,(int)c.filter,(unsigned)c.flags,(unsigned)c.fflags,err);
                 if (!nev) return -err;
                 dkevent r = c; r.flags |= D_EV_ERROR; r.data = err; emit(r);
             }
