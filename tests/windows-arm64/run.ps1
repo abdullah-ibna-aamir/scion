@@ -210,7 +210,7 @@ function Invoke-OrdinaryGuiFixtures {
     Invoke-GuestTest dialog_filter_mapping 'DIALOG FILTER RESULT checks=20 failures=0'
     $editorInput = Join-Path $run 'editor-fixture-input.txt'
     $editorOutput = Join-Path $run 'editor-fixture-output.txt'
-    $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with cafÃƒÂ© and text"}) -join "`n") + "`n"
+    $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with cafÃƒÆ’Ã‚Â© and text"}) -join "`n") + "`n"
     [IO.File]::WriteAllText($editorInput,$editorOriginal,[Text.UTF8Encoding]::new($false))
     Invoke-GuestTest appkit_editor 'APPKIT EDITOR OK:.*paints=[1-9][0-9]*' 37 -Parameters @($editorInput,$editorOutput)
     if ($cases[$cases.Count-1].status -eq 'PASS') {
@@ -231,8 +231,10 @@ function Invoke-OrdinaryGuiFixtures {
 }
 
 if ($OrdinaryGuiOnly) {
+    New-Guest framework_watch_lookup "$PSScriptRoot\framework-watch-lookup.c" -Extra @('-needed_library', "$lib\Foundation.dylib")
     New-Guest editor_file_watch "$PSScriptRoot\editor-file-watch.c"
     New-OrdinaryGuiFixtures
+    Invoke-GuestTest framework_watch_lookup 'PUBLIC FRAMEWORK LOOKUPS: 18/18'
     Invoke-GuestTest editor_file_watch 'EDITOR FILE WATCH OK:'
     Invoke-OrdinaryGuiFixtures
     $cases | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $run 'results.json') -Encoding utf8

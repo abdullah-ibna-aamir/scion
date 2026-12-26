@@ -1,4 +1,4 @@
-/* dyld.cpp — dyld-lite: maps Mach-O images, rebases, binds, exports, TLV, initializers. */
+/* dyld.cpp â€” dyld-lite: maps Mach-O images, rebases, binds, exports, TLV, initializers. */
 #include "scion.h"
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include "arm64_platform.h"
@@ -327,6 +327,12 @@ Image *load_all(const std::string &main_path) {
             // placeholders intended for Go command-line tools.
             for (auto &[sym, value] : extra->syms) {
                 if (!sym.rfind("_CF", 0)) foundation->syms.try_emplace(sym, value);
+                // CoreServices is represented by the Foundation image here.
+                // libuv requests FSEvents through that framework handle (not
+                // RTLD_DEFAULT). Publish only the real stream API exported by
+                // the known supplement; keep its existing path restrictions.
+                if (std::string_view(name) == "libScionFSEvents.dylib" && !sym.rfind("_FSEventStream", 0))
+                    foundation->syms.try_emplace(sym, value);
                 if (sym == "_CFDataCreate" || sym == "_CFDataGetBytePtr" || sym == "_CFDataGetLength")
                     g_libsys->syms[sym] = value;
                 if (!sym.rfind("_notify_", 0) || !sym.rfind("_FSEvent", 0)) g_libsys->syms[sym] = value;
