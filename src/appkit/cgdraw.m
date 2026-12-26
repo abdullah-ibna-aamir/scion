@@ -408,15 +408,17 @@ typedef struct GState {
     uint8_t *mask;                     /* clip coverage (w * h), NULL = the box only */
     CGAffineTransform textm;           /* text matrix and position (glyphs: draw.m) */
     int textmode;
-    void *font;                        /* NSFont (not retained: fonts are cached) */
+    NSFont *font;                     /* owned per saved graphics state */
+    CGFloat fontSize;
+    BOOL shouldSubpixelPosition, shouldSubpixelQuantize;
     struct GState *prev;
 } GState;
 @interface _MWCGContext : NSObject {
-@public uint8_t *_data; size_t _w, _h, _bpr, _bpc, _bitsPP; uint32_t _info; Fmt _f; BOOL _owns; GState *_gs; _MWCGPath *_path;
+@public uint8_t *_data; size_t _w, _h, _bpr, _bpc, _bitsPP; uint32_t _info; Fmt _f; BOOL _owns; BOOL _allowsSubpixelPosition, _allowsSubpixelQuantize; GState *_gs; _MWCGPath *_path;
 } @end
 @implementation _MWCGContext
 - (void)dealloc {
-    while (_gs) { GState *p = _gs->prev; free(_gs->mask); free(_gs); _gs = p; }
+    while (_gs) { GState *p = _gs->prev; [_gs->font release]; free(_gs->mask); free(_gs); _gs = p; }
     [_path release];
     if (_owns) free(_data);
     [super dealloc];
@@ -441,6 +443,8 @@ CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bpc, s
     GState *g = calloc(1, sizeof *g);
     g->ctm = CGAffineTransformIdentity; g->fill[3] = g->stroke[3] = 1; g->alpha = 1; g->lw = 1; g->miter = 10; g->aa = YES;
     g->cx1 = (int)w; g->cy1 = (int)h; g->textm = CGAffineTransformIdentity;
+    g->fontSize=12; g->shouldSubpixelPosition=YES; g->shouldSubpixelQuantize=YES;
+    c->_allowsSubpixelPosition=YES; c->_allowsSubpixelQuantize=YES;
     c->_gs = g;
     c->_path = [[_MWCGPath alloc] init];
     return (CGContextRef)c;
@@ -473,13 +477,14 @@ void CGContextSaveGState(CGContextRef c) {
     if (!c) return;
     GState *g = malloc(sizeof *g);
     *g = *C(c)->_gs;
+    [g->font retain];
     if (g->mask) { size_t n = C(c)->_w * C(c)->_h; g->mask = malloc(n); memcpy(g->mask, C(c)->_gs->mask, n); }
     g->prev = C(c)->_gs; C(c)->_gs = g;
 }
 void CGContextRestoreGState(CGContextRef c) {
     if (!c || !C(c)->_gs->prev) return;
     GState *g = C(c)->_gs; C(c)->_gs = g->prev;
-    free(g->mask); free(g);
+    [g->font release]; free(g->mask); free(g);
 }
 #define G (C(c)->_gs)
 /* text state (the glyphs are drawn by draw.m) */
@@ -490,8 +495,42 @@ void CGContextSetTextPosition(CGContextRef c, CGFloat x, CGFloat y) { if (c) { G
 CGPoint CGContextGetTextPosition(CGContextRef c) { return c ? CGPointMake(G->textm.tx, G->textm.ty) : CGPointZero; }
 void CGContextSetTextDrawingMode(CGContextRef c, CGTextDrawingMode m) { if (c) G->textmode = (int)m; }
 void CGContextSetCharacterSpacing(CGContextRef c, CGFloat s) { }
-void *_mwCGContextFont(CGContextRef c) { return c ? G->font : NULL; }
-void _mwCGContextSetFont(CGContextRef c, void *f) { if (c) G->font = f; }
+/* CGContext keeps face and point size independently. NSFont's AppKit
+ * setter supplies both; the CGFont bridge supplies only the face. */
+void CGContextSetFont(CGContextRef c, CGFontRef f) {
+    if (!c) return;
+    NSFont *font=[(NSFont*)f retain]; [G->font release]; G->font=font;
+}
+void CGContextSetFontSize(CGContextRef c, CGFloat s) { if(c && isfinite(s) && s>0) G->fontSize=s; }
+void *_mwCGContextFont(CGContextRef c) {
+    if(!c)return NULL;
+    if(!G->font)return [NSFont systemFontOfSize:G->fontSize];
+    if(G->font.pointSize==G->fontSize)return G->font;
+    return [NSFont fontWithDescriptor:G->font.fontDescriptor size:G->fontSize] ?: G->font;
+}
+void _mwCGContextSetFont(CGContextRef c, void *f) {
+    CGContextSetFont(c,(CGFontRef)f);
+    if(f)CGContextSetFontSize(c,[(NSFont*)f pointSize]);
+}
+/* Allows flags are context attributes, whereas Should flags are saved state. */
+void CGContextSetAllowsFontSubpixelPositioning(CGContextRef c, bool f) { if(c)C(c)->_allowsSubpixelPosition=f; }
+void CGContextSetShouldSubpixelPositionFonts(CGContextRef c, bool f) { if(c)G->shouldSubpixelPosition=f; }
+void CGContextSetAllowsFontSubpixelQuantization(CGContextRef c, bool f) { if(c)C(c)->_allowsSubpixelQuantize=f; }
+void CGContextSetShouldSubpixelQuantizeFonts(CGContextRef c, bool f) { if(c)G->shouldSubpixelQuantize=f; }
+/* Quantize the glyph origin in device space, not its outline. The software
+ * renderer uses grayscale coverage, not display-specific LCD components. */
+CGAffineTransform _mwCGContextFontOrigin(CGContextRef c, CGAffineTransform m) {
+    if(!c)return m;
+    CGFloat det=G->ctm.a*G->ctm.d-G->ctm.b*G->ctm.c;
+    if(!isfinite(det)||det==0)return m;
+    BOOL subpixel=G->aa && G->shouldSubpixelPosition && C(c)->_allowsSubpixelPosition;
+    CGFloat step=subpixel ? ((G->shouldSubpixelQuantize && C(c)->_allowsSubpixelQuantize)?4:0) : 1;
+    if(!step)return m;
+    CGPoint q=CGPointApplyAffineTransform(CGPointMake(m.tx,m.ty),G->ctm);
+    if(!isfinite(q.x)||!isfinite(q.y))return m;
+    CGPoint p=CGPointApplyAffineTransform(CGPointMake(round(q.x*step)/step,round(q.y*step)/step),CGAffineTransformInvert(G->ctm));
+    m.tx=p.x;m.ty=p.y;return m;
+}
 /* ponytail: transparency layers draw straight into the context (no group compositing) */
 void CGContextBeginTransparencyLayer(CGContextRef c, CFDictionaryRef aux) { CGContextSaveGState(c); }
 void CGContextBeginTransparencyLayerWithRect(CGContextRef c, CGRect r, CFDictionaryRef aux) { CGContextSaveGState(c); }

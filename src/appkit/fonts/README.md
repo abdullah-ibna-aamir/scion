@@ -39,3 +39,13 @@ The headless fixture tests/windows-arm64/bundled-fonts.m sets the explicit
 font choice, checks real table tags/metrics, glyph mapping and path geometry,
 checks mono versus proportional metrics, renders into a memory-only bitmap,
 and exits 37 on success. It does not require any window or host font access.
+
+CoreGraphics font state now retains the selected face, keeps size independent,
+and preserves both through saved graphics states. The two Allows flags are
+context properties and the corresponding Should flags are saved state, as
+specified by the public CoreGraphics API. For the guest fallback, disabled
+subpixel placement snaps the glyph origin to whole device pixels; enabled
+quantization uses a deterministic quarter-pixel grid. This is a software
+approximation, not macOS LCD subpixel color rendering. No font smoothing or
+host rendering permission is introduced. The cg-font-state.m test compares
+actual raster output for saved sizes/faces and fractional pixel positioning.

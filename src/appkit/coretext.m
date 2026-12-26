@@ -882,7 +882,6 @@ CFArrayRef CTFontCopyVariationAxesInternal(CTFontRef f) { return CTFontCopyVaria
 
 /* CT and CG font references share Scion's NSFont. The host exposes names
  * and metrics, but no backing SFNT bytes or stream-based font registration. */
-typedef const struct _MWCGFont *CGFontRef;
 CGFontRef CTFontCopyGraphicsFont(CTFontRef f, CTFontDescriptorRef *attributes) {
     if (attributes) *attributes = CTFontCopyFontDescriptor(f);
     return (CGFontRef)[(NSFont *)f retain];

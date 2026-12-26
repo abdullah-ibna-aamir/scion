@@ -15,6 +15,7 @@
 extern const unsigned char mw_font_sans_regular[], mw_font_sans_regular_end[];
 extern const unsigned char mw_font_sans_bold[], mw_font_sans_bold_end[];
 extern const unsigned char mw_font_mono_regular[], mw_font_mono_regular_end[];
+extern CGAffineTransform _mwCGContextFontOrigin(CGContextRef,CGAffineTransform);
 extern CFArrayRef _mwCFArrayCreateRawTags(const uint32_t *, size_t);
 struct Face { const unsigned char *data; size_t size; stbtt_fontinfo info; unsigned upem; BOOL ok; };
 static struct Face faces[3];
@@ -130,6 +131,7 @@ void mw_bfont_draw(NSFont *f,CGContextRef c,const CGGlyph *glyphs,const CGPoint 
     CGContextBeginPath(c);
     for(size_t i=0;i<n;i++) {
         CGAffineTransform m=CGAffineTransformConcat(CGAffineTransformMakeTranslation(positions[i].x,positions[i].y),tm);
+        m=_mwCGContextFontOrigin(c,m);
         CGPathRef p=mw_bfont_path(f,glyphs[i],&m);if(p){CGContextAddPath(c,p);CGPathRelease(p);}
     }
     CGContextFillPath(c);if(original){CGContextAddPath(c,original);CGPathRelease(original);}
