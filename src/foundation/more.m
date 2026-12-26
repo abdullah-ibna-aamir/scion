@@ -610,21 +610,50 @@ static NSMutableDictionary *transformers;
 }
 - (instancetype)init { _includesUnit = _includesCount = _allowsNonnumericFormatting = YES; return self; }
 - (NSString *)stringFromByteCount:(long long)n {
-    double base = _countStyle == NSByteCountFormatterCountStyleMemory || _countStyle == NSByteCountFormatterCountStyleBinary ? 1024 : 1000;
-    static NSString *const units[] = {@"bytes", @"KB", @"MB", @"GB", @"TB", @"PB", @"EB"};
-    if (n == 0 && _allowsNonnumericFormatting) return _includesUnit ? @"Zero KB" : @"0";
-    double v = (double)(n < 0 ? -n : n); int u = 0;
-    NSByteCountFormatterUnits allowed = _allowedUnits;
-    if (!allowed || allowed == NSByteCountFormatterUseDefault) allowed = NSByteCountFormatterUseAll;
-    if (!(allowed & NSByteCountFormatterUseBytes) || v >= base) { while (v >= base && u < 6) { v /= base; u++; } }
-    if (u == 0 && !(allowed & NSByteCountFormatterUseBytes)) u = 1, v /= base;
-    NSString *num = u == 0 ? [NSString stringWithFormat:@"%lld", n < 0 ? -n : n] : [NSString stringWithFormat:v < 10 ? @"%.1f" : @"%.0f", v];
-    if (n < 0) num = [@"-" stringByAppendingString:num];
-    NSString *unit = u == 0 ? ((n == 1 || n == -1) ? @"byte" : @"bytes") : units[u];
-    if (!_includesUnit) return num;
+    static NSString *const units[] = {@"bytes", @"KB", @"MB", @"GB", @"TB", @"PB", @"EB", @"ZB", @"YB"};
+    BOOL binary = _countStyle == NSByteCountFormatterCountStyleMemory || _countStyle == NSByteCountFormatterCountStyleBinary;
+    uint64_t base = binary ? 1024 : 1000;
+    // Obtain the magnitude of LLONG_MIN without signed overflow.
+    uint64_t magnitude = n < 0 ? (uint64_t)(-(n + 1)) + 1 : (uint64_t)n;
+    NSByteCountFormatterUnits allowed = _allowedUnits == NSByteCountFormatterUseDefault
+        ? NSByteCountFormatterUseAll : (_allowedUnits & NSByteCountFormatterUseAll);
+    if (!_includesCount && !_includesUnit) return @"";
+    // The highest allowed unit reaching one is preferred; if none reaches one,
+    // display a fraction of the smallest allowed unit. YB covers the high group.
+    int u = -1;
+    uint64_t whole = magnitude;
+    for (int i = 0; i < 9; i++, whole /= base) {
+        NSByteCountFormatterUnits flag = i == 8 ? NSByteCountFormatterUseYBOrHigher : (1U << i);
+        if ((allowed & flag) && (u < 0 || whole != 0)) u = i;
+    }
+    if (u < 0) return @"";
+    BOOL naturalZero = magnitude == 0 && _allowsNonnumericFormatting && _includesCount && _includesUnit;
+    // Preserve Scion's existing default English style while honoring explicit restrictions.
+    if (naturalZero && allowed == NSByteCountFormatterUseAll) u = 1;
+    NSString *unit = u == 0 && magnitude == 1 ? @"byte" : units[u];
     if (!_includesCount) return unit;
+    NSString *bytes = [NSString stringWithFormat:@"%llu", (unsigned long long)magnitude];
+    if (n < 0) bytes = [@"-" stringByAppendingString:bytes];
+    NSString *num = bytes;
+    if (naturalZero) num = @"Zero";
+    else if (u != 0) {
+        double v = (double)magnitude;
+        for (int i = 0; i < u; i++) v /= (double)base;
+        int digits = v < 10.0 ? 1 : 0;  // existing ordinary Scion style
+        // Explicit larger units may require tiny nonzero fractions. Keep enough
+        // decimal places to avoid displaying a nonzero count as zero.
+        if (v > 0.0 && v < 0.1) {
+            double scaled = v;
+            while (scaled < 1.0 && digits < 27) { scaled *= 10.0; digits++; }
+        }
+        NSString *pattern = [NSString stringWithFormat:@"%%.%df", digits];
+        num = [NSString stringWithFormat:pattern, v];
+        if (n < 0) num = [@"-" stringByAppendingString:num];
+    }
+    if (!_includesUnit) return num;
     NSString *r = [NSString stringWithFormat:@"%@ %@", num, unit];
-    if (_includesActualByteCount && u) r = [r stringByAppendingFormat:@" (%lld bytes)", n];
+    if (_includesActualByteCount && u != 0 && !naturalZero)
+        r = [r stringByAppendingFormat:@" (%@ %@)", bytes, magnitude == 1 ? @"byte" : @"bytes"];
     return r;
 }
 - (NSString *)stringForObjectValue:(id)o { return [o respondsToSelector:@selector(longLongValue)] ? [self stringFromByteCount:[o longLongValue]] : nil; }

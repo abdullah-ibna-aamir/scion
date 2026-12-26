@@ -681,6 +681,7 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification, NSViewB
 - (nullable NSMenuItem *)itemAtIndex:(NSInteger)n; - (nullable NSMenuItem *)itemWithTitle:(NSString *)t; - (nullable NSMenuItem *)itemWithTag:(NSInteger)t;
 - (NSInteger)indexOfItem:(NSMenuItem *)i; - (NSInteger)indexOfItemWithTitle:(NSString *)t; - (NSInteger)indexOfItemWithTag:(NSInteger)t;
 - (NSInteger)indexOfItemWithSubmenu:(NSMenu *)m; - (NSInteger)indexOfItemWithTarget:(nullable id)t andAction:(nullable SEL)a;
+- (NSInteger)indexOfItemWithRepresentedObject:(nullable id)object;
 - (void)setSubmenu:(NSMenu *)m forItem:(NSMenuItem *)i;
 - (void)itemChanged:(NSMenuItem *)i;
 - (void)update;
@@ -1767,6 +1768,8 @@ enum { NSNoCellMask = 0, NSContentsCellMask = 1, NSPushInCellMask = 2, NSChangeG
 - (void)selectItem:(NSMenuItem *)i; - (void)selectItemAtIndex:(NSInteger)i; - (void)selectItemWithTitle:(NSString *)t; - (BOOL)selectItemWithTag:(NSInteger)t;
 - (nullable NSMenuItem *)itemAtIndex:(NSInteger)i; - (nullable NSMenuItem *)itemWithTitle:(NSString *)t; - (NSString *)itemTitleAtIndex:(NSInteger)i;
 - (NSInteger)indexOfItemWithTitle:(NSString *)t; - (NSInteger)indexOfItemWithTag:(NSInteger)t; - (NSInteger)indexOfItem:(NSMenuItem *)i;
+- (NSInteger)indexOfItemWithRepresentedObject:(nullable id)object;
+- (NSInteger)indexOfItemWithTarget:(nullable id)t andAction:(nullable SEL)a;
 - (void)synchronizeTitleAndSelectedItem;
 @end
 @interface NSColorWell : NSControl

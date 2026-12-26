@@ -532,7 +532,7 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
     [self enumerateAttributesInRange:r options:0 usingBlock:^(NSDictionary *a, NSRange q, BOOL *stop) { [m _mwInsertRun:a length:q.length at:m->_nr]; }];
     return m;
 }
-- (void)enumerateAttributesInRange:(NSRange)r options:(NSUInteger)o usingBlock:(void (^)(NSDictionary *, NSRange, BOOL *))b {
+- (void)enumerateAttributesInRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(NSDictionary *, NSRange, BOOL *))b {
     [self _mwSync];
     NSUInteger n = 0, p = 0;
     NSRange *rs = malloc((_nr ? _nr : 1) * sizeof *rs); NSDictionary **as = malloc((_nr ? _nr : 1) * sizeof *as);
@@ -541,21 +541,34 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
         if (q.length) { rs[n] = q; as[n] = [[_r[k].a retain] autorelease]; n++; }
     }
     BOOL stop = NO;
-    for (NSUInteger i = 0; i < n && !stop; i++) { NSUInteger j = (o & 2 /* Reverse */) ? n - 1 - i : i; b(as[j], rs[j], &stop); }
+    for (NSUInteger i = 0; i < n && !stop; i++) { NSUInteger j = (o & NSAttributedStringEnumerationReverse) ? n - 1 - i : i; b(as[j], rs[j], &stop); }
     free(rs); free(as);
 }
-- (void)enumerateAttribute:(NSString *)name inRange:(NSRange)r options:(NSUInteger)o usingBlock:(void (^)(id, NSRange, BOOL *))b {
+- (void)enumerateAttribute:(NSString *)name inRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(id, NSRange, BOOL *))b {
+    NSUInteger n = [self length];
+    if (r.location > n || r.length > n - r.location) {
+        [NSException raise:NSRangeException format:@"range out of bounds"];
+        return;
+    }
     NSMutableArray *vals = [NSMutableArray array]; NSMutableArray *ranges = [NSMutableArray array];
+    // A private marker keeps actual NSNull attribute values distinct from absent attributes.
+    id absent = [[[NSObject alloc] init] autorelease];
     for (NSUInteger i = r.location; i < NSMaxRange(r);) {
-        NSRange e; id v = [self attribute:name atIndex:i longestEffectiveRange:&e inRange:r];
-        [vals addObject:v ? v : [NSNull null]]; [ranges addObject:[NSValue valueWithRange:e]];
+        NSRange e; id v;
+        if (o & NSAttributedStringEnumerationLongestEffectiveRangeNotRequired) {
+            v = [[self attributesAtIndex:i effectiveRange:&e] objectForKey:name];
+            e = NSIntersectionRange(e, r);
+        } else {
+            v = [self attribute:name atIndex:i longestEffectiveRange:&e inRange:r];
+        }
+        [vals addObject:v ? v : absent]; [ranges addObject:[NSValue valueWithRange:e]];
         i = NSMaxRange(e);
     }
     BOOL stop = NO;
     for (NSUInteger i = 0; i < [vals count] && !stop; i++) {
-        NSUInteger j = (o & 2) ? [vals count] - 1 - i : i;
+        NSUInteger j = (o & NSAttributedStringEnumerationReverse) ? [vals count] - 1 - i : i;
         id v = vals[j];
-        b(v == [NSNull null] ? nil : v, [ranges[j] rangeValue], &stop);
+        b(v == absent ? nil : v, [ranges[j] rangeValue], &stop);
     }
 }
 - (BOOL)containsAttachmentsInRange:(NSRange)r { __block BOOL has = NO; [self enumerateAttribute:@"NSAttachment" inRange:r options:0 usingBlock:^(id v, NSRange q, BOOL *s) { if (v) *s = has = YES; }]; return has; }
@@ -602,11 +615,27 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
     [self _mwCoalesce];
 }
 - (void)replaceCharactersInRange:(NSRange)r withAttributedString:(NSAttributedString *)s {
-    if (NSMaxRange(r) > [_s length]) [NSException raise:NSRangeException format:@"range out of bounds"];
-    [self _mwDelete:r];
-    NSUInteger k = [self _mwSplitAt:r.location];
-    __block NSUInteger at = k;
-    [s enumerateAttributesInRange:NSMakeRange(0, [s length]) options:0 usingBlock:^(NSDictionary *a, NSRange q, BOOL *stop) { [self _mwInsertRun:a length:q.length at:at++]; }];
+    NSUInteger n = [_s length];
+    if (r.location > n || r.length > n - r.location) {
+        [NSException raise:NSRangeException format:@"range out of bounds"];
+        return;
+    }
+    // Capture a self-aliased source before changing the receiver's runs.
+    if (s == self) s = [[[NSAttributedString alloc] initWithAttributedString:s] autorelease];
+    // Establish both boundaries while the old characters still match their runs.
+    NSUInteger a = [self _mwSplitAt:r.location];
+    NSUInteger b = [self _mwSplitAt:NSMaxRange(r)];
+    if (b > a) {
+        for (NSUInteger j = a; j < b; j++) [_r[j].a release];
+        memmove(_r + a, _r + b, (_nr - b) * sizeof *_r);
+        _nr -= b - a;
+    }
+    // Physically erase old runs, insert the new attributed runs, then change
+    // the backing string once. No _mwSync while the two lengths differ.
+    __block NSUInteger at = a;
+    [s enumerateAttributesInRange:NSMakeRange(0,[s length]) options:0 usingBlock:^(NSDictionary *attrs, NSRange q, BOOL *stop) {
+        [self _mwInsertRun:attrs length:q.length at:at++];
+    }];
     [_s replaceCharactersInRange:r withString:s.string];
     [self _mwCoalesce];
 }

@@ -1515,6 +1515,8 @@ SET_OBJ(TrackFillColor, _trackFillColor, NSColor *)
 - (NSInteger)indexOfItemWithTitle:(NSString *)t { return [_menu indexOfItemWithTitle:t]; }
 - (NSInteger)indexOfItemWithTag:(NSInteger)t { return [_menu indexOfItemWithTag:t]; }
 - (NSInteger)indexOfItem:(NSMenuItem *)i { return [_menu indexOfItem:i]; }
+- (NSInteger)indexOfItemWithRepresentedObject:(id)object { return _menu ? [_menu indexOfItemWithRepresentedObject:object] : -1; }
+- (NSInteger)indexOfItemWithTarget:(id)t andAction:(SEL)a { return _menu ? [_menu indexOfItemWithTarget:t andAction:a] : -1; }
 - (void)synchronizeTitleAndSelectedItem { }
 - (void)setNextState { }
 - (NSSize)intrinsicContentSize { CGFloat w = text_size(self.title, cfont(self)).width; for (NSMenuItem *i in _menu.itemArray) w = fmax(w, text_size(i.title, cfont(self)).width); return NSMakeSize(ceil(w) + 40, 21); }

@@ -585,7 +585,33 @@ ACC(quarter, setQuarter, 10) ACC(weekOfMonth, setWeekOfMonth, 11) ACC(weekOfYear
 - (NSString *)stringForObjectValue:(id)o { return [o description]; }
 - (BOOL)getObjectValue:(id *)obj forString:(NSString *)s errorDescription:(NSString **)e { if (obj) *obj = s; return YES; }
 @end
-static NSString *format_date(NSString *fmt, NSDate *date, NSTimeZone *tz, NSCalendar *cal) {
+// Use the same ordinary formatting and standalone label tables for writing
+// and reading. Existing width >= 4 handling uses the full names (narrow names
+// and the full CLDR repertoire are not implemented here).
+static NSArray *date_month_labels(id symbols, unichar c, NSUInteger width) {
+    return c == 'L' ? (width >= 4 ? [symbols standaloneMonthSymbols] : [symbols shortStandaloneMonthSymbols])
+                    : (width >= 4 ? [symbols monthSymbols] : [symbols shortMonthSymbols]);
+}
+static NSArray *date_weekday_labels(id symbols, unichar c, NSUInteger width) {
+    return c == 'c' ? (width >= 4 ? [symbols standaloneWeekdaySymbols] : [symbols shortStandaloneWeekdaySymbols])
+                    : (width >= 4 ? [symbols weekdaySymbols] : [symbols shortWeekdaySymbols]);
+}
+static NSUInteger consume_date_label(NSArray *labels, const unichar *chars, NSUInteger length, NSUInteger *position) {
+    if (*position > length) return NSNotFound;
+    NSUInteger best = NSNotFound, longest = 0; BOOL ambiguous = NO;
+    for (NSUInteger j = 0; j < labels.count; j++) {
+        NSString *label = labels[j]; NSUInteger k = [label length];
+        if (!k || k > length - *position) continue;
+        NSString *candidate = [NSString stringWithCharacters:chars + *position length:k];
+        if ([candidate caseInsensitiveCompare:label] != NSOrderedSame) continue;
+        if (k > longest) { longest = k; best = j; ambiguous = NO; }
+        else if (k == longest) ambiguous = YES;
+    }
+    if (best == NSNotFound || ambiguous) return NSNotFound;
+    *position += longest; return best;
+}
+static NSString *format_date(NSString *fmt, NSDate *date, NSTimeZone *tz, NSCalendar *cal, NSDateFormatter *formatter) {
+    id symbols = formatter ? (id)formatter : (id)cal;
     mw_fields f = fields_of(cal, date, tz); NSMutableString *out = [NSMutableString string];
     NSUInteger n; unichar *u = mw_chars(fmt, &n);
     for (NSUInteger i = 0; i < n;) {
@@ -602,16 +628,14 @@ static NSString *format_date(NSString *fmt, NSDate *date, NSTimeZone *tz, NSCale
         case 'y': case 'u': if (k == 2) [out appendFormat:@"%02ld", f.year % 100]; else [out appendFormat:@"%0*ld", (int)k, f.year]; break;
         case 'Y': [out appendFormat:@"%0*ld", (int)(k == 2 ? 2 : k), k == 2 ? f.yearForWeekOfYear % 100 : f.yearForWeekOfYear]; break;
         case 'M': case 'L':
-            if (k >= 4) [out appendString:[cal monthSymbols][(NSUInteger)f.month - 1]];
-            else if (k == 3) [out appendString:[cal shortMonthSymbols][(NSUInteger)f.month - 1]];
+            if (k >= 3) [out appendString:date_month_labels(symbols, c, k)[(NSUInteger)f.month - 1]];
             else [out appendFormat:@"%0*ld", (int)k, f.month]; break;
         case 'd': [out appendFormat:@"%0*ld", (int)k, f.day]; break;
         case 'D': [out appendFormat:@"%0*ld", (int)k, days_from_civil(f.year, f.month, f.day) - days_from_civil(f.year, 1, 1) + 1]; break;
         case 'E': case 'e': case 'c':
-            if (k >= 4) [out appendString:[cal weekdaySymbols][(NSUInteger)f.weekday - 1]];
-            else if (k == 3 || c == 'E') [out appendString:[cal shortWeekdaySymbols][(NSUInteger)f.weekday - 1]];
+            if (k >= 3 || c == 'E') [out appendString:date_weekday_labels(symbols, c, k)[(NSUInteger)f.weekday - 1]];
             else [out appendFormat:@"%ld", f.weekday]; break;
-        case 'a': [out appendString:f.hour < 12 ? @"AM" : @"PM"]; break;
+        case 'a': [out appendString:f.hour < 12 ? [symbols AMSymbol] : [symbols PMSymbol]]; break;
         case 'H': [out appendFormat:@"%0*ld", (int)k, f.hour]; break;
         case 'k': [out appendFormat:@"%0*ld", (int)k, f.hour ? f.hour : 24]; break;
         case 'h': [out appendFormat:@"%0*ld", (int)k, f.hour % 12 ? f.hour % 12 : 12]; break;
@@ -639,7 +663,8 @@ static NSString *format_date(NSString *fmt, NSDate *date, NSTimeZone *tz, NSCale
     free(u);
     return out;
 }
-static NSDate *parse_date(NSString *fmt, NSString *str, NSTimeZone *tz, NSCalendar *cal) {
+static NSDate *parse_date(NSString *fmt, NSString *str, NSTimeZone *tz, NSCalendar *cal, NSDateFormatter *formatter) {
+    id symbols = formatter ? (id)formatter : (id)cal;
     NSUInteger n, m; unichar *u = mw_chars(fmt, &n), *s = mw_chars(str, &m); NSUInteger p = 0;
     long y = 2000, mo = 1, d = 1, h = 0, mi = 0, sec = 0, ns = 0; BOOL pm = NO, ampm = NO, haveOff = NO; long off = 0; BOOL ok = YES;
     for (NSUInteger i = 0; i < n && ok;) {
@@ -653,10 +678,10 @@ static NSDate *parse_date(NSString *fmt, NSString *str, NSTimeZone *tz, NSCalend
         switch (c) {
         case 'y': case 'u': case 'Y': NUM(k == 2 ? 2 : 9); y = k == 2 && digits == 2 ? 2000 + v : v; break;
         case 'M': case 'L':
-            if (k >= 3) { NSArray *names = k >= 4 ? [cal monthSymbols] : [cal shortMonthSymbols]; BOOL found = NO;
-                for (NSUInteger j = 0; j < 12 && !found; j++) { NSString *nm = names[j]; NSUInteger l = [nm length];
-                    if (p + l <= m && [[NSString stringWithCharacters:s + p length:l] caseInsensitiveCompare:nm] == NSOrderedSame) { mo = (long)j + 1; p += l; found = YES; } }
-                if (!found) ok = NO; }
+            if (k >= 3) {
+                NSUInteger index = consume_date_label(date_month_labels(symbols, c, k), s, m, &p);
+                if (index == NSNotFound) ok = NO; else mo = (long)index + 1;
+            }
             else { NUM(2); mo = v; } break;
         case 'd': NUM(2); d = v; break;
         case 'H': case 'k': NUM(2); h = v; break;
@@ -664,8 +689,18 @@ static NSDate *parse_date(NSString *fmt, NSString *str, NSTimeZone *tz, NSCalend
         case 'm': NUM(2); mi = v; break;
         case 's': NUM(2); sec = v; break;
         case 'S': NUM(9); ns = v; while (digits < 9) { ns *= 10; digits++; } break;
-        case 'a': if (p + 2 <= m) { pm = s[p] == 'P' || s[p] == 'p'; p += 2; ampm = YES; } else ok = NO; break;
-        case 'E': case 'e': case 'c': while (p < m && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z'))) p++; break;
+        case 'a': {
+            NSUInteger period = consume_date_label(@[[symbols AMSymbol], [symbols PMSymbol]], s, m, &p);
+            if (period == NSNotFound) ok = NO; else { pm = period == 1; ampm = YES; }
+            break;
+        }
+        case 'E': case 'e': case 'c':
+            // Consume the label, but preserve the existing calendar arithmetic
+            // boundary: weekday is not used to construct a week-based date.
+            if (k >= 3 || c == 'E') {
+                if (consume_date_label(date_weekday_labels(symbols, c, k), s, m, &p) == NSNotFound) ok = NO;
+            } else { NUM(2); if (v < 1 || v > 7) ok = NO; }
+            break;
         case 'Z': case 'X': case 'x': case 'z': case 'O': {
             if (p < m && s[p] == 'Z') { p++; haveOff = YES; off = 0; break; }
             if (p + 3 <= m && (s[p] == 'G' || s[p] == 'U')) p += 3; /* GMT / UTC */
@@ -689,17 +724,60 @@ static NSDate *parse_date(NSString *fmt, NSString *str, NSTimeZone *tz, NSCalend
     if (haveOff) return date_of(1, y, mo, d, h, mi, sec, ns, [NSTimeZone timeZoneForSecondsFromGMT:off]);
     return date_of(1, y, mo, d, h, mi, sec, ns, tz);
 }
-@implementation NSDateFormatter { NSString *_fmt; NSDateFormatterStyle _ds, _ts; NSLocale *_loc; NSTimeZone *_tz; NSCalendar *_cal; NSDate *_two, *_def; BOOL _lenient, _rel, _gen; }
-/* the calendar's names (ponytail: English for every locale, like the styles below) */
+@implementation NSDateFormatter { NSString *_fmt; NSDateFormatterStyle _ds, _ts; NSLocale *_loc; NSTimeZone *_tz; NSCalendar *_cal; NSDate *_two, *_def; BOOL _lenient, _rel, _gen; NSMutableDictionary *_symbolOverrides; }
+// These are caller-supplied formatter symbols, separate from the existing
+// calendar locale defaults; mutable inputs are copied into immutable values.
+- (void)_mwStoreDateSymbol:(id)value key:(NSString *)key {
+    if (!value) { [_symbolOverrides removeObjectForKey:key]; return; }
+    if (!_symbolOverrides) _symbolOverrides = [[NSMutableDictionary alloc] init];
+    id copy = [value copy]; [_symbolOverrides setObject:copy forKey:key]; [copy release];
+}
+- (void)_mwStoreDateLabels:(NSArray *)values key:(NSString *)key expectedCount:(NSUInteger)count {
+    if (!values) { [self _mwStoreDateSymbol:nil key:key]; return; }
+    if (![values isKindOfClass:[NSArray class]] || values.count != count) {
+        [NSException raise:NSInvalidArgumentException format:@"Incorrect symbol array size for %@", key]; return;
+    }
+    NSMutableArray *labels = [NSMutableArray arrayWithCapacity:count];
+    for (id value in values) {
+        if (![value isKindOfClass:[NSString class]] || ![value length]) {
+            [NSException raise:NSInvalidArgumentException format:@"Expected a nonempty string in %@", key]; return;
+        }
+        [labels addObject:[[value copy] autorelease]];
+    }
+    [self _mwStoreDateSymbol:labels key:key];
+}
+- (void)_mwStoreDayPeriod:(NSString *)value key:(NSString *)key {
+    if (value && (![value isKindOfClass:[NSString class]] || !value.length)) {
+        [NSException raise:NSInvalidArgumentException format:@"Expected a nonempty string for %@",key]; return;
+    }
+    [self _mwStoreDateSymbol:value key:key];
+}
+#define DATE_LABELS(getter, setter, number) \
+- (NSArray *)getter { return [_symbolOverrides objectForKey:@#getter] ?: [[self calendar] getter]; } \
+- (void)setter:(NSArray *)values { [self _mwStoreDateLabels:values key:@#getter expectedCount:number]; }
+DATE_LABELS(monthSymbols,setMonthSymbols,12) DATE_LABELS(shortMonthSymbols,setShortMonthSymbols,12)
+DATE_LABELS(standaloneMonthSymbols,setStandaloneMonthSymbols,12) DATE_LABELS(shortStandaloneMonthSymbols,setShortStandaloneMonthSymbols,12)
+DATE_LABELS(weekdaySymbols,setWeekdaySymbols,7) DATE_LABELS(shortWeekdaySymbols,setShortWeekdaySymbols,7)
+DATE_LABELS(standaloneWeekdaySymbols,setStandaloneWeekdaySymbols,7) DATE_LABELS(shortStandaloneWeekdaySymbols,setShortStandaloneWeekdaySymbols,7)
+#undef DATE_LABELS
+// Unrelated pre-existing narrow/era/quarter defaults; no new behavior claimed.
 #define SYM(n) - (NSArray *)n { return [(_cal ?: [NSCalendar currentCalendar]) n]; } - (void)set##n:(NSArray *)a { }
-SYM(monthSymbols) SYM(shortMonthSymbols) SYM(veryShortMonthSymbols) SYM(standaloneMonthSymbols) SYM(shortStandaloneMonthSymbols)
-SYM(veryShortStandaloneMonthSymbols) SYM(weekdaySymbols) SYM(shortWeekdaySymbols) SYM(veryShortWeekdaySymbols) SYM(standaloneWeekdaySymbols)
-SYM(shortStandaloneWeekdaySymbols) SYM(veryShortStandaloneWeekdaySymbols) SYM(eraSymbols) SYM(longEraSymbols) SYM(quarterSymbols) SYM(shortQuarterSymbols)
+SYM(veryShortMonthSymbols) SYM(veryShortStandaloneMonthSymbols) SYM(veryShortWeekdaySymbols) SYM(veryShortStandaloneWeekdaySymbols)
+SYM(eraSymbols) SYM(longEraSymbols) SYM(quarterSymbols) SYM(shortQuarterSymbols)
 #undef SYM
-- (NSString *)AMSymbol { return @"AM"; } - (NSString *)PMSymbol { return @"PM"; }
+- (NSString *)AMSymbol { return [_symbolOverrides objectForKey:@"AMSymbol"] ?: [[self calendar] AMSymbol]; }
+- (NSString *)PMSymbol { return [_symbolOverrides objectForKey:@"PMSymbol"] ?: [[self calendar] PMSymbol]; }
+- (void)setAMSymbol:(NSString *)s { [self _mwStoreDayPeriod:s key:@"AMSymbol"]; }
+- (void)setPMSymbol:(NSString *)s { [self _mwStoreDayPeriod:s key:@"PMSymbol"]; }
 - (NSInteger)formattingContext { return 0; } - (void)setFormattingContext:(NSInteger)c { }
-- (void)dealloc { [_fmt release]; [_loc release]; [_tz release]; [_cal release]; [_two release]; [_def release]; [super dealloc]; }
-- (id)copyWithZone:(NSZone *)z { NSDateFormatter *f = [[NSDateFormatter alloc] init]; [f setDateFormat:_fmt]; [f setLocale:_loc]; [f setTimeZone:_tz]; f->_ds = _ds; f->_ts = _ts; return f; }
+- (void)dealloc { [_fmt release]; [_loc release]; [_tz release]; [_cal release]; [_two release]; [_def release]; [_symbolOverrides release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)z {
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    [f setDateFormat:_fmt]; [f setLocale:_loc]; [f setTimeZone:_tz]; [f setCalendar:_cal];
+    f->_ds = _ds; f->_ts = _ts; f->_two = [_two copy]; f->_def = [_def copy];
+    f->_lenient = _lenient; f->_rel = _rel; f->_gen = _gen;
+    f->_symbolOverrides = [_symbolOverrides mutableCopy]; return f;
+}
 static NSString *style_format(NSDateFormatterStyle ds, NSDateFormatterStyle ts) {
     static NSString *const d[] = {@"", @"M/d/yy", @"MMM d, y", @"MMMM d, y", @"EEEE, MMMM d, y"};
     static NSString *const t[] = {@"", @"h:mm a", @"h:mm:ss a", @"h:mm:ss a z", @"h:mm:ss a zzzz"};
@@ -719,8 +797,8 @@ static NSString *style_format(NSDateFormatterStyle ds, NSDateFormatterStyle ts) 
 - (BOOL)doesRelativeDateFormatting { return _rel; } - (void)setDoesRelativeDateFormatting:(BOOL)b { _rel = b; }
 - (NSDate *)twoDigitStartDate { return _two; } - (void)setTwoDigitStartDate:(NSDate *)d { [_two release]; _two = [d copy]; }
 - (NSDate *)defaultDate { return _def; } - (void)setDefaultDate:(NSDate *)d { [_def release]; _def = [d copy]; }
-- (NSString *)stringFromDate:(NSDate *)d { return d ? format_date([self dateFormat], d, [self timeZone], [self calendar]) : nil; }
-- (NSDate *)dateFromString:(NSString *)s { return s ? parse_date([self dateFormat], s, [self timeZone], [self calendar]) : nil; }
+- (NSString *)stringFromDate:(NSDate *)d { return d ? format_date([self dateFormat], d, [self timeZone], [self calendar], self) : nil; }
+- (NSDate *)dateFromString:(NSString *)s { return s ? parse_date([self dateFormat], s, [self timeZone], [self calendar], self) : nil; }
 - (NSString *)stringForObjectValue:(id)o { return [o isKindOfClass:[NSDate class]] ? [self stringFromDate:o] : nil; }
 - (BOOL)getObjectValue:(id *)obj forString:(NSString *)s errorDescription:(NSString **)e {   /* nothing typed: no value */
     id v = [s length] ? [self dateFromString:s] : nil;
@@ -784,11 +862,11 @@ static NSString *iso_pattern(NSISO8601DateFormatOptions o) {
 - (NSString *)stringFromDate:(NSDate *)d { return [NSISO8601DateFormatter stringFromDate:d timeZone:_tz formatOptions:_opt]; }
 - (NSDate *)dateFromString:(NSString *)s {
     NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierISO8601];
-    return parse_date(iso_pattern(_opt), s, _tz, cal);
+    return parse_date(iso_pattern(_opt), s, _tz, cal, nil);
 }
 - (NSString *)stringForObjectValue:(id)o { return [o isKindOfClass:[NSDate class]] ? [self stringFromDate:o] : nil; }
 + (NSString *)stringFromDate:(NSDate *)d timeZone:(NSTimeZone *)tz formatOptions:(NSISO8601DateFormatOptions)o {
     NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierISO8601];
-    return format_date(iso_pattern(o), d, tz, cal);
+    return format_date(iso_pattern(o), d, tz, cal, nil);
 }
 @end

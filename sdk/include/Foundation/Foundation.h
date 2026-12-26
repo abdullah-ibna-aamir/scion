@@ -354,6 +354,10 @@ NS_SWIFT_BRIDGE(Swift.Set)
 @interface NSNull : NSObject <NSCopying> + (NSNull *)null; @end
 /* NSAttributedString: ponytail: one set of attributes for the whole string (what labels and drawing code use) */
 typedef NSString *NSAttributedStringKey NS_TYPED_EXTENSIBLE_ENUM NS_SWIFT_NAME(NSAttributedString.Key);
+typedef NS_OPTIONS(NSUInteger, NSAttributedStringEnumerationOptions) {
+    NSAttributedStringEnumerationReverse = (1UL << 1),
+    NSAttributedStringEnumerationLongestEffectiveRangeNotRequired = (1UL << 20)
+};
 @interface NSAttributedString : NSObject <NSCopying, NSMutableCopying>
 - (instancetype)initWithString:(NSString *)s;
 - (instancetype)initWithString:(NSString *)s attributes:(nullable NSDictionary<NSAttributedStringKey, id> *)a;
@@ -363,8 +367,8 @@ typedef NSString *NSAttributedStringKey NS_TYPED_EXTENSIBLE_ENUM NS_SWIFT_NAME(N
 - (NSDictionary<NSAttributedStringKey, id> *)attributesAtIndex:(NSUInteger)i effectiveRange:(nullable NSRangePointer)r;
 - (nullable id)attribute:(NSAttributedStringKey)name atIndex:(NSUInteger)i effectiveRange:(nullable NSRangePointer)r;
 - (NSAttributedString *)attributedSubstringFromRange:(NSRange)r;
-- (void)enumerateAttributesInRange:(NSRange)r options:(NSUInteger)o usingBlock:(void (^)(NSDictionary<NSAttributedStringKey, id> *a, NSRange r, BOOL *stop))b;
-- (void)enumerateAttribute:(NSAttributedStringKey)name inRange:(NSRange)r options:(NSUInteger)o usingBlock:(void (^)(id _Nullable v, NSRange r, BOOL *stop))b;
+- (void)enumerateAttributesInRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(NSDictionary<NSAttributedStringKey, id> *a, NSRange r, BOOL *stop))b;
+- (void)enumerateAttribute:(NSAttributedStringKey)name inRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(id _Nullable v, NSRange r, BOOL *stop))b;
 - (NSDictionary<NSAttributedStringKey, id> *)attributesAtIndex:(NSUInteger)i longestEffectiveRange:(nullable NSRangePointer)r inRange:(NSRange)in;
 - (nullable id)attribute:(NSAttributedStringKey)name atIndex:(NSUInteger)i longestEffectiveRange:(nullable NSRangePointer)r inRange:(NSRange)in;
 - (BOOL)isEqualToAttributedString:(NSAttributedString *)o;
@@ -1416,6 +1420,9 @@ NS_SWIFT_NAME(DateFormatter)
 @property (null_resettable, copy) NSLocale *locale; @property (null_resettable, copy) NSTimeZone *timeZone; @property (null_resettable, copy) NSCalendar *calendar;
 @property BOOL generatesCalendarDates, lenient, doesRelativeDateFormatting;
 @property (nullable, copy) NSDate *twoDigitStartDate, *defaultDate;
+@property (null_resettable, copy) NSArray<NSString *> *monthSymbols, *shortMonthSymbols, *standaloneMonthSymbols, *shortStandaloneMonthSymbols;
+@property (null_resettable, copy) NSArray<NSString *> *weekdaySymbols, *shortWeekdaySymbols, *standaloneWeekdaySymbols, *shortStandaloneWeekdaySymbols;
+@property (null_resettable, copy) NSString *AMSymbol, *PMSymbol;
 - (NSString *)stringFromDate:(NSDate *)date;
 - (nullable NSDate *)dateFromString:(NSString *)string;
 + (NSString *)localizedStringFromDate:(NSDate *)date dateStyle:(NSDateFormatterStyle)dstyle timeStyle:(NSDateFormatterStyle)tstyle;

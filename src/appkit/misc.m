@@ -416,7 +416,57 @@ static NSColorPanel *color_panel;
 + (void)setFontManagerFactory:(Class)c {} + (void)setFontPanelFactory:(Class)c {}
 - (NSArray *)availableFonts { return @[@"Helvetica", @"Helvetica-Bold", @"Menlo-Regular", @"Menlo-Bold", @"Courier", @"Times-Roman", @"Monaco"]; }
 - (NSArray *)availableFontFamilies { return @[@"Helvetica", @"Menlo", @"Courier", @"Times", @"Monaco"]; }
-- (NSArray *)availableMembersOfFontFamily:(NSString *)f { return @[@[f, @"Regular", @5, @0]]; }
+- (NSArray *)availableMembersOfFontFamily:(NSString *)f {
+    if (![f length]) return @[];
+    CTFontCollectionRef collection = CTFontCollectionCreateFromAvailableFonts(NULL);
+    if (!collection) return @[];
+    CFArrayRef matches = CTFontCollectionCreateMatchingFontDescriptorsForFamily(collection, (CFStringRef)f, NULL);
+    CFRelease(collection);
+    if (!matches) return @[];
+    NSMutableArray *members = [NSMutableArray array], *seen = [NSMutableArray array];
+    /* CoreText enumerates existing advertised and registered guest face names
+     * via availableFonts, not this method. Never invent members of a family. */
+    for (id descriptor in (NSArray *)matches) {
+        NSString *name = [(NSString *)CTFontDescriptorCopyAttribute((CTFontDescriptorRef)descriptor, kCTFontNameAttribute) autorelease];
+        NSString *style = [(NSString *)CTFontDescriptorCopyAttribute((CTFontDescriptorRef)descriptor, kCTFontStyleNameAttribute) autorelease];
+        if (![name isKindOfClass:[NSString class]] || !name.length || ![style isKindOfClass:[NSString class]] || !style.length || [seen containsObject:name]) continue;
+        CTFontRef font = CTFontCreateWithName((CFStringRef)name, 12, NULL);
+        if (!font) continue;
+        CFStringRef actual = CTFontCopyPostScriptName(font);
+        BOOL same = actual && [(NSString *)actual isEqualToString:name];
+        if (actual) CFRelease(actual);
+        if (!same) { CFRelease(font); continue; }
+        /* Existing logical guest trait metadata, not a physical font survey.
+         * AppKit integer weight is approximate (5 regular, 9+ bold). */
+        CTFontSymbolicTraits t = CTFontGetSymbolicTraits(font);
+        NSFontTraitMask mask = 0;
+        if (t & kCTFontTraitItalic) mask |= NSItalicFontMask;
+        if (t & kCTFontTraitBold) mask |= NSBoldFontMask;
+        if (t & kCTFontTraitExpanded) mask |= NSExpandedFontMask;
+        if (t & kCTFontTraitCondensed) mask |= NSCondensedFontMask;
+        if (t & kCTFontTraitMonoSpace) mask |= NSFixedPitchFontMask;
+        NSInteger weight = [self weightOfFont:(NSFont *)font];
+        if ((mask & NSBoldFontMask) && weight < 9) weight = 9;
+        CFRelease(font);
+        [seen addObject:name];
+        NSArray *entry = @[name, style, @(weight), @(mask)];
+        NSInteger width = (mask & NSCondensedFontMask) ? -1 : (mask & NSExpandedFontMask) ? 1 : 0;
+        BOOL italic = (mask & NSItalicFontMask) != 0;
+        NSUInteger index = 0;
+        for (NSArray *previous in members) {
+            NSInteger pw = [previous[2] integerValue];
+            NSFontTraitMask pm = [previous[3] unsignedIntegerValue];
+            NSInteger pwidth = (pm & NSCondensedFontMask) ? -1 : (pm & NSExpandedFontMask) ? 1 : 0;
+            BOOL pitalic = (pm & NSItalicFontMask) != 0;
+            BOOL before = width != pwidth ? width < pwidth : weight != pw ? weight < pw : italic != pitalic ? !italic : [name compare:previous[0]] == NSOrderedAscending;
+            if (before) break;
+            index++;
+        }
+        [members insertObject:entry atIndex:index];
+    }
+    CFRelease(matches);
+    return [NSArray arrayWithArray:members];
+}
 - (NSArray *)availableFontNamesWithTraits:(NSFontTraitMask)t { return (t & NSFixedPitchFontMask) ? @[@"Menlo-Regular", @"Courier", @"Monaco"] : [self availableFonts]; }
 - (NSFont *)convertFont:(NSFont *)f { return f; }
 - (NSFont *)convertFont:(NSFont *)f toSize:(CGFloat)s { return [NSFont fontWithName:f.fontName size:s] ?: f; }

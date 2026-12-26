@@ -63,6 +63,42 @@ static void range_check(NSUInteger i, NSUInteger n, const char *what) {
 - (NSUInteger)indexOfObject:(id)o { NSUInteger n = N; for (NSUInteger i = 0; i < n; i++) { id e = AT(i); if (e == o || [e isEqual:o]) return i; } return NSNotFound; }
 - (NSUInteger)indexOfObjectIdenticalTo:(id)o { NSUInteger n = N; for (NSUInteger i = 0; i < n; i++) if (AT(i) == o) return i; return NSNotFound; }
 - (BOOL)containsObject:(id)o { return [self indexOfObject:o] != NSNotFound; }
+- (id)firstObjectCommonWithArray:(NSArray *)otherArray {
+    NSUInteger n = [self count], m = [otherArray count];
+    for (NSUInteger i = 0; i < n; ++i) {
+        id candidate = [self objectAtIndex:i];
+        for (NSUInteger j = 0; j < m; ++j) {
+            id other = [otherArray objectAtIndex:j];
+            // Return the receiver's actual object in receiver ordering.
+            if (candidate == other || [candidate isEqual:other]) return candidate;
+        }
+    }
+    return nil;
+}
+- (NSArray *)objectsAtIndexes:(NSIndexSet *)indexes {
+    if (!indexes)
+        mw_raise("NSRangeException", "objectsAtIndexes: nil index set");
+    NSUInteger selected = [indexes count], n = [self count];
+    if (selected && [indexes lastIndex] >= n)
+        mw_raise("NSRangeException", "objectsAtIndexes: index outside array bounds");
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:selected];
+    for (NSUInteger i = [indexes firstIndex]; i != NSNotFound;
+         i = [indexes indexGreaterThanIndex:i])
+        [result addObject:[self objectAtIndex:i]];
+    return [NSArray arrayWithArray:result];
+}
+- (NSUInteger)indexOfObject:(id)anObject inRange:(NSRange)range {
+    NSUInteger n = [self count];
+    if (range.location > n || range.length > n - range.location)
+        mw_raise("NSRangeException", "indexOfObject:inRange: range out of bounds");
+    NSUInteger end = range.location + range.length;
+    for (NSUInteger i = range.location; i < end; ++i) {
+        id element = [self objectAtIndex:i];
+        // The public contract compares by messaging the search object.
+        if (anObject == element || [anObject isEqual:element]) return i;
+    }
+    return NSNotFound;
+}
 - (NSArray *)arrayByAddingObject:(id)o { NSMutableArray *m = [[self mutableCopy] autorelease]; [m addObject:o]; return [NSArray arrayWithArray:m]; }
 - (NSArray *)arrayByAddingObjectsFromArray:(NSArray *)a { NSMutableArray *m = [[self mutableCopy] autorelease]; [m addObjectsFromArray:a]; return [NSArray arrayWithArray:m]; }
 - (NSString *)componentsJoinedByString:(NSString *)sep {
@@ -245,6 +281,16 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
     return [[self allKeys] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) { return c([self objectForKey:a], [self objectForKey:b]); }];
 }
 - (NSArray *)allKeysForObject:(id)o { NSMutableArray *a = [NSMutableArray array]; for (id k in self) if ([[self objectForKey:k] isEqual:o]) [a addObject:k]; return a; }
+- (NSArray *)objectsForKeys:(NSArray *)keys notFoundMarker:(id)marker {
+    NSUInteger n = [keys count];
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; ++i) {
+        id value = [self objectForKey:[keys objectAtIndex:i]];
+        // NSNull is a real value; only absent values use the marker.
+        [result addObject:value ?: marker];
+    }
+    return [NSArray arrayWithArray:result];
+}
 - (NSEnumerator *)keyEnumerator { NSArray *k = [self allKeys]; id *v = malloc(([k count] + 1) * sizeof(id)); [k getObjects:v range:NSMakeRange(0, [k count])]; id e = [[[__NSKeyEnumerator alloc] initWithOwner:k items:v count:[k count]] autorelease]; free(v); return e; }
 - (NSEnumerator *)objectEnumerator { return [[self allValues] objectEnumerator]; }
 - (void)enumerateKeysAndObjectsUsingBlock:(void (^)(id, id, BOOL *))b {
@@ -320,9 +366,23 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
     for (id o = first; o; o = va_arg(ap, id)) [a addObject:o];
     va_end(ap); return [self setWithArray:a];
 }
++ (instancetype)setWithObjects:(const id [])objects count:(NSUInteger)count {
+    return [[[self alloc] initWithObjects:objects count:count] autorelease];
+}
 + (instancetype)setWithSet:(NSSet *)s { return [self setWithArray:[s allObjects]]; }
 - (instancetype)init { return self; }
 - (instancetype)initWithArray:(NSArray *)a { for (id o in a) hput(&_t, [o retain], [o retain]); return self; }
+- (instancetype)initWithSet:(NSSet *)set copyItems:(BOOL)copyItems {
+    NSArray *members = [set allObjects];
+    if (!copyItems) return [self initWithArray:members];
+    NSMutableArray *copies = [NSMutableArray arrayWithCapacity:[members count]];
+    for (NSUInteger i = 0, n = [members count]; i < n; ++i) {
+        // Copy each existing unique member once using its own NSCopying behavior.
+        id object = [members objectAtIndex:i];
+        [copies addObject:[[object copyWithZone:0] autorelease]];
+    }
+    return [self initWithArray:copies];
+}
 - (void)dealloc { hfree(&_t); [super dealloc]; }
 - (NSUInteger)count { return _t.n; }
 - (id)member:(id)o { return hget(&_t, o); }

@@ -197,7 +197,20 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 - (NSInteger)indexOfItemWithTitle:(NSString *)t { return [self indexOfItem:[self itemWithTitle:t]]; }
 - (NSInteger)indexOfItemWithTag:(NSInteger)t { return [self indexOfItem:[self itemWithTag:t]]; }
 - (NSInteger)indexOfItemWithSubmenu:(NSMenu *)m { for (NSMenuItem *i in _items) if (i.submenu == m) return [self indexOfItem:i]; return -1; }
-- (NSInteger)indexOfItemWithTarget:(id)t andAction:(SEL)a { for (NSMenuItem *i in _items) if (i.target == t && i.action == a) return [self indexOfItem:i]; return -1; }
+- (NSInteger)indexOfItemWithTarget:(id)t andAction:(SEL)a {
+    NSInteger n = 0;
+    for (NSMenuItem *i in _items) { if (i.target == t && (!a || i.action == a)) return n; ++n; }
+    return -1;
+}
+- (NSInteger)indexOfItemWithRepresentedObject:(id)object {
+    NSInteger n = 0;
+    for (NSMenuItem *i in _items) {
+        id value = i.representedObject;
+        if (value == object || [value isEqual:object]) return n;
+        ++n;
+    }
+    return -1;
+}
 - (void)setSubmenu:(NSMenu *)m forItem:(NSMenuItem *)i { i.submenu = m; }
 - (void)itemChanged:(NSMenuItem *)i { [self _mwChanged]; }
 - (void)cancelTracking { }
