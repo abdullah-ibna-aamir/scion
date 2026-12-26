@@ -3,6 +3,7 @@
  * (character sets, sets, errors, booleans, strings). Calendars, locales, time zones and date formatters are in
  * calendar.m, URLs in url.m. Written from Apple's public documentation. ponytail: decimals are computed as doubles. */
 #include "internal.h"
+#include "charsetbitmap.h"
 int pipe(int[2]);
 __attribute__((visibility("hidden"))) NSString *pct_encode(NSString *s, NSCharacterSet *allowed), *pct_decode(NSString *s);   /* url.m */
 
@@ -223,7 +224,7 @@ CFCharacterSetRef CFCharacterSetGetPredefined(CFCharacterSetPredefinedSet w) {
 CFMutableCharacterSetRef CFCharacterSetCreateMutable(CFAllocatorRef a) { return (CFMutableCharacterSetRef)[[NSMutableCharacterSet alloc] init]; }
 CFMutableCharacterSetRef CFCharacterSetCreateMutableCopy(CFAllocatorRef a, CFCharacterSetRef s) { return (CFMutableCharacterSetRef)[(NSCharacterSet *)s mutableCopy]; }
 CFCharacterSetRef CFCharacterSetCreateWithCharactersInRange(CFAllocatorRef a, CFRange r) {
-    NSMutableCharacterSet *s = [[NSMutableCharacterSet alloc] init]; [s addCharactersInRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)]; return (CFCharacterSetRef)s;
+    return (CFCharacterSetRef)[[NSCharacterSet characterSetWithRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)] retain];
 }
 CFCharacterSetRef CFCharacterSetCreateWithCharactersInString(CFAllocatorRef a, CFStringRef str) {
     return (CFCharacterSetRef)[[NSCharacterSet characterSetWithCharactersInString:(NSString *)str] retain];
@@ -234,7 +235,7 @@ CFCharacterSetRef CFCharacterSetCreateWithBitmapRepresentation(CFAllocatorRef a,
 CFCharacterSetRef CFCharacterSetCreateInvertedSet(CFAllocatorRef a, CFCharacterSetRef s) { return (CFCharacterSetRef)[[(NSCharacterSet *)s invertedSet] retain]; }
 CFDataRef CFCharacterSetCreateBitmapRepresentation(CFAllocatorRef a, CFCharacterSetRef s) { return (CFDataRef)[[(NSCharacterSet *)s bitmapRepresentation] retain]; }
 Boolean CFCharacterSetIsSupersetOfSet(CFCharacterSetRef s, CFCharacterSetRef o) { return [(NSCharacterSet *)s isSupersetOfSet:(NSCharacterSet *)o]; }
-Boolean CFCharacterSetHasMemberInPlane(CFCharacterSetRef s, CFIndex p) { return [(NSCharacterSet *)s hasMemberInPlane:(uint8_t)p]; }
+Boolean CFCharacterSetHasMemberInPlane(CFCharacterSetRef s, CFIndex p) { return p>=0 && p<MW_CP_PLANES && [(NSCharacterSet *)s hasMemberInPlane:(uint8_t)p]; }
 Boolean CFCharacterSetIsLongCharacterMember(CFCharacterSetRef s, UTF32Char c) { return [(NSCharacterSet *)s longCharacterIsMember:c]; }
 void CFCharacterSetAddCharactersInRange(CFMutableCharacterSetRef s, CFRange r) { [(NSMutableCharacterSet *)s addCharactersInRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)]; }
 void CFCharacterSetRemoveCharactersInRange(CFMutableCharacterSetRef s, CFRange r) { [(NSMutableCharacterSet *)s removeCharactersInRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)]; }
@@ -271,23 +272,35 @@ static NSCharacterSet *range_set(unichar a, unichar b) { NSMutableCharacterSet *
 + (NSCharacterSet *)capitalizedLetterCharacterSet { return [NSCharacterSet uppercaseLetterCharacterSet]; }
 + (NSCharacterSet *)symbolCharacterSet { return [NSCharacterSet characterSetWithCharactersInString:@"$+<=>^`|~¢£¤¥¦¨©¬®¯°±´¸×÷"]; }
 + (NSCharacterSet *)nonBaseCharacterSet { return range_set(0x300, 0x36f); }
-+ (NSCharacterSet *)characterSetWithRange:(NSRange)r { NSMutableCharacterSet *s = [[NSMutableCharacterSet alloc] init]; [s addCharactersInRange:r]; return [s autorelease]; }
++ (NSCharacterSet *)characterSetWithRange:(NSRange)r {
+    return [[[NSMutableCharacterSet characterSetWithRange:r] copy] autorelease];
+}
 + (NSCharacterSet *)characterSetWithBitmapRepresentation:(NSData *)d {
-    NSMutableCharacterSet *s = [[NSMutableCharacterSet alloc] init];
-    const uint8_t *b = [d bytes]; NSUInteger n = [d length] < 8192 ? [d length] : 8192;
-    for (NSUInteger i = 0; i < n * 8; i++) if (b[i >> 3] & (1 << (i & 7))) [s addCharactersInRange:NSMakeRange(i, 1)];
-    return [s autorelease];
+    return [[[NSMutableCharacterSet characterSetWithBitmapRepresentation:d] copy] autorelease];
 }
 + (NSCharacterSet *)characterSetWithContentsOfFile:(NSString *)f { NSData *d = [NSData dataWithContentsOfFile:f]; return d ? [self characterSetWithBitmapRepresentation:d] : nil; }
 - (instancetype)initWithCoder:(NSCoder *)c { [self release]; return nil; }
-- (BOOL)longCharacterIsMember:(uint32_t)c { return c <= 0xffff ? [self characterIsMember:(unichar)c] : [self characterIsMember:0xfffd] && ![self characterIsMember:'a'] ; }
 - (NSData *)bitmapRepresentation {
-    NSMutableData *d = [NSMutableData dataWithLength:8192]; uint8_t *b = [d mutableBytes];
-    for (NSUInteger i = 0; i < 65536; i++) if ([self characterIsMember:(unichar)i]) b[i >> 3] |= (uint8_t)(1 << (i & 7));
-    return d;
+    /* Explicit bitmap sets have their own fast path. Legacy predefined
+     * classifiers supply BMP membership and uniform supplementary planes. */
+    MWCPSet bits={0};
+    for(unsigned i=0;i<65536;i++)if([self characterIsMember:(unichar)i])mw_cp_range(&bits,i,1,1);
+    BOOL predefined=[self isMemberOfClass:[NSCharacterSet class]];
+    for(unsigned p=1;p<MW_CP_PLANES;p++)if([self hasMemberInPlane:p]){
+        if(predefined)mw_cp_range(&bits,p<<16,65536,1);
+        else for(unsigned i=p<<16;i<(p+1)<<16;i++)
+            if([self longCharacterIsMember:i])mw_cp_range(&bits,i,1,1);
+    }
+    NSData *d=mw_cp_data(&bits);mw_cp_free(&bits);return d;
 }
-- (BOOL)isSupersetOfSet:(NSCharacterSet *)o { for (NSUInteger i = 0; i < 65536; i++) if ([o characterIsMember:(unichar)i] && ![self characterIsMember:(unichar)i]) return NO; return YES; }
-- (BOOL)hasMemberInPlane:(uint8_t)p { if (p) return NO; for (NSUInteger i = 0; i < 65536; i++) if ([self characterIsMember:(unichar)i]) return YES; return NO; }
+- (BOOL)isSupersetOfSet:(NSCharacterSet *)other {
+    if(self==other)return YES;
+    MWCPSet a={0},b={0};mw_cp_import(&a,[self bitmapRepresentation]);mw_cp_import(&b,[other bitmapRepresentation]);
+    BOOL yes=YES;
+    for(unsigned p=0;p<MW_CP_PLANES && yes;p++)if(b.bits[p])
+        for(unsigned i=0;i<MW_CP_BYTES;i++)if(b.bits[p][i] & ~mw_cp_byte(&a,p,i)){yes=NO;break;}
+    mw_cp_free(&a);mw_cp_free(&b);return yes;
+}
 @end
 
 /* ======================================================================= NSDecimal (ponytail: through double) */
@@ -903,7 +916,9 @@ NSArray *NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory d, NSSearchPa
     NSMutableArray *a = [NSMutableArray array];
     for (NSString *n in names) {
         if ((o & NSDirectoryEnumerationSkipsHiddenFiles) && [n hasPrefix:@"."]) continue;
-        [a addObject:[u URLByAppendingPathComponent:n]];
+        if (o & NSDirectoryEnumerationProducesRelativePathURLs)
+            [a addObject:[NSURL fileURLWithPath:n relativeToURL:[NSURL fileURLWithPath:[u path] isDirectory:YES]]];
+        else [a addObject:[u URLByAppendingPathComponent:n]];
     }
     return a;
 }

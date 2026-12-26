@@ -1963,40 +1963,72 @@ static BOOL p_eval(_MWPredNode *n, id obj, NSDictionary *vars) {
 @end
 
 /* ======================================================================= odds and ends apps call */
-@implementation NSDirectoryEnumerator { NSString *_root; NSMutableArray *_stack; NSString *_current; NSUInteger _level; NSArray *_keys; BOOL _urls, _skipHidden, _noDescend; }
-- (instancetype)_mwInitWithPath:(NSString *)p urls:(BOOL)u keys:(NSArray *)k options:(NSUInteger)o {
+@implementation NSDirectoryEnumerator {
+    NSString *_root; NSMutableArray *_stack; NSString *_current; NSUInteger _level; NSArray *_keys;
+    BOOL _urls, _skipHidden, _noDescend, _relativeURLs, _rootPending, _skipCurrent, _currentDirectory;
+    BOOL (^_errorHandler)(NSURL *, NSError *);
+}
+- (instancetype)_mwInitWithPath:(NSString *)p urls:(BOOL)u keys:(NSArray *)k options:(NSUInteger)o
+                   errorHandler:(BOOL (^)(NSURL *, NSError *))h {
     _root = [p copy]; _urls = u; _keys = [k copy];
-    _skipHidden = (o & 4) != 0; _noDescend = (o & 1) != 0;   /* NSDirectoryEnumerationSkipsSubdirectoryDescendants / SkipsHiddenFiles */
-    NSArray *c = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:p error:NULL] sortedArrayUsingSelector:@selector(compare:)];
+    _skipHidden = (o & NSDirectoryEnumerationSkipsHiddenFiles) != 0;
+    _noDescend = (o & NSDirectoryEnumerationSkipsSubdirectoryDescendants) != 0;
+    _relativeURLs = (o & NSDirectoryEnumerationProducesRelativePathURLs) != 0;
+    _errorHandler = h ? _Block_copy(h) : nil;
+    _rootPending = YES;
     _stack = [[NSMutableArray alloc] init];
-    if (c) [_stack addObject:[NSMutableArray arrayWithArray:c]];
     return self;
 }
-- (void)dealloc { [_root release]; [_stack release]; [_current release]; [_keys release]; [super dealloc]; }
+- (void)dealloc {
+    if (_errorHandler) _Block_release(_errorHandler);
+    [_root release]; [_stack release]; [_current release]; [_keys release]; [super dealloc];
+}
+- (NSArray *)_mwChildrenAtPath:(NSString *)p {
+    NSError *error = nil;
+    NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:p error:&error];
+    if (!names && error && _errorHandler &&
+        !_errorHandler([NSURL fileURLWithPath:p isDirectory:YES], error))
+        [_stack removeAllObjects]; // caller asked to stop, including siblings
+    return [names sortedArrayUsingSelector:@selector(compare:)];
+}
 - (id)nextObject {
-    /* descend into the directory returned last time, unless skipped */
-    if (_current && !_noDescend) {
-        NSString *full = [_root stringByAppendingPathComponent:_current]; BOOL dir = NO;
-        NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:full error:NULL];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:full isDirectory:&dir] && dir && ![a[NSFileType] isEqual:NSFileTypeSymbolicLink]) {
-            NSArray *c = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:full error:NULL] sortedArrayUsingSelector:@selector(compare:)];
-            NSMutableArray *pref = [NSMutableArray array];
-            for (NSString *n in c) [pref addObject:[_current stringByAppendingPathComponent:n]];
-            if ([pref count]) [_stack addObject:pref];
-        }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (_rootPending) {
+        _rootPending = NO;
+        BOOL dir = NO;
+        // An ordinary file as the root is an empty enumeration.
+        if ([fm fileExistsAtPath:_root isDirectory:&dir] && !dir) return nil;
+        NSArray *names = [self _mwChildrenAtPath:_root];
+        if ([names count]) [_stack addObject:[NSMutableArray arrayWithArray:names]];
     }
-    [_current release]; _current = nil;
+    /* Descend into the directory returned last time unless explicitly skipped.
+       Remember its type at delivery: if it disappears between calls, the
+       attempted listing reports the error through the caller's block. */
+    if (_currentDirectory && !_skipCurrent && !_noDescend) {
+        NSString *full = [_root stringByAppendingPathComponent:_current];
+        NSArray *c = [self _mwChildrenAtPath:full];
+        NSMutableArray *pref = [NSMutableArray array];
+        for (NSString *n in c) [pref addObject:[_current stringByAppendingPathComponent:n]];
+        if ([pref count]) [_stack addObject:pref];
+    }
+    [_current release]; _current = nil; _currentDirectory = NO; _skipCurrent = NO;
     while ([_stack count]) {
         NSMutableArray *top = [_stack lastObject];
         if (![top count]) { [_stack removeLastObject]; continue; }
         NSString *n = [[top[0] retain] autorelease]; [top removeObjectAtIndex:0];
         if (_skipHidden && [[n lastPathComponent] hasPrefix:@"."]) continue;
         _current = [n copy]; _level = [_stack count];
-        return _urls ? (id)[NSURL fileURLWithPath:[_root stringByAppendingPathComponent:n]] : n;
+        NSString *full = [_root stringByAppendingPathComponent:n];
+        NSDictionary *a = [fm attributesOfItemAtPath:full error:NULL];
+        _currentDirectory = [a[NSFileType] isEqual:NSFileTypeDirectory];
+        if (!_urls) return n;
+        if (_relativeURLs)
+            return [NSURL fileURLWithPath:n isDirectory:_currentDirectory relativeToURL:[NSURL fileURLWithPath:_root isDirectory:YES]];
+        return [NSURL fileURLWithPath:full isDirectory:_currentDirectory];
     }
     return nil;
 }
-- (void)skipDescendants { [_current release]; _current = nil; }
+- (void)skipDescendants { _skipCurrent = YES; }
 - (void)skipDescendents { [self skipDescendants]; }
 - (NSUInteger)level { return _level; }
 - (NSDictionary *)fileAttributes { return _current ? [[NSFileManager defaultManager] attributesOfItemAtPath:[_root stringByAppendingPathComponent:_current] error:NULL] : nil; }
@@ -2004,9 +2036,9 @@ static BOOL p_eval(_MWPredNode *n, id obj, NSDictionary *vars) {
 - (BOOL)isEnumeratingDirectoryPostOrder { return NO; }
 @end
 @implementation NSFileManager (MWEnumerators)
-- (NSDirectoryEnumerator *)enumeratorAtPath:(NSString *)p { BOOL d; if (![self fileExistsAtPath:p isDirectory:&d] || !d) return nil; return [[[NSDirectoryEnumerator alloc] _mwInitWithPath:p urls:NO keys:nil options:0] autorelease]; }
+- (NSDirectoryEnumerator *)enumeratorAtPath:(NSString *)p { BOOL d; if (![self fileExistsAtPath:p isDirectory:&d] || !d) return nil; return [[[NSDirectoryEnumerator alloc] _mwInitWithPath:p urls:NO keys:nil options:0 errorHandler:nil] autorelease]; }
 - (NSDirectoryEnumerator *)enumeratorAtURL:(NSURL *)u includingPropertiesForKeys:(NSArray *)k options:(NSDirectoryEnumerationOptions)o errorHandler:(BOOL (^)(NSURL *, NSError *))h {
-    return [[[NSDirectoryEnumerator alloc] _mwInitWithPath:[u path] urls:YES keys:k options:o] autorelease];
+    return [[[NSDirectoryEnumerator alloc] _mwInitWithPath:[u path] urls:YES keys:k options:o errorHandler:h] autorelease];
 }
 - (NSArray *)subpathsAtPath:(NSString *)p { NSMutableArray *a = [NSMutableArray array]; for (NSString *s in [self enumeratorAtPath:p]) [a addObject:s]; return a; }
 @end

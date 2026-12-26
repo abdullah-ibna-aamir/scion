@@ -177,6 +177,7 @@ function Invoke-GuestTest {
 }
 
 function New-OrdinaryGuiFixtures {
+    New-Guest font_character_planes "$PSScriptRoot\font-character-planes.m" -Kind AppKit -ManualMemoryManagement
     New-Guest coretext_scalar_boundaries "$PSScriptRoot\coretext-scalar-boundaries.m" -Kind AppKit -ManualMemoryManagement
     New-Guest coretext_unicode_scale "$PSScriptRoot\coretext-unicode-scale.m" -Kind AppKit -ManualMemoryManagement
     New-Guest local_accessibility "$PSScriptRoot\local-accessibility.m" -Kind AppKit
@@ -197,6 +198,7 @@ function New-OrdinaryGuiFixtures {
 }
 
 function Invoke-OrdinaryGuiFixtures {
+    Invoke-GuestTest font_character_planes 'PASS font-character-planes: cmap, drawn glyphs, sparse Unicode sets and bitmap round trip' 37
     Invoke-GuestTest coretext_scalar_boundaries 'PASS coretext-scalar-boundaries: attributed pairs, kerned bitmap, start/middle/end clipping' 37
     Invoke-GuestTest coretext_unicode_scale 'PASS coretext-unicode-scale:.*2x bitmap ink=[1-9][0-9]*/[1-9][0-9]*' 37
     Invoke-GuestTest local_accessibility 'LOCAL ACCESSIBILITY OK'
@@ -210,7 +212,7 @@ function Invoke-OrdinaryGuiFixtures {
     Invoke-GuestTest dialog_filter_mapping 'DIALOG FILTER RESULT checks=20 failures=0'
     $editorInput = Join-Path $run 'editor-fixture-input.txt'
     $editorOutput = Join-Path $run 'editor-fixture-output.txt'
-    $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with cafÃƒÆ’Ã‚Â© and text"}) -join "`n") + "`n"
+    $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with cafÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â© and text"}) -join "`n") + "`n"
     [IO.File]::WriteAllText($editorInput,$editorOriginal,[Text.UTF8Encoding]::new($false))
     Invoke-GuestTest appkit_editor 'APPKIT EDITOR OK:.*paints=[1-9][0-9]*' 37 -Parameters @($editorInput,$editorOutput)
     if ($cases[$cases.Count-1].status -eq 'PASS') {
@@ -231,10 +233,12 @@ function Invoke-OrdinaryGuiFixtures {
 }
 
 if ($OrdinaryGuiOnly) {
+    New-Guest foundation_workspace "$PSScriptRoot\foundation-workspace.m"
     New-Guest framework_watch_lookup "$PSScriptRoot\framework-watch-lookup.c" -Extra @('-needed_library', "$lib\Foundation.dylib")
     New-Guest editor_file_watch "$PSScriptRoot\editor-file-watch.c"
     New-OrdinaryGuiFixtures
-    Invoke-GuestTest framework_watch_lookup 'PUBLIC FRAMEWORK LOOKUPS: 18/18'
+    Invoke-GuestTest foundation_workspace 'FOUNDATION WORKSPACE OK:'
+    Invoke-GuestTest framework_watch_lookup '(?s)PUBLIC FRAMEWORK LOOKUPS: 18/18.*FRAMEWORK SCOPE: 4/4'
     Invoke-GuestTest editor_file_watch 'EDITOR FILE WATCH OK:'
     Invoke-OrdinaryGuiFixtures
     $cases | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $run 'results.json') -Encoding utf8
@@ -302,6 +306,7 @@ New-Guest tlv "$repo\tests\c\dylib\main.c" -Extra '-rpath','@executable_path',"$
 New-Guest runtime "$repo\tests\objc\runtime.m" -Kind ObjC
 New-Guest construct "$PSScriptRoot\construct.mm" -Kind ObjCXX
 New-Guest appleevents "$PSScriptRoot\appleevents.m"
+New-Guest foundation_workspace "$PSScriptRoot\foundation-workspace.m"
 New-Guest proc_exit "$PSScriptRoot\proc_exit.c"
 New-Guest pipes "$PSScriptRoot\pipes.c"
 New-Guest process_limits "$PSScriptRoot\process-limits.c" -Extra @('-U','_task_name_for_pid','-U','_posix_spawnattr_set_csm_np','-U','_task_policy_get','-U','_task_policy_set')
@@ -367,6 +372,7 @@ Invoke-GuestTest tlv 'dylib @rpath OK' 42
 Invoke-GuestTest runtime 'all OK'
 Invoke-GuestTest construct 'CONSTRUCT OK:'
 Invoke-GuestTest appleevents 'APPLE EVENTS OK'
+Invoke-GuestTest foundation_workspace 'FOUNDATION WORKSPACE OK:'
 Invoke-GuestTest proc_exit 'PROC EXIT OK:'
 Invoke-GuestTest pipes 'PIPES OK:'
 Invoke-GuestTest process_limits 'LIMITS OK:'

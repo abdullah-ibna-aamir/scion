@@ -101,17 +101,30 @@ CFArrayRef mw_bfont_tables(NSFont *f) {
     uint32_t tags[256];for(unsigned i=0;i<n;i++)tags[i]=u32(face->data+12+16*i);
     return _mwCFArrayCreateRawTags(tags,n);
 }
-CFCharacterSetRef mw_bfont_charset(NSFont *f) {
-    const struct Face *face=select_face(f);NSMutableCharacterSet *set=[[NSMutableCharacterSet alloc] init];
-    if(!face)return (CFCharacterSetRef)set;
-    /* The selected pinned Latin/Greek/Cyrillic fonts contain BMP characters.
-       Only claim glyphs actually present; collect contiguous ranges. */
-    unsigned start=0; BOOL in=NO;
-    for(unsigned cp=0;cp<=0x10000;cp++) {
-        BOOL has=cp<0x10000 && !(cp>=0xd800&&cp<=0xdfff) && stbtt_FindGlyphIndex(&face->info,(int)cp)!=0;
-        if(has&&!in){start=cp;in=YES;}else if(!has&&in){[set addCharactersInRange:NSMakeRange(start,cp-start)];in=NO;}
+/* Enumerate the selected Unicode cmap's candidate ranges, using the same
+ * glyph lookup as CTFontGetGlyphsForCharacters to filter holes and glyph 0.
+ * This is for the three immutable bundled faces, not arbitrary input fonts. */
+#include "fonts/cmap_ranges.h"
+typedef struct { NSMutableCharacterSet *set; const struct Face *face; } MWFontCoverage;
+static void add_cmap_span(void *ctx,unsigned lo,unsigned hi) {
+    MWFontCoverage *coverage=ctx;
+    unsigned first=0;BOOL in=NO;
+    for(unsigned cp=lo;cp<=hi;cp++){
+        BOOL has=!(cp>=0xd800 && cp<=0xdfff) && stbtt_FindGlyphIndex(&coverage->face->info,(int)cp)!=0;
+        if(has && !in){first=cp;in=YES;}
+        else if(!has && in){[coverage->set addCharactersInRange:NSMakeRange(first,cp-first)];in=NO;}
     }
-    return (CFCharacterSetRef)set;
+    if(in)[coverage->set addCharactersInRange:NSMakeRange(first,hi+1-first)];
+}
+CFCharacterSetRef mw_bfont_charset(NSFont *f) {
+    const struct Face *face=select_face(f);
+    NSMutableCharacterSet *set=[[NSMutableCharacterSet alloc] init];
+    if(face && face->info.index_map>=0 && (size_t)face->info.index_map<face->size){
+        MWFontCoverage coverage={set,face};
+        mw_cmap_ranges(face->data+face->info.index_map,face->size-(size_t)face->info.index_map,
+                       add_cmap_span,&coverage);
+    }
+    NSCharacterSet *snapshot=[set copy];[set release];return (CFCharacterSetRef)snapshot;
 }
 CGPathRef mw_bfont_path(NSFont *f,CGGlyph g,const CGAffineTransform *transform) {
     const struct Face *face=select_face(f);if(!valid(face,g))return NULL;

@@ -380,9 +380,12 @@ static BOOL fail(NSError **e, NSString *p) { if (e) *e = mw_posix_error(errno, p
     DIR *d = opendir([p fileSystemRepresentation]);
     if (!d) { fail(e, p); return nil; }
     NSMutableArray *a = [NSMutableArray array]; struct ddirent ent, *r;
-    while (!readdir_r(d, &ent, &r) && r)
+    int readError;
+    while (!(readError = readdir_r(d, &ent, &r)) && r)
         if (strcmp(ent.name, ".") && strcmp(ent.name, "..")) [a addObject:[NSString stringWithUTF8String:ent.name]];
-    closedir(d);
+    int closeResult = closedir(d);
+    if (readError) { if (e) *e = mw_posix_error(readError, p); return nil; }
+    if (closeResult) { fail(e, p); return nil; }
     return a;
 }
 - (BOOL)removeItemAtPath:(NSString *)p error:(NSError **)e {
@@ -414,7 +417,9 @@ static BOOL fail(NSError **e, NSString *p) { if (e) *e = mw_posix_error(errno, p
     if (stat([p fileSystemRepresentation], &st)) { fail(e, p); return nil; }
     return [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithLongLong:st.size], NSFileSize,
             (st.mode & S_IFMT) == S_IFDIR ? NSFileTypeDirectory : NSFileTypeRegular, NSFileType,
-            [NSDate dateWithTimeIntervalSince1970:(double)st.mtime + st.mtime_ns / 1e9], NSFileModificationDate, nil];
+            [NSDate dateWithTimeIntervalSince1970:(double)st.mtime + st.mtime_ns / 1e9], NSFileModificationDate,
+            [NSDate dateWithTimeIntervalSince1970:(double)st.btime + st.btime_ns / 1e9], NSFileCreationDate,
+            [NSNumber numberWithUnsignedInt:st.nlink], NSFileReferenceCount, nil];
 }
 - (BOOL)createFileAtPath:(NSString *)p contents:(NSData *)d attributes:(NSDictionary *)a { return [d ? d : [NSData data] writeToFile:p atomically:YES]; }
 - (NSData *)contentsAtPath:(NSString *)p { return [NSData dataWithContentsOfFile:p]; }

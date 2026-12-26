@@ -11,5 +11,14 @@ int main(void){
  const char *cs[]={"FSEventStreamCreate","FSEventStreamInvalidate","FSEventStreamRelease","FSEventStreamScheduleWithRunLoop","FSEventStreamStart","FSEventStreamStop"};
  int f=check("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",cf,12);
  f+=check("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",cs,6);
- printf("PUBLIC FRAMEWORK LOOKUPS: %d/18\n",18-f);return f?1:0;
+ printf("PUBLIC FRAMEWORK LOOKUPS: %d/18\n",18-f);
+ void *csHandle=dlopen("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",RTLD_LAZY|RTLD_LOCAL);
+ void *metal=dlopen("/System/Library/Frameworks/Metal.framework/Versions/A/Metal",RTLD_LAZY|RTLD_LOCAL);
+ int own=metal && dlsym(metal,"MTLCreateSystemDefaultDevice")!=0;
+ int unknown=csHandle && !dlsym(csHandle,"ScionDeliberatelyUnknownPublicTestSymbol");
+ int unrelated=csHandle && !dlsym(csHandle,"MTLCreateSystemDefaultDevice");
+ int reverse=metal && !dlsym(metal,"FSEventStreamStart");
+ printf("FRAMEWORK SCOPE: %d/4\n",own+unknown+unrelated+reverse);
+ if(metal)dlclose(metal);if(csHandle)dlclose(csHandle);
+ return f||!own||!unknown||!unrelated||!reverse?1:0;
 }

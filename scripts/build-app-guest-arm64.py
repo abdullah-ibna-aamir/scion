@@ -44,7 +44,7 @@ def dylib(name,inst,objects,extra):
  run('link-'+name,[ld,'-flavor','darwin','-dylib','-arch','arm64','-platform_version','macos','11.0','11.0','-install_name',inst,'-o',new,*objects,*extra]);shutil.copyfile(new,dest)
  print(name,sha(dest),flush=True)
 for f in (base/'lib').glob('*.dylib'):
- if f.name not in ['AppKit.dylib','libSystem.B.dylib']:shutil.copyfile(f,lib/f.name)
+ if f.name not in ['AppKit.dylib','Foundation.dylib','libSystem.B.dylib']:shutil.copyfile(f,lib/f.name)
 shutil.copyfile(base/'scion.exe',out/'scion.exe')
 items=[]
 for name in ['libsystem','dispatch','libc','libc_ext','stubs']:
@@ -55,6 +55,11 @@ for name in ['libunwind.cpp','UnwindLevel1.c','UnwindLevel1-gcc-ext.c','UnwindRe
  sw+=['-std=c++17','-fno-exceptions','-fno-rtti','-nostdinc++'] if iscpp else ['-std=c11'] if name.endswith('.c') else []
  items.append((name.split('.')[0],cxx if iscpp else cc,uw/'src'/name,sw))
 dylib('libSystem.B','/usr/lib/libSystem.B.dylib',objs(items),[])
+foundation_flags=['-ffreestanding','-isystem',sin,'-fobjc-runtime=macosx-11','-fno-objc-arc','-fobjc-exceptions','-funwind-tables','-fconstant-cfstrings','-fexceptions','-fno-objc-constant-literals','-Wno-objc-method-access']
+foundation_names='NSString collections system regex json runloop extra swift calendar url plist coder cf more kvo eventkit xpc constlit'.split()
+dylib('Foundation','/System/Library/Frameworks/Foundation.framework/Versions/A/Foundation',
+      objs([('foundation-'+n,cc,src/'foundation'/(n+'.m'),foundation_flags) for n in foundation_names]),
+      [lib/'libobjc.A.dylib',lib/'libSystem.B.dylib'])
 items=[];of=['-isysroot',sdk,'-isystem',sin,'-fobjc-runtime=macosx-11','-fno-objc-arc','-fobjc-exceptions','-funwind-tables','-fconstant-cfstrings','-fexceptions','-fno-objc-constant-literals','-Wno-deprecated-declarations','-Wno-objc-method-access']
 for name in 'access session app assets captions cg cgdraw bundledfont coretext document draw iokit kits layout location lzfse menu misc nib notify spelling opengl statusbar table widgets window'.split():items.append(('appkit-'+name,cc,src/'appkit'/(name+'.m'),of))
 items.append(('appkit-opengl-c',cc,src/'opengl.c',['-ffreestanding','-std=c11']))

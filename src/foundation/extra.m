@@ -8,38 +8,69 @@ NSString *const NSLocalizedFailureReasonErrorKey = @"NSLocalizedFailureReason";
 NSString *const NSLocalizedRecoverySuggestionErrorKey = @"NSLocalizedRecoverySuggestion";
 NSString *const NSUnderlyingErrorKey = @"NSUnderlyingError";
 
-/* ================================================================ NSMutableCharacterSet: union of parts, optionally inverted */
-@implementation NSMutableCharacterSet { NSMutableArray *_parts; BOOL _minv; }
-- (instancetype)init { _parts = [[NSMutableArray alloc] init]; return self; }
-- (void)dealloc { [_parts release]; [super dealloc]; }
-- (BOOL)characterIsMember:(unichar)c {
-    for (NSCharacterSet *p in _parts) if ([p characterIsMember:c]) return !_minv;
-    return _minv;
+/* Explicit Unicode sets are sparse per-plane bitmaps; the legacy predefined
+ * character classifiers live in NSString.m. Allow true immutable snapshots. */
+#include "charsetbitmap.h"
+@interface NSCharacterSet (MWPlaneAccess)
+- (const MWCPSet *)_mwPlaneBits;
+@end
+@interface _MWBitmapCharSet : NSCharacterSet { @public MWCPSet bits; }
+@end
+@implementation _MWBitmapCharSet
+- (void)dealloc { mw_cp_free(&bits); [super dealloc]; }
+- (const MWCPSet *)_mwPlaneBits { return &bits; }
+- (BOOL)characterIsMember:(unichar)c { return mw_cp_has(&bits,c); }
+- (BOOL)longCharacterIsMember:(uint32_t)c { return mw_cp_has(&bits,c); }
+- (BOOL)hasMemberInPlane:(uint8_t)p { return mw_cp_plane(&bits,p); }
+- (NSData *)bitmapRepresentation { return mw_cp_data(&bits); }
+- (id)copyWithZone:(NSZone *)z { return [self retain]; }
+- (NSCharacterSet *)invertedSet {
+    _MWBitmapCharSet *r=[[[_MWBitmapCharSet alloc] init] autorelease];
+    mw_cp_copy(&r->bits,&bits);r->bits.inverted=!r->bits.inverted;return r;
 }
-- (void)formUnionWithCharacterSet:(NSCharacterSet *)o {
-    if (_minv) { NSMutableCharacterSet *me = [self copy]; [_parts removeAllObjects]; [_parts addObject:me]; [me release]; _minv = NO; }
-    [_parts addObject:[[o copy] autorelease]];
+@end
+@implementation NSMutableCharacterSet { MWCPSet _bits; }
+- (void)dealloc { mw_cp_free(&_bits); [super dealloc]; }
+- (const MWCPSet *)_mwPlaneBits { return &_bits; }
+- (BOOL)characterIsMember:(unichar)c { return mw_cp_has(&_bits,c); }
+- (BOOL)longCharacterIsMember:(uint32_t)c { return mw_cp_has(&_bits,c); }
+- (BOOL)hasMemberInPlane:(uint8_t)p { return mw_cp_plane(&_bits,p); }
+- (NSData *)bitmapRepresentation { return mw_cp_data(&_bits); }
+- (void)_mwCombine:(NSCharacterSet *)other intersection:(BOOL)intersection {
+    const MWCPSet *fast=[other respondsToSelector:@selector(_mwPlaneBits)] ? [other _mwPlaneBits] : NULL;
+    if(fast){mw_cp_combine(&_bits,fast,intersection);return;}
+    MWCPSet tmp={0}; mw_cp_import(&tmp,[other bitmapRepresentation]);
+    mw_cp_combine(&_bits,&tmp,intersection); mw_cp_free(&tmp);
 }
-- (void)addCharactersInString:(NSString *)s { [self formUnionWithCharacterSet:[NSCharacterSet characterSetWithCharactersInString:s]]; }
-- (void)addCharactersInRange:(NSRange)r {
-    unichar *u = malloc((r.length + 1) * sizeof(unichar));
-    for (NSUInteger i = 0; i < r.length; i++) u[i] = (unichar)(r.location + i);
-    [self addCharactersInString:mw_str_take(u, r.length)];
+- (void)formUnionWithCharacterSet:(NSCharacterSet *)o { [self _mwCombine:o intersection:NO]; }
+- (void)formIntersectionWithCharacterSet:(NSCharacterSet *)o { [self _mwCombine:o intersection:YES]; }
+- (void)addCharactersInRange:(NSRange)r { mw_cp_range(&_bits,r.location,r.length,1); }
+- (void)removeCharactersInRange:(NSRange)r { mw_cp_range(&_bits,r.location,r.length,0); }
+- (void)_mwChangeString:(NSString *)str add:(BOOL)add {
+    NSUInteger n=[str length];
+    for(NSUInteger i=0;i<n;i++)mw_cp_range(&_bits,mw_cp_string_scalar(str,&i,n),1,add);
 }
-- (void)invert { _minv = !_minv; }
-/* removing and intersecting: rebuilt from the membership of the 16-bit range (ponytail: 64K tests per call) */
-- (void)_keep:(BOOL (^)(unichar c))keep {
-    unichar *u = malloc(65536 * sizeof(unichar)); NSUInteger n = 0;
-    for (NSUInteger i = 0; i < 65536; i++) if (keep((unichar)i)) u[n++] = (unichar)i;
-    NSCharacterSet *fresh = [NSCharacterSet characterSetWithCharactersInString:mw_str_take(u, n)];
-    [_parts removeAllObjects]; [_parts addObject:fresh]; _minv = NO;
+- (void)addCharactersInString:(NSString *)s { [self _mwChangeString:s add:YES]; }
+- (void)removeCharactersInString:(NSString *)s { [self _mwChangeString:s add:NO]; }
++ (instancetype)characterSetWithCharactersInString:(NSString *)str {
+    NSMutableCharacterSet *s=[[[self alloc] init] autorelease];[s addCharactersInString:str];return s;
 }
-- (void)removeCharactersInRange:(NSRange)r { NSCharacterSet *old = [[self copy] autorelease]; [self _keep:^BOOL(unichar c) { return [old characterIsMember:c] && !NSLocationInRange(c, r); }]; }
-- (void)removeCharactersInString:(NSString *)str { NSCharacterSet *old = [[self copy] autorelease], *rm = [NSCharacterSet characterSetWithCharactersInString:str]; [self _keep:^BOOL(unichar c) { return [old characterIsMember:c] && ![rm characterIsMember:c]; }]; }
-- (void)formIntersectionWithCharacterSet:(NSCharacterSet *)o { NSCharacterSet *old = [[self copy] autorelease]; [self _keep:^BOOL(unichar c) { return [old characterIsMember:c] && [o characterIsMember:c]; }]; }
-- (NSCharacterSet *)invertedSet { NSMutableCharacterSet *s = [[self copy] autorelease]; [s invert]; return s; }
-- (id)copyWithZone:(NSZone *)z { NSMutableCharacterSet *s = [[NSMutableCharacterSet alloc] init]; [s->_parts addObjectsFromArray:_parts]; s->_minv = _minv; return s; }
-- (id)mutableCopyWithZone:(NSZone *)z { return [self copyWithZone:z]; }
++ (instancetype)characterSetWithRange:(NSRange)r {
+    NSMutableCharacterSet *s=[[[self alloc] init] autorelease];[s addCharactersInRange:r];return s;
+}
++ (instancetype)characterSetWithBitmapRepresentation:(NSData *)d {
+    NSMutableCharacterSet *s=[[[self alloc] init] autorelease];mw_cp_import(&s->_bits,d);return s;
+}
+- (void)invert { _bits.inverted=!_bits.inverted; }
+- (NSCharacterSet *)invertedSet {
+    _MWBitmapCharSet *r=[[self copy] autorelease];r->bits.inverted=!r->bits.inverted;return r;
+}
+- (id)copyWithZone:(NSZone *)z {
+    _MWBitmapCharSet *s=[[_MWBitmapCharSet alloc] init];mw_cp_copy(&s->bits,&_bits);return s;
+}
+- (id)mutableCopyWithZone:(NSZone *)z {
+    NSMutableCharacterSet *s=[[NSMutableCharacterSet alloc] init];mw_cp_copy(&s->_bits,&_bits);return s;
+}
 @end
 @implementation NSCharacterSet (MutableCopy)
 - (id)mutableCopyWithZone:(NSZone *)z { NSMutableCharacterSet *s = [[NSMutableCharacterSet alloc] init]; [s formUnionWithCharacterSet:self]; return s; }

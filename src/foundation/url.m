@@ -223,15 +223,31 @@ static NSString *resolve(NSString *base, NSString *rel) {
 }
 - (instancetype)initFileURLWithPath:(NSString *)p isDirectory:(BOOL)dir relativeToURL:(NSURL *)b {
     if (![p length]) p = @".";
-    if (![p isAbsolutePath]) p = [(b ? [b path] : [[NSFileManager defaultManager] currentDirectoryPath]) stringByAppendingPathComponent:p];
+    BOOL relative = b && [b isFileURL] && ![p isAbsolutePath];
+    if (![p isAbsolutePath] && !relative)
+        p = [(b ? [b path] : [[NSFileManager defaultManager] currentDirectoryPath]) stringByAppendingPathComponent:p];
     if ([p hasSuffix:@"/."]) p = [p substringToIndex:[p length] - 1];
     NSString *e = pct_encode(p, [NSCharacterSet URLPathAllowedCharacterSet]);
     if (dir && ![e hasSuffix:@"/"]) e = [e stringByAppendingString:@"/"];
+    // Explicit relative file URLs keep the base and resolve through the same
+    // URL path rules as URLWithString:relativeToURL:. A file base names a
+    // sibling, rather than a fictitious directory with the file's name.
+    if (relative) {
+        if (has_scheme(e)) e = [@"./" stringByAppendingString:e];
+        return [self initWithString:e relativeToURL:b];
+    }
     return [self initWithString:[@"file://" stringByAppendingString:e]];
 }
 - (instancetype)initFileURLWithPath:(NSString *)p relativeToURL:(NSURL *)b {
     BOOL dir = [p hasSuffix:@"/"];
-    if (!dir) { NSString *full = [p isAbsolutePath] || !b ? p : [[b path] stringByAppendingPathComponent:p]; [[NSFileManager defaultManager] fileExistsAtPath:[full length] ? full : @"." isDirectory:&dir]; }
+    if (!dir) {
+        NSString *full = p;
+        if (![p isAbsolutePath] && b) {
+            full = [b isFileURL] ? [[NSURL fileURLWithPath:p isDirectory:NO relativeToURL:b] path]
+                                : [[b path] stringByAppendingPathComponent:p];
+        }
+        [[NSFileManager defaultManager] fileExistsAtPath:[full length] ? full : @"." isDirectory:&dir];
+    }
     return [self initFileURLWithPath:p isDirectory:dir relativeToURL:b];
 }
 - (instancetype)initFileURLWithPath:(NSString *)p { return [self initFileURLWithPath:p relativeToURL:nil]; }
@@ -352,14 +368,15 @@ static NSError *no_file(NSURL *u) {
     else if ([k isEqualToString:NSURLIsExecutableKey]) *v = [NSNumber numberWithBool:dir];
     else if ([k isEqualToString:NSURLFileSizeKey] || [k isEqualToString:NSURLTotalFileSizeKey] || [k isEqualToString:NSURLFileAllocatedSizeKey]
              || [k isEqualToString:NSURLTotalFileAllocatedSizeKey]) *v = dir ? nil : a[NSFileSize];
-    else if ([k isEqualToString:NSURLContentModificationDateKey] || [k isEqualToString:NSURLCreationDateKey] || [k isEqualToString:NSURLAttributeModificationDateKey]
+    else if ([k isEqualToString:NSURLCreationDateKey]) *v = a[NSFileCreationDate];
+    else if ([k isEqualToString:NSURLContentModificationDateKey] || [k isEqualToString:NSURLAttributeModificationDateKey]
              || [k isEqualToString:NSURLContentAccessDateKey]) *v = a[NSFileModificationDate];
     else if ([k isEqualToString:NSURLNameKey] || [k isEqualToString:NSURLLocalizedNameKey]) *v = [p lastPathComponent];
     else if ([k isEqualToString:NSURLPathKey] || [k isEqualToString:NSURLCanonicalPathKey]) *v = p;
     else if ([k isEqualToString:NSURLParentDirectoryURLKey]) *v = [self URLByDeletingLastPathComponent];
     else if ([k isEqualToString:NSURLFileResourceTypeKey]) *v = dir ? NSURLFileResourceTypeDirectory : NSURLFileResourceTypeRegular;
     else if ([k isEqualToString:NSURLTypeIdentifierKey]) *v = dir ? @"public.folder" : @"public.data";
-    else if ([k isEqualToString:NSURLLinkCountKey]) *v = [NSNumber numberWithInt:1];
+    else if ([k isEqualToString:NSURLLinkCountKey]) *v = a[NSFileReferenceCount];
     return YES;
 }
 - (NSDictionary *)resourceValuesForKeys:(NSArray *)keys error:(NSError **)err {

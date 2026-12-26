@@ -436,7 +436,9 @@ static NSCharacterSet *mkset(int kind) { NSCharacterSet *s = [[NSCharacterSet al
 + (NSCharacterSet *)punctuationCharacterSet { return mkset(7); }
 + (NSCharacterSet *)uppercaseLetterCharacterSet { return mkset(8); }
 + (NSCharacterSet *)lowercaseLetterCharacterSet { return mkset(9); }
-+ (NSCharacterSet *)characterSetWithCharactersInString:(NSString *)s { NSCharacterSet *c = mkset(0); c->_set = mw_chars(s, &c->_n); return c; }
++ (NSCharacterSet *)characterSetWithCharactersInString:(NSString *)s {
+    return [[[NSMutableCharacterSet characterSetWithCharactersInString:s] copy] autorelease];
+}
 - (void)dealloc { free(_set); [super dealloc]; }
 - (BOOL)characterIsMember:(unichar)c {
     BOOL r;
@@ -453,6 +455,19 @@ static NSCharacterSet *mkset(int kind) { NSCharacterSet *s = [[NSCharacterSet al
     default: r = NO; for (NSUInteger i = 0; i < _n; i++) if (_set[i] == c) { r = YES; break; }
     }
     return r != _inv;
+}
+/* Explicit sets override this. The existing predefined classifiers approximate
+ * only the BMP, so their complements (not arbitrary replacement characters)
+ * determine supplementary membership. */
+- (BOOL)longCharacterIsMember:(uint32_t)c {
+    if(c<=0xffff)return [self characterIsMember:(unichar)c];
+    return c<=0x10ffff && _inv;
+}
+- (BOOL)hasMemberInPlane:(uint8_t)p {
+    if(p>16)return NO;
+    if(p)return _inv;
+    for(unsigned i=0;i<65536;i++)if([self characterIsMember:(unichar)i])return YES;
+    return NO;
 }
 - (NSCharacterSet *)invertedSet {
     NSCharacterSet *s = [[NSCharacterSet alloc] init];
