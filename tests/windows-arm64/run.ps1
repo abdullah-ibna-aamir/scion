@@ -59,7 +59,7 @@ Write-Host "Test output in $run"
 
 function New-Guest {
     param([string]$Name, [string]$Source, [string[]]$Extra = @(), [string]$Kind = '',
-          [string]$Destination = $run)
+          [string]$Destination = $run, [switch]$ManualMemoryManagement)
     $flags = @('--no-default-config','-target','arm64-apple-macos11','-isystem',"$repo\sdk\include",'-O2','-fblocks')
     if ($Kind -eq 'Freestanding') {
         $flags += @('-ffreestanding','-fno-stack-protector','-fno-builtin')
@@ -74,7 +74,7 @@ function New-Guest {
                     '-Wno-objc-property-no-attribute','-Wno-protocol')
         if ($Kind -eq 'ObjCXX') {
             $flags += @('-fno-objc-arc','-fno-exceptions','-fno-objc-exceptions')
-        } elseif ($Kind -in 'Freestanding','Supplement') {
+        } elseif ($ManualMemoryManagement -or $Kind -in 'Freestanding','Supplement') {
             $flags += @('-fno-objc-arc','-funwind-tables','-fno-objc-constant-literals')
         } else {
             $flags += '-fobjc-arc'
@@ -244,6 +244,8 @@ if (!$NoGui) {
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
     New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
+    New-Guest bundled_fonts "$PSScriptRoot\bundled-fonts.m" -Kind AppKit -ManualMemoryManagement
+    New-Guest cg_font_state "$PSScriptRoot\cg-font-state.m" -Kind AppKit -ManualMemoryManagement
     New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
     New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
     New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit -Extra @('-U','_LSSetDefaultHandlerForURLScheme','-U','_LSRegisterURL')
@@ -311,6 +313,8 @@ if (!$NoGui) {
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
     Invoke-GuestTest keyboard 'KEYBOARD OK:'
     Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
+    Invoke-GuestTest bundled_fonts 'PASS bundled-fonts:.*raster ink=[1-9][0-9]*' 37
+    Invoke-GuestTest cg_font_state 'PASS CGContext fonts:.*size ink=[1-9][0-9]*/[1-9][0-9]*' 37
     Invoke-GuestTest eventpump 'EVENT PUMP OK'
     Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
     Invoke-GuestTest workspace 'WORKSPACE OK'
