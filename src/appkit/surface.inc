@@ -54,7 +54,8 @@ static MWSurfaceHeader *mwSurfaceAllocate(size_t length) {
     return base;
 }
 
-#define MW_SURFACE_KEY(name) NSString *const kIOSurface##name = @"IOSurface" @#name
+/* Canonical exports in iokit.m are shared by property queries and creation. */
+#define MW_SURFACE_KEY(name) extern NSString *const kIOSurface##name
 MW_SURFACE_KEY(Width);
 MW_SURFACE_KEY(Height);
 MW_SURFACE_KEY(BytesPerElement);
@@ -69,6 +70,7 @@ MW_SURFACE_KEY(PlaneBytesPerRow);
 MW_SURFACE_KEY(PlaneOffset);
 MW_SURFACE_KEY(PlaneSize);
 #undef MW_SURFACE_KEY
+extern size_t IOSurfaceAlignProperty(NSString *key, size_t value);
 
 @interface MWCPUSurface : NSObject {
 @public
@@ -109,13 +111,7 @@ static size_t mwSurfaceNumber(NSDictionary *d, NSString *key, size_t fallback) {
     return [number unsignedLongLongValue];
 }
 
-size_t IOSurfaceAlignProperty(NSString *key, size_t value) {
-    size_t mask = 0;
-    if ([key isEqual:kIOSurfaceBytesPerRow] || [key isEqual:kIOSurfacePlaneBytesPerRow]) mask = 63;
-    if ([key isEqual:kIOSurfaceAllocSize] || [key isEqual:kIOSurfacePlaneOffset] ||
-        [key isEqual:kIOSurfacePlaneSize]) mask = 4095;
-    return value > (size_t)-1 - mask ? 0 : (value + mask) & ~mask;
-}
+
 
 MWSurface IOSurfaceCreate(NSDictionary *properties) {
     if (!properties || [properties objectForKey:kIOSurfacePlaneInfo]) return nil;

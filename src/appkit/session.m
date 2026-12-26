@@ -146,7 +146,8 @@ NAME(NSImageNameAdvanced, @"NSAdvanced") NAME(NSImageNameComputer, @"NSComputer"
 NAME(NSImageNameSmartBadgeTemplate, @"NSSmartBadgeTemplate") NAME(NSImageNameTouchBarRemoveTemplate, @"NSTouchBarRemoveTemplate") NAME(NSImageNameTouchBarIconViewTemplate, @"NSTouchBarIconViewTemplate")
 NAME(NSConditionallySetsEnabledBindingOption, @"NSConditionallySetsEnabled") NAME(NSRaisesForNotApplicableKeysBindingOption, @"NSRaisesForNotApplicableKeys")
 NAME(NSContentObjectBinding, @"contentObject") NAME(NSMaxValueBinding, @"maxValue") NAME(NSControlTintDidChangeNotification, @"NSControlTintDidChangeNotification")
-KEY(NSWorkspaceSessionDidBecomeActiveNotification) KEY(NSWorkspaceSessionDidResignActiveNotification) KEY(NSWorkspaceDidRenameVolumeNotification) KEY(NSWorkspaceActiveSpaceDidChangeNotification)
+/* Session/space notifications are defined in app.m; retain only this unique key. */
+KEY(NSWorkspaceDidRenameVolumeNotification)
 KEY(NSWorkspaceDidLaunchApplicationNotification) KEY(NSWorkspaceDidTerminateApplicationNotification) KEY(NSWorkspaceDidHideApplicationNotification) KEY(NSWorkspaceDidUnhideApplicationNotification)
 KEY(NSWorkspaceApplicationKey) NAME(NSFilenamesPboardType, @"NSFilenamesPboardType") NAME(kMDItemContentType, @"kMDItemContentType")
 NAME(NSToolbarFlexibleSpaceItemIdentifier, @"NSToolbarFlexibleSpaceItem")
@@ -177,7 +178,7 @@ static uint64_t inert_get(id self, SEL _cmd) { return 0; }
 @end
 #define INERT_OF(c, super_) @interface c : super_ @end @implementation c @end
 #define INERT(c) @interface c : _MWInert @end @implementation c @end
-INERT(NSTouchBar)   /* there is no Touch Bar: nobody asks a provider for its items */
+/* The non-displaying Touch Bar model is implemented in misc.m. */
 INERT(NSTouchBarItem)
 @interface NSCustomTouchBarItem : NSTouchBarItem @end
 @implementation NSCustomTouchBarItem - (instancetype)initWithIdentifier:(NSString *)i { return [self init]; } @end
@@ -382,11 +383,11 @@ INERT(NSDraggingItem) INERT(NSTextContentStorage) INERT(NSTextLayoutManager) INE
 @end
 NAME(kCAMediaTimingFunctionLinear, @"linear") NAME(kCAMediaTimingFunctionEaseIn, @"easeIn") NAME(kCAMediaTimingFunctionEaseOut, @"easeOut") NAME(kCAMediaTimingFunctionEaseInEaseOut, @"easeInEaseOut") NAME(kCAMediaTimingFunctionDefault, @"default")
 NAME(kCACornerCurveContinuous, @"continuous") NAME(kCACornerCurveCircular, @"circular")
-NAME(NSPasteboardTypeHTML, @"public.html") NAME(NSPasteboardTypePDF, @"com.adobe.pdf") NAME(NSPasteboardTypeRTF, @"public.rtf") NAME(NSPasteboardTypeTIFF, @"public.tiff")
+/* HTML/RTF/TIFF constants live with the pasteboard in widgets.m. */
+NAME(NSPasteboardTypePDF, @"com.adobe.pdf")
 NAME(NSAboutPanelOptionCredits, @"Credits") KEY(NSPresentationIntentAttributeName)
 const int64_t NSURLSessionTransferSizeUnknown = -1;
-CGColorSpaceRef CGColorGetColorSpace(CGColorRef c) { static CGColorSpaceRef s; return c ? (s ?: (s = CGColorSpaceCreateWithName(kCGColorSpaceSRGB))) : NULL; }   /* every color is kept in sRGB */
-CFStringRef CGColorSpaceCopyName(CGColorSpaceRef s) { return s ? (CFStringRef)[(NSString *)kCGColorSpaceSRGB copy] : NULL; }
+/* cg.m owns the color space representation and its copy/get APIs. */
 
 /* ======================================================================= members that recent apps set or ask for */
 #define ASSOC(cls, type, get, set) @implementation cls (MW_##get) \

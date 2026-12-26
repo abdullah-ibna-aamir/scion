@@ -55,10 +55,8 @@ CFStringRef IOPSGetProvidingPowerSourceType(CFTypeRef blob) {
 int32_t mw_kIOReturnNotPrivileged(void) __asm__("_$s5IOKit22kIOReturnNotPrivilegeds5Int32Vvg");
 int32_t mw_kIOReturnNotPrivileged(void) { return (int32_t)0xe00002c1; }
 
-/* ======================================================================= IOSurface (its property keys and limits)
- * ponytail: there are no surfaces yet (IOSurfaceCreate and the rest), only what apps ask before making one: Telegram rounds
- * its frame sizes with these at launch.
- * The keys are the strings IOSurface's own are; rows align to 64 bytes, as on Apple Silicon (a multiple of Intel's 16). */
+/* IOSurface property keys and limits. Surface creation and sharing live in surface.inc.
+ * Keep these exported constants and alignment functions common to both paths. */
 typedef const struct __CFString *CFStringRef_;
 NSString *const kIOSurfaceAllocSize = @"IOSurfaceAllocSize", *const kIOSurfaceWidth = @"IOSurfaceWidth",
     *const kIOSurfaceHeight = @"IOSurfaceHeight", *const kIOSurfaceBytesPerRow = @"IOSurfaceBytesPerRow",
@@ -73,10 +71,15 @@ NSString *const kIOSurfaceAllocSize = @"IOSurfaceAllocSize", *const kIOSurfaceWi
     *const kIOSurfacePixelFormat = @"IOSurfacePixelFormat", *const kIOSurfacePixelSizeCastingAllowed = @"IOSurfacePixelSizeCastingAllowed",
     *const kIOSurfaceName = @"IOSurfaceName", *const kIOSurfaceColorSpace = @"IOSurfaceColorSpace";
 static BOOL is_row(NSString *p) { return [p isEqualToString:kIOSurfaceBytesPerRow] || [p isEqualToString:kIOSurfacePlaneBytesPerRow]; }
-size_t IOSurfaceGetPropertyAlignment(NSString *property) { return is_row(property) ? 64 : 1; }
+size_t IOSurfaceGetPropertyAlignment(NSString *property) {
+    if (is_row(property)) return 64;
+    if ([property isEqualToString:kIOSurfaceAllocSize] || [property isEqualToString:kIOSurfacePlaneOffset] ||
+        [property isEqualToString:kIOSurfacePlaneSize]) return 4096;
+    return 1;
+}
 size_t IOSurfaceAlignProperty(NSString *property, size_t value) {
     size_t a = IOSurfaceGetPropertyAlignment(property);
-    return value > SIZE_MAX - (a - 1) ? value : (value + a - 1) / a * a;
+    return value > SIZE_MAX - (a - 1) ? 0 : (value + a - 1) & ~(a - 1);
 }
 size_t IOSurfaceGetPropertyMaximum(NSString *property) {
     if ([property isEqualToString:kIOSurfaceWidth] || [property isEqualToString:kIOSurfaceHeight] ||
