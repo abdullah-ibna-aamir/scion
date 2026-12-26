@@ -1689,14 +1689,14 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 /* a text view: the text is its NSTextStorage, laid out with its runs and paragraph styles (coretext.m); the selection
  * and a caret; clicking and dragging, typing, deleting, moving by character, word and line, and copy/paste. A window's
  * field editor is one too: on a single line it scrolls sideways, and over a password it shows dots.
- * ponytail: text an input method is still composing is not shown (only what it commits), no undo. */
+ * text an input method is still composing is not shown (only what it commits). */
 @implementation NSTextView {
-    NSTextStorage *_storage; NSLayoutManager *_lm; NSTextContainer *_tc; NSDictionary *_typing; NSColor *_ipColor;
+    NSTextStorage *_storage; NSLayoutManager *_lm; NSTextContainer *_tc; NSDictionary *_typing; NSColor *_ipColor; NSUndoManager *_textUndo;
     NSRange _sel; id<NSTextViewDelegate> _tvDelegate; BOOL _allowsUndo, _fieldEditor, _ending, _vres, _hres; NSInteger _movement; NSSize _minSize, _maxSize, _inset;
     _MWTextLayout *_layout; NSString *_layoutText; CGFloat _layoutWidth; NSUInteger _anchor;
     BOOL _single, _secure; NSTextAlignment _align; CGFloat _scrollX;
 }
-@synthesize allowsUndo = _allowsUndo, fieldEditor = _fieldEditor, verticallyResizable = _vres, horizontallyResizable = _hres, minSize = _minSize, maxSize = _maxSize, textContainerInset = _inset;
+@synthesize fieldEditor = _fieldEditor, verticallyResizable = _vres, horizontallyResizable = _hres, minSize = _minSize, maxSize = _maxSize, textContainerInset = _inset;
 /* a text view of this class inside a scroll view (macOS 10.14) */
 + (NSScrollView *)scrollableTextView {
     NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 240, 135)] autorelease];
@@ -1722,7 +1722,7 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     return self;
 }
 - (instancetype)initWithFrame:(NSRect)r { return [self initWithFrame:r textContainer:nil]; }
-- (void)dealloc { [_storage release]; [_lm release]; [_tc release]; [_typing release]; [_ipColor release]; [_layout release]; [_layoutText release]; [super dealloc]; }
+- (void)dealloc { [_textUndo removeAllActions]; [_textUndo release]; [_storage release]; [_lm release]; [_tc release]; [_typing release]; [_ipColor release]; [_layout release]; [_layoutText release]; [super dealloc]; }
 - (BOOL)isFlipped { return YES; }
 - (NSTextStorage *)textStorage { return _storage; }
 - (NSLayoutManager *)layoutManager { return _lm; }
@@ -1737,6 +1737,7 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 - (void)setInsertionPointColor:(NSColor *)c { [c retain]; [_ipColor release]; _ipColor = c; }
 - (NSString *)string { return [[_storage.string copy] autorelease]; }
 - (void)setString:(NSString *)s {
+    [_textUndo removeAllActions];
     [_storage replaceCharactersInRange:NSMakeRange(0, [_storage length]) withAttributedString:[[[NSAttributedString alloc] initWithString:s ?: @"" attributes:_typing] autorelease]];
     _sel = NSMakeRange([_storage length], 0); [self _mwLayout];
 }
@@ -1761,9 +1762,21 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 - (NSArray *)selectedRanges { return @[[NSValue valueWithRange:_sel]]; }
 - (void)setSelectedRanges:(NSArray *)a { if ([a count]) self.selectedRange = [a[0] rangeValue]; }
 - (BOOL)hasMarkedText { return NO; }
-- (NSUndoManager *)undoManager { return nil; }
+- (BOOL)allowsUndo { return _allowsUndo; }
+- (void)setAllowsUndo:(BOOL)enabled {
+    _allowsUndo = enabled;
+    if (!enabled) { [_textUndo removeAllActions]; [_textUndo release]; _textUndo = nil; }
+}
+- (NSUndoManager *)undoManager {
+    if (!_allowsUndo || _secure) return nil;
+    if (!_textUndo) _textUndo = [NSUndoManager new];
+    return _textUndo;
+}
+- (void)undo:(id)sender { if (self.isEditable) [self.undoManager undo]; }
+- (void)redo:(id)sender { if (self.isEditable) [self.undoManager redo]; }
 /* geometry: the text wrapped at the view's width less the insets and the container's line padding */
 - (void)_mwEditorForSingleLine:(BOOL)single secure:(BOOL)secure alignment:(NSTextAlignment)a {
+    if (secure) { [_textUndo removeAllActions]; [_textUndo release]; _textUndo = nil; }
     _single = single; _secure = secure; _align = a; _scrollX = 0; self.drawsBackground = !single; self.editable = YES; _tc.lineFragmentPadding = 5;
 }
 - (BOOL)isFieldEditor { return _fieldEditor; }
@@ -1877,6 +1890,13 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     if (m == NSEventModifierFlagControl || m == NSEventModifierFlagCommand) {
         NSString *k = [e.charactersIgnoringModifiers lowercaseString];
         SEL s = [k isEqualToString:@"c"] ? @selector(copy:) : [k isEqualToString:@"x"] ? @selector(cut:) : [k isEqualToString:@"v"] ? @selector(paste:) : [k isEqualToString:@"a"] ? @selector(selectAll:) : 0;
+        if ([k isEqualToString:@"z"] && self.undoManager) {
+            if (e.modifierFlags & NSEventModifierFlagShift) [self redo:self]; else [self undo:self];
+            return;
+        }
+        if (m == NSEventModifierFlagControl && [k isEqualToString:@"y"] && self.undoManager) {
+            [self redo:self]; return;
+        }
         if (s) { ((void (*)(id, SEL, id))objc_msgSend)(self, s, self); return; }
         unichar c = [k length] ? [k characterAtIndex:0] : 0;
         if (c >= 0x20 && c < 0x7f) { [super keyDown:e]; return; }   /* another shortcut, not text */
@@ -1906,13 +1926,37 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     if ([(id)_tvDelegate respondsToSelector:@selector(textDidChange:)]) [_tvDelegate textDidChange:n];
     [[NSNotificationCenter defaultCenter] postNotification:n];
 }
-- (void)_mwReplace:(NSRange)r with:(NSString *)t {
-    if (![self shouldChangeTextInRange:r replacementString:t]) return;
-    [_storage replaceCharactersInRange:r withAttributedString:[[[NSAttributedString alloc] initWithString:t attributes:_typing] autorelease]];
-    _sel = NSMakeRange(r.location + [t length], 0); _anchor = _sel.location;
+/* Register only the affected attributed range, not a complete document
+ * snapshot. The reciprocal operation registered during undo is the redo. */
+- (void)_mwReplaceAttributed:(NSRange)r with:(NSAttributedString *)text selection:(NSRange)selection {
+    NSUInteger n = [_storage length];
+    if (r.location > n || r.length > n-r.location || !text) return;
+    NSUndoManager *u = self.undoManager;
+    if (u && u.isUndoRegistrationEnabled) {
+        NSAttributedString *old = [_storage attributedSubstringFromRange:r];
+        NSDictionary *inverse = @{ @"range": [NSValue valueWithRange:NSMakeRange(r.location,text.length)],
+                                    @"text": old, @"selection": [NSValue valueWithRange:_sel] };
+        [u registerUndoWithTarget:self selector:@selector(_mwApplyTextUndo:) object:inverse];
+        [u setActionName:@"Typing"];
+    }
+    [_storage replaceCharactersInRange:r withAttributedString:text];
+    n = [_storage length];
+    if (selection.location > n) selection = NSMakeRange(n,0);
+    if (selection.length > n-selection.location) selection.length = n-selection.location;
+    _sel = selection; _anchor = _sel.location;
     [self didChangeText];
     self.selectedRange = _sel;
     [self scrollRangeToVisible:_sel];
+}
+- (void)_mwApplyTextUndo:(NSDictionary *)operation {
+    [self _mwReplaceAttributed:[operation[@"range"] rangeValue] with:operation[@"text"]
+                     selection:[operation[@"selection"] rangeValue]];
+}
+- (void)_mwReplace:(NSRange)r with:(NSString *)t {
+    NSUInteger n = [_storage length];
+    if (r.location > n || r.length > n-r.location || ![self shouldChangeTextInRange:r replacementString:t]) return;
+    NSAttributedString *replacement = [[[NSAttributedString alloc] initWithString:t attributes:_typing] autorelease];
+    [self _mwReplaceAttributed:r with:replacement selection:NSMakeRange(r.location+[t length],0)];
 }
 - (void)insertText:(id)s replacementRange:(NSRange)r {
     NSString *t = [s isKindOfClass:[NSAttributedString class]] ? [s string] : s;

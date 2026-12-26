@@ -2057,6 +2057,8 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 @property(copy) NSArray<NSValue *> *selectedRanges;
 @property(retain) NSColor *insertionPointColor;
 @property BOOL allowsUndo, fieldEditor, verticallyResizable, horizontallyResizable;
+@property(nullable, readonly) NSUndoManager *undoManager;
+- (void)undo:(nullable id)sender; - (void)redo:(nullable id)sender;
 @property NSSize minSize, maxSize;
 - (BOOL)shouldChangeTextInRange:(NSRange)r replacementString:(nullable NSString *)s;
 - (void)didChangeText;

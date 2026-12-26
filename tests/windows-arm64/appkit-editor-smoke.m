@@ -34,7 +34,7 @@ static NSUInteger paints;
         fprintf(stderr,"FAIL editor finish saved=%d paints=%lu visible=%d\n",(int)self.saved,(unsigned long)paints,(int)self.window.isVisible);
         exit(1);
     }
-    printf("APPKIT EDITOR OK: text selection, edit, scroll, button action, UTF-8 save, resize, paints=%lu\n",(unsigned long)paints);
+    printf("APPKIT EDITOR OK: text selection, edit, undo/redo, scroll, button action, UTF-8 save, resize, paints=%lu\n",(unsigned long)paints);
     [self.window orderOut:nil];
     exit(37);
 }
@@ -65,6 +65,10 @@ int main(int argc,char **argv) {
     h.editor=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,608,1800)];
     h.editor.editable=YES; h.editor.selectable=YES; h.editor.verticallyResizable=YES;
     h.editor.font=[NSFont userFixedPitchFontOfSize:14];
+    CHECK(!h.editor.allowsUndo && !h.editor.undoManager);
+    h.editor.allowsUndo=YES;
+    NSUndoManager *undo=h.editor.undoManager;
+    CHECK(undo && !undo.canUndo && !undo.canRedo);
     h.editor.string=original;
     scroll.documentView=h.editor;
     [root addSubview:scroll];
@@ -81,6 +85,14 @@ int main(int argc,char **argv) {
     [h.editor insertText:@"Scion edited" replacementRange:h.editor.selectedRange];
     CHECK([h.editor.string hasPrefix:@"Scion edited fixture\n"]);
     CHECK(h.editor.selectedRange.location==12 && h.editor.selectedRange.length==0);
+    CHECK(undo.canUndo && !undo.canRedo);
+    [h.editor undo:nil];
+    CHECK([h.editor.string isEqualToString:original]);
+    CHECK(h.editor.selectedRange.location==0 && h.editor.selectedRange.length==5 && undo.canRedo);
+    [h.editor redo:nil];
+    CHECK([h.editor.string hasPrefix:@"Scion edited fixture\n"] && h.editor.selectedRange.location==12 && undo.canUndo && !undo.canRedo);
+    h.editor.allowsUndo=NO;
+    CHECK(!h.editor.undoManager && !undo.canUndo && !undo.canRedo);
     NSRect initialVisible=scroll.documentVisibleRect;
     [h.editor scrollRangeToVisible:NSMakeRange(h.editor.string.length-1,1)];
     CHECK(scroll.documentVisibleRect.size.height>0 && fabs(scroll.documentVisibleRect.origin.y-initialVisible.origin.y)>1);

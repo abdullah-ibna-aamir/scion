@@ -66,7 +66,7 @@ The `signal_self` fixture checks sigaction/raise, SA_SIGINFO, signal() dispositi
 
 The normal GUI suite also builds `appkit-editor-smoke.m`. It creates its own
 visible, bounded editor window, opens a generated 80-line UTF-8 file, modifies
-the selection, verifies that scrolling changes the visible offset, invokes
+the selection, verifies opt-in undo/redo restores text and selection, verifies that scrolling changes the visible offset, invokes
 its own save button, checks the edited output, resizes and requires an actual
 window paint. The runner independently compares the saved bytes and checks
 that the original file was not changed. This does not operate on personal
@@ -80,3 +80,10 @@ The accompanying icon fixture uses a small original PNG embedded in its source.
 It verifies PNG decoding and two colour samples, 2x drawing into an offscreen
 bitmap and transparent margins. It opens no files or windows. Expected native
 exit 37 and `APPKIT ICON OK`.
+
+Text-view undo is opt-in and currently uses a view-owned NSUndoManager; edit
+history stores affected attributed ranges rather than the whole document.
+Disabling undo or resetting the text clears the local history; secure field
+editors never keep it. This basic implementation does not yet share a window's
+or delegate's undo manager. See the public Apple AppKit undo guide:
+https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/UndoArchitecture/Articles/AppKitUndo.html
