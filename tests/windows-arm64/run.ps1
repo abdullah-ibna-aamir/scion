@@ -242,6 +242,7 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
+    New-Guest window_layout "$PSScriptRoot\window-layout\window_layout.m" -Kind AppKit
     New-Guest appkit_editor "$PSScriptRoot\appkit-editor-smoke.m" -Kind AppKit
     New-Guest appkit_icon "$PSScriptRoot\appkit-icon-smoke.m" -Kind AppKit
     New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
@@ -313,6 +314,7 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
+    Invoke-GuestTest window_layout 'WINDOW_LAYOUT_RESULT checks=25 failures=0'
     $editorInput = Join-Path $run 'editor-fixture-input.txt'
     $editorOutput = Join-Path $run 'editor-fixture-output.txt'
     $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with café and text"}) -join "`n") + "`n"
