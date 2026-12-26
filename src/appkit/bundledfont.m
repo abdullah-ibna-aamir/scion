@@ -1,0 +1,149 @@
+/* bundledfont.m: deterministic local fallback for renderer workers which
+ * cannot access the host desktop. Only pinned immutable font blobs are
+ * parsed; never pass guest-provided data to stb_truetype. */
+#import "internal.h"
+#include "bundledfont.h"
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "fonts/stb_truetype.h"
+#pragma clang diagnostic pop
+extern const unsigned char mw_font_sans_regular[], mw_font_sans_regular_end[];
+extern const unsigned char mw_font_sans_bold[], mw_font_sans_bold_end[];
+extern const unsigned char mw_font_mono_regular[], mw_font_mono_regular_end[];
+extern CFArrayRef _mwCFArrayCreateRawTags(const uint32_t *, size_t);
+struct Face { const unsigned char *data; size_t size; stbtt_fontinfo info; unsigned upem; BOOL ok; };
+static struct Face faces[3];
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static unsigned u16(const unsigned char *p) { return ((unsigned)p[0]<<8)|p[1]; }
+static uint32_t u32(const unsigned char *p) { return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3]; }
+/* A bounded SFNT table directory reader. The font libraries themselves only
+ * ever see the three built-in audited assets. */
+static const unsigned char *table(const struct Face *f, uint32_t tag, size_t *len) {
+    if (!f || f->size < 12) return NULL;
+    unsigned n = u16(f->data + 4);
+    if (n > (f->size - 12) / 16) return NULL;
+    for (unsigned i=0; i<n; i++) {
+        const unsigned char *r = f->data + 12 + 16*i;
+        uint32_t off = u32(r+8), bytes = u32(r+12);
+        if (u32(r) == tag && off <= f->size && bytes <= f->size-off) { if (len) *len=bytes; return f->data+off; }
+    }
+    return NULL;
+}
+static void init_one(struct Face *f, const unsigned char *d, const unsigned char *end) {
+    f->data=d; f->size=(size_t)(end-d);
+    size_t n=0; const unsigned char *h=table(f,0x68656164,&n); /* head */
+    if (!h || n<54 || !(f->upem=u16(h+18))) return;
+    f->ok=stbtt_InitFont(&f->info,d,0);
+}
+static void initialize(void) {
+    init_one(&faces[0],mw_font_sans_regular,mw_font_sans_regular_end);
+    init_one(&faces[1],mw_font_sans_bold,mw_font_sans_bold_end);
+    init_one(&faces[2],mw_font_mono_regular,mw_font_mono_regular_end);
+}
+BOOL mw_bfont_enabled(void) {
+    const char *opt = getenv("SCION_BUNDLED_FONTS");
+    if (opt && !strcmp(opt,"1")) return YES;
+    /* The LPAC marker only chooses a pure software font. No privilege is
+       granted and no checks depend on this choice. */
+    return getenv("SCION_LPAC_SID") != NULL;
+}
+static const struct Face *select_face(NSFont *f) {
+    pthread_once(&once,initialize);
+    NSString *n=f.fontName;
+    unsigned i=f.isFixedPitch || (n && ([n rangeOfString:@"Mono"].location!=NSNotFound || [n rangeOfString:@"Menlo"].location!=NSNotFound || [n rangeOfString:@"Courier"].location!=NSNotFound)) ? 2 : (f.weight>=0.3 || (n && [n rangeOfString:@"Bold"].location!=NSNotFound)) ? 1 : 0;
+    return faces[i].ok ? &faces[i] : faces[0].ok ? &faces[0] : NULL;
+}
+static CGFloat size_for(NSFont *f) { CGFloat s=f.pointSize; return isfinite(s)&&s>0&&s<=4096?s:13; }
+static CGFloat scale_for(NSFont *f,const struct Face *face) { return face ? size_for(f)/face->upem : 0; }
+static BOOL valid(const struct Face *f,CGGlyph g) { return f && g < f->info.numGlyphs; }
+CGGlyph mw_bfont_glyph(NSFont *f, uint32_t cp) {
+    const struct Face *face=select_face(f);
+    return face && cp<=0x10ffff ? (CGGlyph)stbtt_FindGlyphIndex(&face->info,(int)cp) : 0;
+}
+CGFloat mw_bfont_advance(NSFont *f, CGGlyph g) {
+    const struct Face *face=select_face(f); int advance=0;
+    if (valid(face,g)) stbtt_GetGlyphHMetrics(&face->info,g,&advance,NULL);
+    return advance*scale_for(f,face);
+}
+CGRect mw_bfont_bounds(NSFont *f, CGGlyph g) {
+    const struct Face *face=select_face(f); int x0,y0,x1,y1;
+    if (!valid(face,g)||!stbtt_GetGlyphBox(&face->info,g,&x0,&y0,&x1,&y1)) return CGRectZero;
+    CGFloat s=scale_for(f,face); return CGRectMake(x0*s,y0*s,(x1-x0)*s,(y1-y0)*s);
+}
+CGRect mw_bfont_font_bounds(NSFont *f) {
+    const struct Face *face=select_face(f);int x0,y0,x1,y1;
+    if (!face) return CGRectZero;
+    stbtt_GetFontBoundingBox(&face->info,&x0,&y0,&x1,&y1);CGFloat s=scale_for(f,face);
+    return CGRectMake(x0*s,y0*s,(x1-x0)*s,(y1-y0)*s);
+}
+void mw_bfont_metrics(NSFont *f,CGFloat *a,CGFloat *d,CGFloat *l) {
+    const struct Face *face=select_face(f);int asc=0,desc=0,gap=0;
+    if (face) stbtt_GetFontVMetrics(&face->info,&asc,&desc,&gap);
+    CGFloat s=scale_for(f,face);if(a)*a=asc*s;if(d)*d=-desc*s;if(l)*l=gap*s;
+}
+CGFloat mw_bfont_cap_height(NSFont *f) { CGRect r=mw_bfont_bounds(f,mw_bfont_glyph(f,'H'));return CGRectGetMaxY(r); }
+CGFloat mw_bfont_x_height(NSFont *f) { CGRect r=mw_bfont_bounds(f,mw_bfont_glyph(f,'x'));return CGRectGetMaxY(r); }
+unsigned mw_bfont_upem(NSFont *f) { const struct Face *face=select_face(f);return face?face->upem:0; }
+CFIndex mw_bfont_glyph_count(NSFont *f) { const struct Face *face=select_face(f);return face?face->info.numGlyphs:0; }
+CFDataRef mw_bfont_table(NSFont *f,uint32_t tag) {
+    const struct Face *face=select_face(f);size_t len=0;const unsigned char *p=table(face,tag,&len);
+    return p?(CFDataRef)[[NSData alloc] initWithBytes:p length:(NSUInteger)len]:NULL;
+}
+CFArrayRef mw_bfont_tables(NSFont *f) {
+    const struct Face *face=select_face(f);if(!face||face->size<12)return NULL;
+    unsigned n=u16(face->data+4);if(n>(face->size-12)/16||n>256)return NULL;
+    uint32_t tags[256];for(unsigned i=0;i<n;i++)tags[i]=u32(face->data+12+16*i);
+    return _mwCFArrayCreateRawTags(tags,n);
+}
+CFCharacterSetRef mw_bfont_charset(NSFont *f) {
+    const struct Face *face=select_face(f);NSMutableCharacterSet *set=[[NSMutableCharacterSet alloc] init];
+    if(!face)return (CFCharacterSetRef)set;
+    /* The selected pinned Latin/Greek/Cyrillic fonts contain BMP characters.
+       Only claim glyphs actually present; collect contiguous ranges. */
+    unsigned start=0; BOOL in=NO;
+    for(unsigned cp=0;cp<=0x10000;cp++) {
+        BOOL has=cp<0x10000 && !(cp>=0xd800&&cp<=0xdfff) && stbtt_FindGlyphIndex(&face->info,(int)cp)!=0;
+        if(has&&!in){start=cp;in=YES;}else if(!has&&in){[set addCharactersInRange:NSMakeRange(start,cp-start)];in=NO;}
+    }
+    return (CFCharacterSetRef)set;
+}
+CGPathRef mw_bfont_path(NSFont *f,CGGlyph g,const CGAffineTransform *transform) {
+    const struct Face *face=select_face(f);if(!valid(face,g))return NULL;
+    stbtt_vertex *vertices=NULL;int n=stbtt_GetGlyphShape(&face->info,g,&vertices);
+    CGMutablePathRef p=CGPathCreateMutable();CGFloat s=scale_for(f,face);BOOL contour=NO;
+    for(int i=0;i<n;i++) { const stbtt_vertex *v=vertices+i;
+        switch(v->type){case STBTT_vmove:if(contour)CGPathCloseSubpath(p);CGPathMoveToPoint(p,transform,v->x*s,v->y*s);contour=YES;break;
+        case STBTT_vline:CGPathAddLineToPoint(p,transform,v->x*s,v->y*s);break;
+        case STBTT_vcurve:CGPathAddQuadCurveToPoint(p,transform,v->cx*s,v->cy*s,v->x*s,v->y*s);break;
+        case STBTT_vcubic:CGPathAddCurveToPoint(p,transform,v->cx*s,v->cy*s,v->cx1*s,v->cy1*s,v->x*s,v->y*s);break;}
+    }
+    if(contour)CGPathCloseSubpath(p);if(vertices)stbtt_FreeShape(&face->info,vertices);return p;
+}
+void mw_bfont_draw(NSFont *f,CGContextRef c,const CGGlyph *glyphs,const CGPoint *positions,size_t n) {
+    if(!c||!glyphs||!positions||!n)return;
+    CGPathRef original=CGContextCopyPath(c);CGAffineTransform tm=CGContextGetTextMatrix(c);
+    CGContextBeginPath(c);
+    for(size_t i=0;i<n;i++) {
+        CGAffineTransform m=CGAffineTransformConcat(CGAffineTransformMakeTranslation(positions[i].x,positions[i].y),tm);
+        CGPathRef p=mw_bfont_path(f,glyphs[i],&m);if(p){CGContextAddPath(c,p);CGPathRelease(p);}
+    }
+    CGContextFillPath(c);if(original){CGContextAddPath(c,original);CGPathRelease(original);}
+}
+static uint32_t codepoint_at(NSString *s,NSUInteger *i) {
+    uint32_t cp=[s characterAtIndex:*i];if(cp>=0xd800&&cp<=0xdbff&&*i+1<[s length]){uint32_t b=[s characterAtIndex:*i+1];if(b>=0xdc00&&b<=0xdfff){cp=0x10000+((cp-0xd800)<<10)+(b-0xdc00);(*i)++;}}
+    return cp;
+}
+CGFloat mw_bfont_width(NSFont *f,NSString *s) {
+    CGFloat width=0;for(NSUInteger i=0;i<[s length];i++)width+=mw_bfont_advance(f,mw_bfont_glyph(f,codepoint_at(s,&i)));return width;
+}
+void mw_bfont_draw_text(NSFont *f,CGContextRef c,NSString *s,CGColorRef col,CGPoint p) {
+    if(!c||![s length])return;NSUInteger n=[s length];if(n>SIZE_MAX/sizeof(CGPoint))return;
+    CGGlyph *g=malloc(n*sizeof(*g));CGPoint *pos=malloc(n*sizeof(*pos));if(!g||!pos){free(g);free(pos);return;}
+    size_t k=0;for(NSUInteger i=0;i<n;i++){g[k]=mw_bfont_glyph(f,codepoint_at(s,&i));pos[k]=p;p.x+=mw_bfont_advance(f,g[k]);k++;}
+    CGContextSaveGState(c);CGContextSetTextMatrix(c,CGAffineTransformIdentity);if(col)CGContextSetFillColorWithColor(c,col);mw_bfont_draw(f,c,g,pos,k);CGContextRestoreGState(c);free(g);free(pos);
+}

@@ -3,6 +3,7 @@
  * stand-ins, and the window compositor: every view of a window is drawn into one bitmap (drawRect:, layer background,
  * corners and border), which the host shows, or which is blended over the window's CAMetalLayer when it has one. */
 #import "internal.h"
+#import "bundledfont.h"
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdlib.h>
 #include <string.h>
@@ -210,6 +211,7 @@ void mw_draw_invalidate_measure_cache(void) {
 }
 static void measure(NSString *s, NSFont *f, CGFloat out[3]) {
     f = font_or_default(f);
+    if(mw_bfont_enabled()){out[0]=mw_bfont_width(f,s);mw_bfont_metrics(f,&out[1],&out[2],NULL);return;}
     NSString *k = [NSString stringWithFormat:@"%@\x1f%g\x1f%u\x1f%@", f.fontName, f.pointSize, css_weight(f), s];
     pthread_mutex_lock(&g_measure_mu);
     uint64_t gen = g_measure_gen;
@@ -277,6 +279,7 @@ static void free_data(void *info, const void *data, size_t size) { free((void *)
  * context's fill color) */
 void mw_draw_text_line(CGContextRef c, NSString *s, NSFont *f, CGColorRef col, CGPoint p) {
     if (!c || ![s length]) return;
+    if(mw_bfont_enabled()){mw_bfont_draw_text(font_or_default(f),c,s,col,p);return;}
     CGAffineTransform m = CGContextGetCTM(c);
     CGFloat sc = sqrt(fabs(m.a * m.d - m.b * m.c));
     if (sc <= 0) return;
@@ -327,6 +330,7 @@ static _MWGlyph *glyph_mask(NSFont *f, unichar g, CGFloat sc) {
 static void draw_glyphs(CGContextRef c, NSFont *f, const CGGlyph *gl, const CGPoint *pos, size_t n) {
     if (!c || !n) return;
     f = font_or_default(f);
+    if(mw_bfont_enabled()){mw_bfont_draw(f,c,gl,pos,n);return;}
     CGAffineTransform tm = CGContextGetTextMatrix(c), m = CGAffineTransformConcat(tm, CGContextGetCTM(c));
     CGFloat sc = sqrt(fabs(m.a * m.d - m.b * m.c));
     if (sc <= 0) return;
@@ -341,15 +345,15 @@ static void draw_glyphs(CGContextRef c, NSFont *f, const CGGlyph *gl, const CGPo
     }
     CGContextRestoreGState(c);
 }
-static CGFloat glyph_advance(NSFont *f, CGGlyph g) { return width_of([NSString stringWithCharacters:&g length:1], font_or_default(f)); }
+static CGFloat glyph_advance(NSFont *f, CGGlyph g) { if(mw_bfont_enabled())return mw_bfont_advance(font_or_default(f),g);return width_of([NSString stringWithCharacters:&g length:1], font_or_default(f)); }
 @implementation NSFont (MWGlyphs)
 - (void)getAdvancements:(NSSizeArray)adv forGlyphs:(const NSGlyph *)g count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) adv[i] = NSMakeSize(glyph_advance(self, (CGGlyph)g[i]), 0); }
 - (void)getAdvancements:(NSSizeArray)adv forCGGlyphs:(const CGGlyph *)g count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) adv[i] = NSMakeSize(glyph_advance(self, g[i]), 0); }
 - (NSSize)advancementForGlyph:(NSGlyph)g { return NSMakeSize(glyph_advance(self, (CGGlyph)g), 0); }
 - (NSSize)advancementForCGGlyph:(CGGlyph)g { return NSMakeSize(glyph_advance(self, g), 0); }
-- (NSRect)boundingRectForGlyph:(NSGlyph)g { CGFloat a, d; mw_font_metrics(self, &a, &d); return NSMakeRect(0, -d, glyph_advance(self, (CGGlyph)g), a + d); }
+- (NSRect)boundingRectForGlyph:(NSGlyph)g { if(mw_bfont_enabled())return mw_bfont_bounds(self,(CGGlyph)g);CGFloat a, d; mw_font_metrics(self, &a, &d); return NSMakeRect(0, -d, glyph_advance(self, (CGGlyph)g), a + d); }
 - (NSRect)boundingRectForCGGlyph:(CGGlyph)g { return [self boundingRectForGlyph:g]; }
-- (NSGlyph)glyphWithName:(NSString *)n { return [n length] == 1 ? [n characterAtIndex:0] : 0; }
+- (NSGlyph)glyphWithName:(NSString *)n { if(mw_bfont_enabled())return mw_bfont_glyph(self,[n length]==1?[n characterAtIndex:0]:[n isEqualToString:@"space"]?32:0);return [n length] == 1 ? [n characterAtIndex:0] : 0; }
 - (void)set { _mwCGContextSetFont(mw_cg(), self); }
 - (void)setInContext:(NSGraphicsContext *)c { _mwCGContextSetFont((CGContextRef)[c CGContext], self); }
 @end
@@ -377,11 +381,16 @@ CTFontRef CTFontCreateUIFontForLanguage(CTFontUIFontType type, CGFloat size, CFS
     return (CTFontRef)[f retain];
 }
 CFCharacterSetRef CTFontCopyCharacterSet(CTFontRef f) {
+    if(mw_bfont_enabled())return mw_bfont_charset((NSFont*)f);
     NSMutableCharacterSet *cs = [[NSMutableCharacterSet alloc] init];
     [cs addCharactersInRange:NSMakeRange(0x20, 0xD800 - 0x20)]; [cs addCharactersInRange:NSMakeRange(0xE000, 0x10000 - 0xE000)];
     return (CFCharacterSetRef)cs;
 }
-bool CTFontGetGlyphsForCharacters(CTFontRef f, const UniChar ch[], CGGlyph g[], CFIndex n) { for (CFIndex i = 0; i < n; i++) g[i] = ch[i]; return true; }
+bool CTFontGetGlyphsForCharacters(CTFontRef f, const UniChar ch[], CGGlyph g[], CFIndex n) {
+    if(mw_bfont_enabled()){bool ok=true;for(CFIndex i=0;i<n;i++){uint32_t cp=ch[i];CFIndex first=i;
+        if(cp>=0xd800&&cp<=0xdbff&&i+1<n&&ch[i+1]>=0xdc00&&ch[i+1]<=0xdfff){cp=0x10000+((cp-0xd800)<<10)+(ch[i+1]-0xdc00);g[++i]=0;}
+        g[first]=mw_bfont_glyph((NSFont*)f,cp);if(!g[first])ok=false;}return ok;}
+ for (CFIndex i = 0; i < n; i++) g[i] = ch[i]; return true; }
 double CTFontGetAdvancesForGlyphs(CTFontRef f, CTFontOrientation orientation, const CGGlyph g[], CGSize *adv, CFIndex n) {
     double total = 0;
     for (CFIndex i = 0; i < n; i++) { CGFloat a = glyph_advance((NSFont *)f, g[i]); if (adv) adv[i] = CGSizeMake(a, 0); total += a; }
@@ -394,10 +403,10 @@ CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef f, CTFontOrientation o, const C
 }
 CGFloat CTFontGetAscent(CTFontRef f) { CGFloat a, d; mw_font_metrics((NSFont *)f, &a, &d); return a; }
 CGFloat CTFontGetDescent(CTFontRef f) { CGFloat a, d; mw_font_metrics((NSFont *)f, &a, &d); return d; }
-CGFloat CTFontGetLeading(CTFontRef f) { return 0; }
+CGFloat CTFontGetLeading(CTFontRef f) { CGFloat l=0;if(mw_bfont_enabled())mw_bfont_metrics((NSFont*)f,NULL,NULL,&l);return l; }
 CGFloat CTFontGetSize(CTFontRef f) { return [(NSFont *)f pointSize]; }
-CGFloat CTFontGetCapHeight(CTFontRef f) { return [(NSFont *)f capHeight]; }
-CGFloat CTFontGetXHeight(CTFontRef f) { return [(NSFont *)f xHeight]; }
+CGFloat CTFontGetCapHeight(CTFontRef f) { if(mw_bfont_enabled())return mw_bfont_cap_height((NSFont*)f);return [(NSFont *)f capHeight]; }
+CGFloat CTFontGetXHeight(CTFontRef f) { if(mw_bfont_enabled())return mw_bfont_x_height((NSFont*)f);return [(NSFont *)f xHeight]; }
 CGFloat CTFontGetUnderlinePosition(CTFontRef f) { return -CTFontGetDescent(f) / 2; }
 CGFloat CTFontGetUnderlineThickness(CTFontRef f) { return 1; }
 CFStringRef CTFontCopyPostScriptName(CTFontRef f) { return (CFStringRef)[[(NSFont *)f fontName] copy]; }

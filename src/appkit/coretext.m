@@ -6,6 +6,7 @@
  * host's own shaping (kerning, ligatures, joined scripts) applies; its glyph positions are spread to match its width.
  * Lines are left to right (ponytail: no bidirectional reordering). */
 #import "internal.h"
+#import "bundledfont.h"
 #include <pthread.h>
 
 /* ======================================================================= attribute names */
@@ -57,12 +58,12 @@ static inline BOOL CFStringIsSurrogateLowCharacter(unichar c) { return c >= 0xDC
     NSDictionary *attrs; NSFont *font; NSString *text;   /* text: what is drawn (line breaks and tabs left out) */
     CGColorRef color;                                    /* NULL: the context's fill color */
     CFRange range; CFIndex n;
-    CGGlyph *glyphs; CGPoint *pos; CGSize *adv; CFIndex *idx;
+    CGGlyph *glyphs; unichar *chars; CGPoint *pos; CGSize *adv; CFIndex *idx;
     CGFloat x, width, ascent, descent, baseline;
 }
 @end
 @implementation _MWCTRun
-- (void)dealloc { [attrs release]; [font release]; [text release]; CGColorRelease(color); free(glyphs); free(pos); free(adv); free(idx); [super dealloc]; }
+- (void)dealloc { [attrs release]; [font release]; [text release]; CGColorRelease(color); free(glyphs); free(chars); free(pos); free(adv); free(idx); [super dealloc]; }
 @end
 @interface _MWCTLine : NSObject { @public NSArray *runs; CFRange range; CGFloat width, ascent, descent, leading, trailing; }
 @end
@@ -185,7 +186,7 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
     NSString *s = as.string;
     run->attrs = [a retain]; run->font = [attr_font(a) retain]; run->color = attr_color(a);
     run->range = CFRangeMake((CFIndex)r.location, (CFIndex)r.length); run->n = (CFIndex)r.length; run->x = x;
-    run->glyphs = malloc(r.length * sizeof *run->glyphs + 1); run->pos = malloc(r.length * sizeof *run->pos + 1);
+    run->glyphs = malloc(r.length * sizeof *run->glyphs + 1); run->chars = malloc(r.length * sizeof *run->chars + 1); run->pos = malloc(r.length * sizeof *run->pos + 1);
     run->adv = malloc(r.length * sizeof *run->adv + 1); run->idx = malloc(r.length * sizeof *run->idx + 1);
     CGFloat kern = [a[NSKernAttributeName] doubleValue], pen = 0, ascent, descent;
     NSParagraphStyle *p = para_at(as, r.location);
@@ -196,7 +197,8 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
         NSUInteger i = r.location + k;
         unichar c = [s characterAtIndex:i];
         CGFloat w = char_advance(s, i, run->font, kern, x + pen, p, table);
-        run->glyphs[k] = is_newline(c) || c == '\t' ? 0xFFFF : c;
+        run->chars[k] = is_newline(c) || c == '\t' ? 0xFFFF : c;
+        run->glyphs[k] = run->chars[k]==0xFFFF ? 0xFFFF : mw_bfont_enabled()?mw_bfont_glyph(run->font,c):c;
         run->idx[k] = (CFIndex)i; run->adv[k] = CGSizeMake(w, 0); run->pos[k] = CGPointMake(pen, 0);
         pen += w;
         if (c == '\t') tabs = YES;
@@ -358,10 +360,10 @@ static void draw_line_runs(CGContextRef c, _MWCTLine *l, CGAffineTransform place
         if (run->text) mw_draw_text_line(c, run->text, run->font, run->color, p);
         else {   /* tabs: piece by piece */
             for (CFIndex k = 0, from = 0; k <= run->n; k++) {
-                if (k < run->n && run->glyphs[k] != 0xFFFF) continue;
+                if (k < run->n && run->chars[k] != 0xFFFF) continue;
                 if (k > from) {
                     unichar *u = malloc((size_t)(k - from) * sizeof *u);
-                    for (CFIndex j = from; j < k; j++) u[j - from] = run->glyphs[j];
+                    for (CFIndex j = from; j < k; j++) u[j - from] = run->chars[j];
                     NSString *piece = [NSString stringWithCharacters:u length:(NSUInteger)(k - from)];
                     free(u);
                     mw_draw_text_line(c, piece, run->font, run->color, CGPointApplyAffineTransform(CGPointMake(run->x + run->pos[from].x, run->baseline), place));
@@ -453,7 +455,7 @@ static NSAttributedString *line_string(_MWCTLine *l, NSAttributedString *src) {
     NSMutableAttributedString *m = [[[NSMutableAttributedString alloc] init] autorelease];
     for (_MWCTRun *r in l->runs) {
         NSMutableString *t = [NSMutableString string];
-        for (CFIndex k = 0; k < r->n; k++) [t appendFormat:@"%C", (unichar)(r->glyphs[k] == 0xFFFF ? (src ? [src.string characterAtIndex:(NSUInteger)r->idx[k]] : ' ') : r->glyphs[k])];
+        for (CFIndex k = 0; k < r->n; k++) [t appendFormat:@"%C", (unichar)(r->chars[k] == 0xFFFF ? (src ? [src.string characterAtIndex:(NSUInteger)r->idx[k]] : ' ') : r->chars[k])];
         [m appendAttributedString:[[[NSAttributedString alloc] initWithString:t attributes:r->attrs] autorelease]];
     }
     return m;
@@ -781,12 +783,12 @@ CFStringRef CTFontCopyLocalizedName(CTFontRef f, CFStringRef key, CFStringRef *l
     if (language) *language = NULL; /* no language-specific name table */
     return CTFontCopyName(f, key);
 }
-unsigned CTFontGetUnitsPerEm(CTFontRef f) { return 2048; }
-CFIndex CTFontGetGlyphCount(CTFontRef f) { return 65535; }
-CGRect CTFontGetBoundingBox(CTFontRef f) { NSFont *nf = (NSFont *)f; return CGRectMake(-nf.pointSize * 0.2, -CTFontGetDescent(f), nf.pointSize * 1.4, CTFontGetAscent(f) + CTFontGetDescent(f)); }
+unsigned CTFontGetUnitsPerEm(CTFontRef f) { return mw_bfont_enabled()?mw_bfont_upem((NSFont*)f):2048; }
+CFIndex CTFontGetGlyphCount(CTFontRef f) { return mw_bfont_enabled()?mw_bfont_glyph_count((NSFont*)f):65535; }
+CGRect CTFontGetBoundingBox(CTFontRef f) { if(mw_bfont_enabled())return mw_bfont_font_bounds((NSFont*)f); NSFont *nf = (NSFont *)f; return CGRectMake(-nf.pointSize * 0.2, -CTFontGetDescent(f), nf.pointSize * 1.4, CTFontGetAscent(f) + CTFontGetDescent(f)); }
 CGFloat CTFontGetSlantAngle(CTFontRef f) { return (CTFontGetSymbolicTraits(f) & kCTFontTraitItalic) ? -12 : 0; }
-CGGlyph CTFontGetGlyphWithName(CTFontRef f, CFStringRef n) { NSString *s = (NSString *)n; return [s length] == 1 ? [s characterAtIndex:0] : [s isEqualToString:@"space"] ? ' ' : 0; }
-CGPathRef CTFontCreatePathForGlyph(CTFontRef f, CGGlyph g, const CGAffineTransform *m) { return NULL; }   /* ponytail: no outlines */
+CGGlyph CTFontGetGlyphWithName(CTFontRef f, CFStringRef n) { NSString *s = (NSString *)n; if(mw_bfont_enabled())return mw_bfont_glyph((NSFont*)f,[s length]==1?[s characterAtIndex:0]:[s isEqualToString:@"space"]?32:0);return [s length] == 1 ? [s characterAtIndex:0] : [s isEqualToString:@"space"] ? ' ' : 0; }
+CGPathRef CTFontCreatePathForGlyph(CTFontRef f, CGGlyph g, const CGAffineTransform *m) { return mw_bfont_enabled()?mw_bfont_path((NSFont*)f,g,m):NULL; }
 
 CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(CFStringRef n, CGFloat s) { return (CTFontDescriptorRef)[[NSFontDescriptor fontDescriptorWithName:(NSString *)n size:s] retain]; }
 CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef a) { return (CTFontDescriptorRef)[[NSFontDescriptor fontDescriptorWithFontAttributes:(NSDictionary *)a] retain]; }
@@ -892,8 +894,8 @@ CGGlyph CGFontGetGlyphWithGlyphName(CGFontRef f, CFStringRef name) {
 }
 CTFontDescriptorRef CTFontManagerCreateFontDescriptorFromData(CFDataRef data) { return NULL; }
 CGFontRef CGFontCreateWithDataProvider(CGDataProviderRef provider) { return NULL; }
-CFArrayRef CTFontCopyAvailableTables(CTFontRef f, uint32_t options) { return NULL; }
-CFDataRef CTFontCopyTable(CTFontRef f, uint32_t tag, uint32_t options) { return NULL; }
+CFArrayRef CTFontCopyAvailableTables(CTFontRef f, uint32_t options) { return mw_bfont_enabled()?mw_bfont_tables((NSFont*)f):NULL; }
+CFDataRef CTFontCopyTable(CTFontRef f, uint32_t tag, uint32_t options) { return mw_bfont_enabled()?mw_bfont_table((NSFont*)f,tag):NULL; }
 CFDataRef CGFontCopyTableForTag(CGFontRef f, uint32_t tag) { return CTFontCopyTable((CTFontRef)f, tag, 0); }
 
 /* font files: the host takes them (UI_FONT_ADD) and tells their PostScript names */

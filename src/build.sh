@@ -74,7 +74,7 @@ QUIET="-Wno-objc-protocol-method-implementation -Wno-nonnull -Wno-missing-noesca
 OBJC="-fobjc-runtime=macosx-11 -fno-objc-arc -fobjc-exceptions -funwind-tables -fconstant-cfstrings"
 KIT="-isysroot ../sdk/darwin -isystem ../sdk/include $W $QUIET -Wno-objc-property-no-attribute -Wno-objc-protocol-property-synthesis -Wno-protocol"
 FOUNDATION="NSString collections system regex json runloop extra swift calendar url plist coder cf more kvo eventkit xpc constlit"
-APPKIT="access session app window menu widgets cg cgdraw draw coretext layout nib document table misc statusbar lzfse assets notify iokit kits location opengl"
+APPKIT="access session app window menu widgets cg cgdraw draw bundledfont coretext layout nib document table misc statusbar lzfse assets notify iokit kits location opengl"
 
 # ---- 1. objects
 for a in x86_64 arm64; do
@@ -92,6 +92,7 @@ for a in x86_64 arm64; do
   done
   for f in Metal MetalFX; do job clang $G $KIT $OBJC -c metal/$f.m -o $T/mtl_${f}_$a.o; done
   job clang $G -ffreestanding -std=c11 -c opengl.c -o $T/ak_gl_$a.o
+  job clang $G -c appkit/fonts/blob.s -o $T/ak_font_blob_$a.o
   for f in $APPKIT; do
     job clang $G $KIT -Wno-atomic-property-with-user-defined-accessor -Wno-objc-missing-super-calls -Wno-deprecated-declarations \
       $OBJC -c appkit/$f.m -o $T/ak_${f}_$a.o

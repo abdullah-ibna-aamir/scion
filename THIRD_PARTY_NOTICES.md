@@ -16,13 +16,16 @@ each under its own license. Full license texts are in [`licenses/`](licenses/).
 | The Swift SDK's macro plugin server (`scripts/build-macros.sh`) | [OpenAppleMacros](https://github.com/xtool-org/OpenAppleMacros), built from source; [swift-syntax](https://github.com/swiftlang/swift-syntax) | MIT (its `LICENSE.md` ships next to the server); Apache 2.0 with Runtime Library Exception |
 | `patches/` | Patches to the dependencies below | Each patch is under the license of the project it patches |
 
+| `src/appkit/fonts/NotoSans*.ttf` | Unmodified [Noto Fonts](https://github.com/notofonts/noto-fonts/tree/ffebf8c1ee449e544955a7e813c54f9b73848eac) guest fallback | SIL OFL 1.1 ([`licenses/OFL-1.1-Noto.txt`](licenses/OFL-1.1-Noto.txt)) |
+| `src/appkit/fonts/stb_truetype.h` | [stb](https://github.com/nothings/stb/tree/21866938dc8288aec83f31bb02e655a0d3847cd7) guest outline parser, fixed embedded assets only | MIT ([`licenses/stb-truetype.txt`](licenses/stb-truetype.txt)) |
+
 ## Fetched when building (`scripts/fetch-deps.sh`)
 
 Nothing below is stored in this repository; the build downloads it from upstream at a pinned version.
 
 | Component | Used for | License |
 |---|---|---|
-| [dynarmic](https://github.com/azahar-emu/dynarmic) | arm64 → x86_64 JIT, linked into `scion.exe` | 0BSD ([`licenses/dynarmic.txt`](licenses/dynarmic.txt)) |
+| [dynarmic](https://github.com/azahar-emu/dynarmic) | arm64 â†’ x86_64 JIT, linked into `scion.exe` | 0BSD ([`licenses/dynarmic.txt`](licenses/dynarmic.txt)) |
 | [fmt](https://github.com/fmtlib/fmt), [mcl](https://github.com/azahar-emu/mcl), [robin-map](https://github.com/Tessil/robin-map), [Zycore](https://github.com/zyantific/zycore-c), [Zydis](https://github.com/zyantific/zydis) | dynarmic's dependencies, linked into `scion.exe` | MIT ([`licenses/`](licenses/)) |
 | [Xbyak](https://github.com/herumi/xbyak) | dynarmic's x86 assembler, linked into `scion.exe` | BSD-3-Clause ([`licenses/xbyak.txt`](licenses/xbyak.txt)) |
 | [LLVM libc++, libc++abi, libunwind](https://github.com/llvm/llvm-project) 18.1.8 | the guest C++ runtime (`lib/libc++.1.dylib`, and libunwind inside `lib/libSystem.B.dylib`) | Apache-2.0 WITH LLVM-exception ([`licenses/llvm.txt`](licenses/llvm.txt)) |

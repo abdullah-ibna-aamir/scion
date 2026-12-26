@@ -27,8 +27,21 @@ const mw_cb kCFTypeDictionaryKeyCallBacks = {0, (void *)1, (void *)1, (void *)1,
 CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef a, CFIndex cap, const void *cb) { return (CFMutableArrayRef)[[NSMutableArray alloc] init]; }
 CFArrayRef CFArrayCreate(CFAllocatorRef a, const void **v, CFIndex n, const void *cb) { return (CFArrayRef)[[NSArray alloc] initWithObjects:(id *)v count:(NSUInteger)n]; }
 CFMutableArrayRef CFArrayCreateMutableCopy(CFAllocatorRef a, CFIndex cap, CFArrayRef s) { return (CFMutableArrayRef)[(NSArray *)s mutableCopy]; }
-const void *CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) { return [(NSArray *)a objectAtIndex:(NSUInteger)i]; }
-void CFArrayGetValues(CFArrayRef a, CFRange r, const void **v) { [(NSArray *)a getObjects:(id *)v range:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)]; }
+/* CoreText's table tags are pointer-sized integers, not retained CF objects. */
+@interface _MWRawTagArray : NSArray @end
+@implementation _MWRawTagArray
+- (id)copyWithZone:(NSZone *)zone { return [self retain]; }
+@end
+CFArrayRef _mwCFArrayCreateRawTags(const uint32_t *tags, size_t n) {
+    NSMutableArray *a=[NSMutableArray array];
+    for(size_t i=0;i<n;i++) [a addObject:@(tags[i])];
+    return (CFArrayRef)[[_MWRawTagArray alloc] initWithArray:a];
+}
+const void *CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) {
+    id v=[(NSArray *)a objectAtIndex:(NSUInteger)i];
+    return [(id)a isKindOfClass:[_MWRawTagArray class]] ? (const void *)(uintptr_t)[v unsignedLongLongValue] : (const void *)v;
+}
+void CFArrayGetValues(CFArrayRef a, CFRange r, const void **v) { if ([(id)a isKindOfClass:[_MWRawTagArray class]]) { for(CFIndex i=0;i<r.length;i++) v[i]=CFArrayGetValueAtIndex(a,r.location+i); return; } [(NSArray *)a getObjects:(id *)v range:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)]; }
 void CFArrayAppendValue(CFMutableArrayRef a, const void *v) { [(NSMutableArray *)a addObject:(id)v]; }
 void CFArrayInsertValueAtIndex(CFMutableArrayRef a, CFIndex i, const void *v) { [(NSMutableArray *)a insertObject:(id)v atIndex:(NSUInteger)i]; }
 void CFArraySetValueAtIndex(CFMutableArrayRef a, CFIndex i, const void *v) {
