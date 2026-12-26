@@ -47,6 +47,7 @@ extern const CFStringRef kCTFontNameAttribute, kCTFontDisplayNameAttribute, kCTF
     kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSlantTrait,
     kCTFontCopyrightNameKey, kCTFontFamilyNameKey, kCTFontSubFamilyNameKey, kCTFontStyleNameKey, kCTFontUniqueNameKey,
     kCTFontFullNameKey, kCTFontVersionNameKey, kCTFontPostScriptNameKey;
+extern const CFStringRef kCTFontEnabledAttribute, kCTFontCollectionRemoveDuplicatesOption;
 CTFontRef CTFontCreateWithName(CFStringRef _Nullable name, CGFloat size, const CGAffineTransform *_Nullable matrix);
 CTFontRef CTFontCreateWithNameAndOptions(CFStringRef name, CGFloat size, const CGAffineTransform *_Nullable matrix, CFOptionFlags options);
 CTFontRef CTFontCreateWithFontDescriptor(CTFontDescriptorRef d, CGFloat size, const CGAffineTransform *_Nullable matrix);
@@ -91,6 +92,9 @@ CTFontDescriptorRef _Nullable CTFontDescriptorCreateMatchingFontDescriptor(CTFon
 
 CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef _Nullable options);
 CFArrayRef _Nullable CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef c);
+CTFontCollectionRef CTFontCollectionCreateWithFontDescriptors(CFArrayRef _Nullable descriptors, CFDictionaryRef _Nullable options);
+CFArrayRef _Nullable CTFontCollectionCreateMatchingFontDescriptorsForFamily(CTFontCollectionRef c, CFStringRef family, CFDictionaryRef _Nullable options);
+CFArrayRef _Nullable CTFontCopyDefaultCascadeListForLanguages(CTFontRef f, CFArrayRef _Nullable languages);
 
 /* registering font files: they are usable by name (PostScript or family) for the rest of the process */
 typedef CF_ENUM(uint32_t, CTFontManagerScope) { kCTFontManagerScopeNone = 0, kCTFontManagerScopeProcess = 1,

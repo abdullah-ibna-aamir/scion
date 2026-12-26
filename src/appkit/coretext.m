@@ -22,6 +22,7 @@ K(kCTBaselineOffsetAttributeName, "CTBaselineOffset") K(kCTVerticalFormsAttribut
 K(kCTLanguageAttributeName, "NSLanguage") K(kCTWritingDirectionAttributeName, "NSWritingDirection")
 K(kCTFontNameAttribute, "NSFontNameAttribute") K(kCTFontDisplayNameAttribute, "NSFontVisibleNameAttribute") K(kCTFontFamilyNameAttribute, "NSFontFamilyAttribute")
 K(kCTFontStyleNameAttribute, "NSFontFaceAttribute") K(kCTFontTraitsAttribute, "NSCTFontTraitsAttribute") K(kCTFontSizeAttribute, "NSFontSizeAttribute")
+K(kCTFontEnabledAttribute, "NSCTFontEnabledAttribute")
 K(kCTFontMatrixAttribute, "NSFontMatrixAttribute") K(kCTFontURLAttribute, "NSCTFontFileURLAttribute") K(kCTFontFeatureSettingsAttribute, "NSCTFontFeatureSettingsAttribute")
 K(kCTFontSymbolicTrait, "NSCTFontSymbolicTrait") K(kCTFontWeightTrait, "NSCTFontWeightTrait") K(kCTFontWidthTrait, "NSCTFontProportionTrait")
 K(kCTFontSlantTrait, "NSCTFontSlantTrait")
@@ -929,9 +930,14 @@ CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef o) 
     /* CTFontManagerCopyAvailablePostScriptNames already removes duplicates. */
     return (CTFontCollectionRef)CTFontManagerCopyAvailablePostScriptNames();
 }
+static BOOL font_collection_remove_duplicates(NSDictionary *options) {
+    /* Keep the local exported key stable; accept the upstream spelling too. */
+    id value = [options objectForKey:(id)kCTFontCollectionRemoveDuplicatesOption] ?: [options objectForKey:@"NSCTFontCollectionRemoveDuplicatesOption"];
+    return [value respondsToSelector:@selector(boolValue)] && [value boolValue];
+}
 static CFArrayRef matching_descriptors(CTFontCollectionRef c, NSString *family, NSDictionary *options) {
     if (!c) return NULL;
-    BOOL unique = [options[(id)kCTFontCollectionRemoveDuplicatesOption] boolValue];
+    BOOL unique = font_collection_remove_duplicates(options);
     NSMutableArray *a = [[NSMutableArray alloc] init];
     for (NSString *n in (NSArray *)c) {
         if (family && [font_family(n) caseInsensitiveCompare:family] != NSOrderedSame) continue;
@@ -945,6 +951,74 @@ CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef c) 
 }
 CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CTFontCollectionRef c, CFStringRef family, CFDictionaryRef options) {
     return matching_descriptors(c, (NSString *)family, (NSDictionary *)options);
+}
+/* Match the query against Scion's actual advertised font faces. In this
+ * representation a collection holds PostScript names. Never synthesize
+ * the four styles of a family merely because a family was requested. */
+/* Do not silently broaden a query with an unimplemented selector (e.g. a
+ * numeric weight, a URL or variation). A point size is not a face selector.
+ * The guest has an advertised-name inventory, not a full SFNT match engine. */
+static BOOL font_collection_query_supported(NSFontDescriptor *query) {
+    for (id key in query.fontAttributes) {
+        if (![key isEqual:(id)kCTFontNameAttribute] && ![key isEqual:(id)kCTFontFamilyNameAttribute] &&
+            ![key isEqual:(id)kCTFontStyleNameAttribute] && ![key isEqual:(id)kCTFontSizeAttribute] &&
+            ![key isEqual:(id)kCTFontTraitsAttribute] && ![key isEqual:(id)kCTFontEnabledAttribute]) return NO;
+    }
+    id traits = [query objectForKey:(id)kCTFontTraitsAttribute];
+    if (traits && ![traits isKindOfClass:[NSDictionary class]]) return NO;
+    for (id key in (NSDictionary *)traits) if (![key isEqual:(id)kCTFontSymbolicTrait]) return NO;
+    id bits = [traits objectForKey:(id)kCTFontSymbolicTrait];
+    if (bits && ![bits isKindOfClass:[NSNumber class]]) return NO;
+    return YES;
+}
+static BOOL font_collection_query_matches(NSFontDescriptor *query, NSString *name) {
+    id requestedName = [query objectForKey:(id)kCTFontNameAttribute];
+    id requestedFamily = [query objectForKey:(id)kCTFontFamilyNameAttribute];
+    id requestedStyle = [query objectForKey:(id)kCTFontStyleNameAttribute];
+    if (requestedName && (![requestedName isKindOfClass:[NSString class]] ||
+        [name caseInsensitiveCompare:requestedName] != NSOrderedSame)) return NO;
+    NSString *family = font_family(name);
+    if (requestedFamily && (![requestedFamily isKindOfClass:[NSString class]] || !family ||
+        [family caseInsensitiveCompare:requestedFamily] != NSOrderedSame)) return NO;
+    if (requestedStyle) {
+        if (![requestedStyle isKindOfClass:[NSString class]]) return NO;
+        NSString *face = [font_face(name) stringByReplacingOccurrencesOfString:@" " withString:@""];
+        NSString *style = [requestedStyle stringByReplacingOccurrencesOfString:@" " withString:@""];
+        if (!face || [face caseInsensitiveCompare:style] != NSOrderedSame) return NO;
+    }
+    id traits = [query objectForKey:(id)kCTFontTraitsAttribute];
+    if (traits && ![traits isKindOfClass:[NSDictionary class]]) return NO;
+    id bits = [traits objectForKey:(id)kCTFontSymbolicTrait];
+    if (bits) {
+        if (![bits isKindOfClass:[NSNumber class]]) return NO;
+        CTFontSymbolicTraits required = [bits unsignedIntValue];
+        if (required) {
+            NSFont *actual = [NSFont fontWithName:name size:13];
+            if (!actual || (CTFontGetSymbolicTraits((CTFontRef)actual) & required) != required) return NO;
+        }
+    }
+    id enabled = [query objectForKey:(id)kCTFontEnabledAttribute];
+    /* Our enumeration contains available faces, not a disabled-font registry. */
+    if (enabled && (![enabled respondsToSelector:@selector(boolValue)] || ![enabled boolValue])) return NO;
+    return YES;
+}
+CTFontCollectionRef CTFontCollectionCreateWithFontDescriptors(CFArrayRef d, CFDictionaryRef o) {
+    BOOL unique = font_collection_remove_duplicates((NSDictionary *)o);
+    NSMutableArray *matches = [[NSMutableArray alloc] init];
+    NSArray *names = (NSArray *)CTFontManagerCopyAvailablePostScriptNames();
+    /* A NULL/empty query retains the upstream empty-collection behavior.
+       This is the supported name/family/style/symbolic-traits subset, not
+       a complete implementation of CoreText's font-matching engine. */
+    for (id query in (NSArray *)d) {
+        if (![query isKindOfClass:[NSFontDescriptor class]] || !font_collection_query_supported(query)) continue;
+        for (id name in names) {
+            if (![name isKindOfClass:[NSString class]] || ![name length]) continue;
+            if (font_collection_query_matches(query, name) && (!unique || ![matches containsObject:name]))
+                [matches addObject:name];
+        }
+    }
+    [names release];
+    return (CTFontCollectionRef)matches;
 }
 CFArrayRef CTFontCopyDefaultCascadeListForLanguages(CTFontRef f, CFArrayRef languages) {
     if (!f) return NULL;

@@ -290,6 +290,7 @@ double CGDisplayModeGetRefreshRate(CGDisplayModeRef m) { return m ? ((_MWDisplay
 size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { return m ? ((_MWDisplayMode *)m)->_w : 0; }
 size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { return m ? ((_MWDisplayMode *)m)->_h : 0; }
 void CGDisplayModeRelease(CGDisplayModeRef m) { if (m) [(id)m release]; }
+CGDisplayModeRef CGDisplayModeRetain(CGDisplayModeRef m) { return (CGDisplayModeRef)[(id)m retain]; }
 
 /* ======================================================================= CVDisplayLink: a thread that waits for each refresh */
 struct __CVDisplayLink {

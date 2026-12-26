@@ -90,6 +90,7 @@ typedef struct CGDisplayMode *CGDisplayModeRef;
 CGDisplayModeRef CGDisplayCopyDisplayMode(CGDirectDisplayID d);
 double CGDisplayModeGetRefreshRate(CGDisplayModeRef m);
 size_t CGDisplayModeGetWidth(CGDisplayModeRef m); size_t CGDisplayModeGetHeight(CGDisplayModeRef m);
+CGDisplayModeRef CGDisplayModeRetain(CGDisplayModeRef m);
 void CGDisplayModeRelease(CGDisplayModeRef m);
 /* ---------------------------------------------------------------- 2D drawing */
 typedef struct __attribute__((objc_bridge_mutable(id))) CGPath *CGMutablePathRef;
