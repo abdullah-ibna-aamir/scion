@@ -10,10 +10,12 @@
 | Original bundled CLI | 4/4: version, help, empty extension list, list with one metadata-only fixture. No extension code was executed. |
 | Why its user-directory watcher failed at startup | All 12 expected CoreFoundation lookups succeeded, but all six documented FSEvents imports were missing from the CoreServices framework handle. The ordinary directory existed; the ENOENT did not mean it was missing. |
 | Evidence of a real fix | 18/18 public lookups and 4/4 scope controls passed. The original app's bundled Node registered a nonrecursive watcher and received a real content-change event on a disposable file. The corresponding error disappeared from the app's own startup log. |
-| Real desktop after that fix | One visible window. At 3, 6, and 9 seconds, each observation sampled 36,344 window-interior points and found one color. No renderer log and no readable workbench observed. The separate missing login shell is not established as the cause. |
+| The publisher's workbench resources | The original app's Node runtime located its real executable, resolved its real HTML's relative script and stylesheet links and read the HTML, CSS, bootstrap JS and 27,177,347-byte editor module through canonical file URLs. The contents matched the original bundle byte-for-byte. |
+| Real desktop on the final runtime | Under the app's documented trace logging, the main process explicitly attempted to load its window. More than 32 seconds later its log still contained no window-ready event. No resource rejection, resource-not-found error, failed-load notification or renderer log. At 3, 6, and 9 seconds after the window appeared, each observation sampled 37,288 interior points and reported one color. One window, no usable editor. |
+| Independent Chromium resource check | In a fresh Electron 43.8.13 app (same framework version as VS Code), the ordinary public file-protocol handler served three exact test-owned URLs to a sandboxed renderer. CSS and JS executed, and the live view changed its title after confirming DOM and style effects. No additional scheme capabilities or security exceptions were registered. Not a test of the full VS Code module startup. |
 | Exact desktop-from-DMG release gate | **Not passed.** Verified disk-image ingestion and a staged .app desktop run are distinct. Neither proves direct desktop launch from the original DMG. |
 
-The initial safe GUI observation used the scoped watch fix before the later Foundation/font-only batch. The final combined runtime below was tested with the full ordinary suite, the original app's CLI and the bundled Node watcher. Do not describe those tests as another full VS Code desktop run.
+The earlier post-fix real desktop run showed the same blank result (36,344 interior samples each time). In the later trace the optional managed-settings.json was simply absent, not an error registering a watcher on an existing directory. The missing optional login shell is not established as the cause. No inference about a particular renderer fault is justified by these observations.
 
 ## Ordinary application compatibility
 
@@ -23,9 +25,13 @@ The official-app tests use isolated app-owned synthetic data and leave the guest
 - Graphics: supplementary glyphs, attributed scalar boundaries and kerning; 1x/2x measurement and pixel output; font coverage and sparse Unicode character-set bitmap round trips.
 - AppKit: local accessibility, numeric slider state, synthetic document editor, undo, layout, menu, local pasteboard, file-dialog filter mapping, keyboard and event dispatch. Guided interactive file pickers were not certified.
 - POSIX stream prerequisites: all 23 pipe/redirection and terminal error assertions passed. This does not prove interactive terminal support.
-- Unresolved: the independent native vnode file-watcher fixture does not reliably observe rapid content/parent changes. Ordinary public Node directory registration and a change callback now work, but the broader Node fixture saw only a rename event, not the expected change for an in-place same-size edit of the watched file. It stops at that failing check. No missing event has been treated as a pass.
+- The raw native vnode fixture still misses parent or rapid-write notifications on some transitions. The standalone original-app Node V2 fixture **passed** directory and file watch registration, callbacks, in-place edit, rename, delete, reopen, close and cleanup. macOS Node's kqueue adapter can report a same-length edit as **rename** for the watched file: it maps NOTE_WRITE alone to UV_RENAME, unlike NOTE_EXTEND. V2 accepts either documented JS event category for that case, checks the correct path, exact bytes and unchanged size, and keeps strict growth checks. It does not weaken the independently failing raw vnode case.
 
 The acceptance ledger's 35 portable tests verify the ledger itself, **not the editor**. Editor evidence must come from the official visible workbench, including opening, modifying, saving and reopening a file; the actual integrated terminal and language features; and genuine direct-DMG provenance. See [acceptance instructions](../tests/windows-arm64/vscode-acceptance/README.md).
+
+## Where investigation stops
+
+At the observed boundary the publisher's main process has requested the real window, but the workbench has not reported ready. This is a current technical blocker, not proof of a particular missing macOS API. The resource files, file-URL conversion and the independent ordinary Chromium resource path tested successfully; changing their implementation, papering over an optional warning, or rerunning the same blank launch would not be justified. The acceptance harness cannot certify a blank window. Keep the isolation unchanged, preserve the official app, do not fabricate a readiness event, and do not publish this checkpoint as functioning VS Code. A useful next input is a version-matched upstream fix or a new ordinary app-owned startup error that identifies a specific public API. No internal transport or security diagnostics were part of this investigation.
 
 ## Reproduction and artifact identities
 
@@ -34,6 +40,7 @@ Run the trusted, project-local Windows ARM64 build with the supplied pinned comp
 ```powershell
 .\tests\windows-arm64\run.ps1 -Llvm <llvm-directory> -Scion <native-runtime>\scion.exe -OutDir <new-scratch> -OrdinaryGuiOnly
 .\tests\windows-arm64\probe-electron-cli.ps1 -App '<verified Visual Studio Code.app>' -Scion <native-runtime>\scion.exe -OutDir <separate-scratch>
+.\tests\windows-arm64\probe-vscode-workbench-file-urls.ps1 -App '<verified Visual Studio Code.app>' -Scion <native-runtime>\scion.exe -OutDir <separate-scratch>
 python -m unittest discover -s tests/windows-arm64/vscode-acceptance -p test_acceptance.py
 ```
 

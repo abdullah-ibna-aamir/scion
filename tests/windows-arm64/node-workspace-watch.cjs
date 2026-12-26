@@ -87,7 +87,12 @@ async function main() {
   assert.equal(docStart, 0, 'new file watch should be idle');
   const beforeEdit = await idle(dir);
   fs.writeFileSync(file, 'edit', { flag: 'r+' }); // overwrite without truncate or extension
-  await event(doc, docStart, 'in-place content edit (file)', ['change'], [path.basename(file)]);
+  // Darwin's libuv kqueue adapter maps NOTE_ATTRIB or NOTE_EXTEND to
+  // change; NOTE_WRITE by itself maps to rename. An unchanged pathname and
+  // verified same-length new contents are the portable editor observation.
+  // https://raw.githubusercontent.com/nodejs/node/v24.22.3/deps/uv/src/unix/kqueue.c
+  await event(doc, docStart, 'in-place content edit (file)', ['change', 'rename'], [path.basename(file)]);
+  assert.equal(fs.statSync(file).size, 4, 'same-size overwrite');
   await event(dir, beforeEdit, 'in-place content edit (directory)', ['change', 'rename'], [path.basename(file)]);
   assert.equal(fs.readFileSync(file, 'utf8'), 'edit');
   await idle(doc);

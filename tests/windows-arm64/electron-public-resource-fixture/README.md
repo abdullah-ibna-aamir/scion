@@ -1,0 +1,3 @@
+# Allowlisted Electron resource route
+
+Use a disposable copy of the verified Electron ARM64 distribution (not VS Code). Its public `registerFileProtocol` callback maps three exact URLs to three test-owned files inside the app. No scheme capabilities, browser security settings, host registration or app isolation settings are changed; sandboxing stays enabled, Node integration stays off, outbound network is not used, and the page has a restrictive CSP. Absolute resource URLs deliberately avoid conflating this with relative URL support in standard schemes. A successful `document-ready` requires the page, CSS and JavaScript to load and for the expected DOM/CSS change to occur. This is not certification of VS Code's own scheme or ESM/workbench.
