@@ -33,7 +33,8 @@ param(
     [switch] $IsolateChildren,
     [switch] $ReuseBundle,
     [switch] $ShortProfile,
-    [switch] $SoftwareRendering
+    [switch] $SoftwareRendering,
+    [ValidatePattern('^[a-f0-9]{12}$')][string]$AcceptanceNonce
 )
 $ErrorActionPreference = 'Stop'
 if ($ReuseBundle -and !$IsolateChildren) { throw 'ReuseBundle requires IsolateChildren' }
@@ -81,6 +82,23 @@ $start.RedirectStandardError = $true
 $start.RedirectStandardInput = $true
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $p = [Diagnostics.Process]::Start($start)
+# Capture the actual ordinary launcher arguments and process identity.
+# This launcher takes an extracted .app, never an original DMG.
+$created=$null
+try { $created=([DateTimeOffset]$p.StartTime).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffzzz') } catch {}
+# Record exact arguments only for an explicit synthetic acceptance run.
+$initialArg=$null;$launchArgs=@()
+if ($AcceptanceNonce) {
+    $initialArg=$start.ArgumentList[0]
+    $launchArgs=@($start.ArgumentList | ForEach-Object { [string]$_ })
+}
+$launchProvenance=[ordered]@{
+    schema=1; run_nonce=$AcceptanceNonce; launch_kind='staged-official-app'; mode='desktop'
+    node_mode=($start.Environment.ContainsKey('ELECTRON_RUN_AS_NODE') -and $start.Environment['ELECTRON_RUN_AS_NODE'] -eq '1')
+    initial_input_argument=$initialArg; arguments=$launchArgs
+    pid=$p.Id; process_created_utc=$created
+    automatic_window_report_seconds=$WindowReportSeconds
+}
 $stdout = [IO.File]::Create("$run\stdout.txt")
 $stderr = [IO.File]::Create("$run\stderr.txt")
 try {
@@ -113,6 +131,7 @@ $windows = [regex]::Match($out,'APP OK: (\d+) visible windows')
 $visible = if ($windows.Success) { [int]$windows.Groups[1].Value } else { $null }
 $report = [ordered]@{
     app = $bundle.Name
+    launch_provenance = $launchProvenance
     host_sha256 = (Get-FileHash -LiteralPath $hostPath).Hash
     elapsed_ms = $watch.ElapsedMilliseconds
     window_report_seconds = $WindowReportSeconds

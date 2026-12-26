@@ -28,17 +28,29 @@ class Harness(unittest.TestCase):
  def audit(self,core_only=False):return self.audit_report(core_only)[0]
  def start(self,kind='staged-official-app'):
     self.rec('dmg-source',evidence=self.source);self.rec('window',launch_kind=kind)
- def direct_receipt(self,**overrides):
-    # Synthetic producer output: not a real executable launch or native proof.
+ def direct_provenance(self,**overrides):
+    # Synthetic trusted-launcher result fields, never native evidence.
     proof=dict(schema=1,run_nonce=self.n,launch_kind='direct-dmg',mode='desktop',node_mode=False,
-               initial_input_argument=str(self.dmg),verified_before_launch=True,
-               metadata_matches=True,macho_arm64=True,app_version=self.m['version'],
-               app_commit=self.m['commit'],dmg_sha256=self.m['dmg_hash'],dmg_size=self.dmg.stat().st_size,
-               host_sha256=self.m['host_hash'],pid=self.w['pid'],process_created_utc=self.w['created'],
-               gui_trace_sha256=h.digest(self.trace))
+               initial_input_argument=str(self.dmg),arguments=[str(self.dmg)],
+               supported_isolated_desktop_launch=True,automatic_window_report_seconds=0,
+               verified_before_launch=True,metadata_matches=True,macho_arm64=True,
+               app_version=self.m['version'],app_commit=self.m['commit'],
+               dmg_sha256=self.m['dmg_hash'],dmg_size=self.dmg.stat().st_size,
+               pid=self.w['pid'],process_created_utc=self.w['created'])
     proof.update(overrides);return proof
+ def set_provenance(self,proof):
+    j=h.read_json(self.result);j['launch_provenance']=proof;self.result.write_text(json.dumps(j))
  def set_receipt(self,proof):
     j=h.read_json(self.result);j['direct_dmg_launch']=proof;self.result.write_text(json.dumps(j))
+ def produce(self):
+    original=self.result.read_bytes()
+    out=io.StringIO()
+    with contextlib.redirect_stdout(out):
+        self.assertEqual(h.produce_direct_receipt(N(run=self.run,launch_result=self.result,evidence=self.trace)),0)
+    info=json.loads(out.getvalue());self.assertTrue(info['core_ui_pass_not_asserted'])
+    self.assertEqual(original,self.result.read_bytes())
+    self.produced=Path(info['result'])
+    return self.produced
  def assert_partial(self,status):
     rc,report=self.audit_report()
     self.assertEqual(rc,1);self.assertEqual(report['passed'],13)
@@ -67,15 +79,22 @@ class Harness(unittest.TestCase):
         self.start()
         with self.assertRaises(ValueError):self.rec('workbench','wrong')
         with self.assertRaises(ValueError):self.rec('workbench','SCION_WORKBENCH_'+self.n,attest=False)
- def mocked_workflow(self,kind='staged-official-app',proof=None,finish=True):
-    if proof is not None:self.set_receipt(proof)
+ def mocked_workflow(self,kind='staged-official-app',proof=None,finish=True,reject=False):
+    if proof is not None:self.set_provenance(proof)
     with patch.object(h,'observe',return_value=self.w),patch.object(h,'gone',return_value=True):
         self.start(kind);self.rec('workbench','SCION_WORKBENCH_'+self.n);self.rec('secondary','SCION_SECONDARY_'+self.n);self.rec('selection-menu','select_'+self.n)
         with self.assertRaises(ValueError):self.rec('save','edited_'+self.n)
         (self.run/'workspace/fixture.txt').write_text(self.f['edited']);self.rec('save','edited_'+self.n);self.rec('resize-before')
         with self.assertRaises(ValueError):self.rec('resize-after','edited_'+self.n)
         with patch.object(h,'observe',return_value=dict(self.w,width=900)):self.rec('resize-after','edited_'+self.n)
-        self.rec('language-feature','scionProof_'+self.n);self.rec('terminal','SCION_TERMINAL_'+self.n);self.rec('close');self.rec('native-trace',evidence=self.trace,launch_result=self.result)
+        self.rec('language-feature','scionProof_'+self.n);self.rec('terminal','SCION_TERMINAL_'+self.n);self.rec('close')
+        record_result=self.result
+        if proof is not None:
+            if reject:
+                with self.assertRaises(ValueError):self.produce()
+                self.assertEqual(list(self.result.parent.glob('gui-result-direct-*.json')),[])
+            else:record_result=self.produce()
+        self.rec('native-trace',evidence=self.trace,launch_result=record_result)
         if finish:self.rec('reopen','edited_'+self.n)
  def test_mocked_staged_workflow_remains_core_only(self):
     self.mocked_workflow()
@@ -85,16 +104,16 @@ class Harness(unittest.TestCase):
  def test_claimed_direct_launch_without_receipt_is_partial(self):
     self.mocked_workflow('direct-dmg');self.assert_partial('BLOCKED')
  def test_staged_workflow_cannot_be_promoted_by_direct_receipt(self):
-    self.mocked_workflow('staged-official-app',self.direct_receipt());self.assert_partial('BLOCKED')
+    self.mocked_workflow('staged-official-app',self.direct_provenance(),reject=True);self.assert_partial('BLOCKED')
  def test_mocked_direct_workflow_needs_complete_core(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(),finish=False)
+    self.mocked_workflow('direct-dmg',self.direct_provenance(),finish=False)
     rc,report=self.audit_report()
     self.assertEqual(rc,1);self.assertFalse(report['core_acceptance_pass'])
     self.assertTrue(report['direct_dmg_acceptance_pass'])
     self.assertFalse(report['exact_target_acceptance_pass'])
     self.assertEqual(report['passed'],12)
  def test_mocked_direct_workflow_complete(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt())
+    self.mocked_workflow('direct-dmg',self.direct_provenance())
     rc,report=self.audit_report()
     self.assertEqual(rc,0);self.assertTrue(report['core_acceptance_pass'])
     self.assertTrue(report['direct_dmg_acceptance_pass'])
@@ -104,30 +123,67 @@ class Harness(unittest.TestCase):
     (self.run/'workspace/fixture.txt').write_text('not the recorded edit')
     self.assertEqual(self.audit(),1)
  def test_false_receipt_is_invalid(self):
-    self.mocked_workflow('direct-dmg',False);self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',False,reject=True);self.assert_partial('BLOCKED')
  def test_node_mode_not_desktop(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(node_mode=True));self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',self.direct_provenance(node_mode=True),reject=True);self.assert_partial('BLOCKED')
  def test_staged_initial_input_is_invalid(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(initial_input_argument=str(self.dmg.with_suffix('.app'))));self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',self.direct_provenance(initial_input_argument=str(self.dmg.with_suffix('.app'))),reject=True);self.assert_partial('BLOCKED')
  def test_wrong_app_commit(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(app_commit='b'*40));self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',self.direct_provenance(app_commit='b'*40),reject=True);self.assert_partial('BLOCKED')
  def test_wrong_source_hash(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(dmg_sha256='0'*64));self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',self.direct_provenance(dmg_sha256='0'*64),reject=True);self.assert_partial('BLOCKED')
  def test_wrong_host(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(host_sha256='0'*64));self.assert_partial('INVALID')
+    j=h.read_json(self.result);j['host_sha256']='0'*64;self.result.write_text(json.dumps(j))
+    self.assertFalse(h.gui_ok(self.run,self.m,self.trace,self.result))
  def test_wrong_run(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(run_nonce='0'*12));self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',self.direct_provenance(run_nonce='0'*12),reject=True);self.assert_partial('BLOCKED')
  def test_wrong_pid(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(pid=self.w['pid']+1));self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',self.direct_provenance(pid=self.w['pid']+1),reject=True);self.assert_partial('BLOCKED')
  def test_wrong_process_time(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(process_created_utc='2000-01-01T00:00:00+00:00'));self.assert_partial('INVALID')
- def test_wrong_trace_digest(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt(gui_trace_sha256='0'*64));self.assert_partial('INVALID')
+    self.mocked_workflow('direct-dmg',self.direct_provenance(process_created_utc='2000-01-01T00:00:00+00:00'),reject=True);self.assert_partial('BLOCKED')
+ def test_trace_changed_after_production(self):
+    self.mocked_workflow('direct-dmg',self.direct_provenance())
+    self.trace.write_text(self.trace.read_text()+'changed')
+    self.assert_partial('INVALID')
+ def test_raw_launcher_result_changed_after_production(self):
+    self.mocked_workflow('direct-dmg',self.direct_provenance())
+    self.set_provenance(self.direct_provenance(automatic_window_report_seconds=1))
+    self.assert_partial('INVALID')
+ def test_unsupported_direct_launcher_path(self):
+    self.mocked_workflow('direct-dmg',self.direct_provenance(supported_isolated_desktop_launch=False),reject=True)
+    self.assert_partial('BLOCKED')
+ def test_automatic_window_count_probe_rejected(self):
+    self.mocked_workflow('direct-dmg',self.direct_provenance(automatic_window_report_seconds=3),reject=True)
+    self.assert_partial('BLOCKED')
+ def test_cli_only_invocation_rejected(self):
+    self.mocked_workflow('direct-dmg',self.direct_provenance(arguments=[str(self.dmg),'--version']),reject=True)
+    self.assert_partial('BLOCKED')
+ def test_staged_launch_record_rejected_even_with_direct_label(self):
+    self.mocked_workflow('direct-dmg',self.direct_provenance(launch_kind='staged-official-app'),reject=True)
+    self.assert_partial('BLOCKED')
+ def test_node_launch_record_rejected_even_with_direct_label(self):
+    self.mocked_workflow('direct-dmg',self.direct_provenance(launch_kind='direct-dmg-node',mode='node',node_mode=True),reject=True)
+    self.assert_partial('BLOCKED')
+ def test_pinned_original_file_changed_rejected(self):
+    with patch.object(h,'observe',return_value=self.w):
+        self.start('direct-dmg')
+        self.set_provenance(self.direct_provenance())
+    self.dmg.write_bytes(b'changed after init')
+    with self.assertRaises(ValueError):self.produce()
+    self.assertEqual(list(self.result.parent.glob('gui-result-direct-*.json')),[])
+ def test_unproduced_operator_receipt_rejected(self):
+    self.set_receipt(self.direct_provenance())
+    self.mocked_workflow('direct-dmg')
+    self.assert_partial('INVALID')
+ def test_production_after_native_trace_rejected(self):
+    self.mocked_workflow('direct-dmg')
+    self.set_provenance(self.direct_provenance())
+    with self.assertRaises(ValueError):self.produce()
  def test_receipt_added_after_acceptance_is_invalid(self):
     self.mocked_workflow('direct-dmg')
-    self.set_receipt(self.direct_receipt());self.assert_partial('INVALID')
+    self.set_receipt(self.direct_provenance());self.assert_partial('INVALID')
  def test_legacy_manifest_can_audit_core_but_not_direct(self):
-    self.mocked_workflow('direct-dmg',self.direct_receipt())
+    self.mocked_workflow('direct-dmg',self.direct_provenance())
     m=h.read_json(self.run/'manifest.json');m['schema']=1
     m.pop('original_dmg_path');m.pop('original_dmg_size')
     (self.run/'manifest.json').write_text(json.dumps(m))

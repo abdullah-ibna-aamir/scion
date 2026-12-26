@@ -9,7 +9,7 @@ or changes sandbox/security settings.
 ## Validation
 
 Python 3.9+; use the same current Scion native ARM64 build throughout the run.
-Twenty-six portable harness-logic tests pass on Linux with synthetic files/mock
+Thirty-five portable harness-logic tests pass on Linux with synthetic files/mock
 window facts (`python -m unittest -v test_acceptance`), including direct-source receipt checks. No case from the actual
 VS Code application is claimed passed by this cloud-only work. On Windows the
 harness itself additionally checks OS ARM64, the selected process's public
@@ -41,7 +41,8 @@ Do not select an existing editor, another process or an unrelated window.
 dimensions and handle, and records nothing.
 
 Run the repo's existing `tests/windows-arm64/probe-vscode-dmg.ps1` using the
-same verified digest, version, commit and Scion binary, with `-OutDir "$R\launch"`.
+same verified digest, version, commit and Scion binary, with `-OutDir "$R\launch"`
+and the optional `-AcceptanceNonce $N` for its launcher metadata.
 It performs the original DMG entry-point/metadata check in Node mode,
 **not** the desktop editor or the direct-DMG desktop launch gate. Capture its **actual** result.json path as `$DmgProbeResult`.
 
@@ -53,7 +54,7 @@ Launch the actual unmodified official app through the existing trusted Scion
 GUI launcher with its existing isolated children and disposable profile.
 Place its stdout/stderr and result.json beneath `$R\launch`. For the existing
 `scripts/probe-win-arm64.ps1`, the input is the publisher-verified extracted
-.app, `-OutDir "$R\launch"`, `-WindowReportSeconds 0` (no automatic small
+.app, `-OutDir "$R\launch"`, `-AcceptanceNonce $N`, `-WindowReportSeconds 0` (no automatic small
 window-report exit), `-File "$W\fixture.txt"`, and a bounded timeout (e.g. 300s).
 Keep the existing isolation behavior; do not invent additional workarounds,
 change the official package, or run unrelated profile/workspace inputs.
@@ -136,40 +137,84 @@ editing, start a new run. Legacy schema-1 run manifests can be audited for the
 core workflow but do not pin the original DMG input and cannot pass the
 direct-DMG gate; create a new run.
 
-### Direct-DMG desktop launcher receipt (required, not yet produced)
+### Direct-DMG desktop provenance producer (fail closed)
 
-An actual supported direct-DMG desktop launcher must produce a
-`direct_dmg_launch` object in **its own actual GUI result.json** before the
-`native-trace` observation is recorded. This is a future evidence producer
-contract, not an instruction to hand-create a passing receipt. Do not
-hand-edit the launcher evidence, mark a Node-mode result as a desktop result,
-or use a staged `.app` with a direct-DMG label.
+The current public launchers now include their actual ordinary process-start
+record in `launch_provenance` in their raw result. Exact arguments are kept
+only for explicit acceptance runs using `-AcceptanceNonce`, not general
+launches. The original-DMG
+archive probe reports **direct-dmg-node**, mode node, with its verified
+source digest and actual invocation. The extracted-app desktop probe reports
+**staged-official-app**, mode desktop, with the actual initial .app
+argument. Both capture Process.Start PID and creation time where available.
+Neither launches a direct original-DMG desktop through the existing
+supported isolated-child GUI workflow. Neither can be promoted into a
+direct desktop receipt. These metadata additions do not change their launch
+behavior. The PowerShell changes need a native Windows validation run.
 
-The trusted launcher must capture the following from the actual verified
-launch, not copy claims from the acceptance report:
+The producer is available for an actual future **supported** original-DMG
+desktop launcher that preserves the existing isolation workflow, obtains
+its facts from normal application launch (not a Node probe, shortened
+window-count probe, or staged app), and captures the actual independent
+launch provenance described below. There is no such verified launcher
+in this checkpoint. Do not manually launch a less restricted variant just
+to generate evidence, modify the official app, or hand-create the required
+launcher fields. For current runs record the direct gate as BLOCKED.
 
-| Receipt field | Required observed value |
+Once an actually supported launcher has been exercised, source/window cases
+recorded, and the genuine test GUI normally closed, run **before recording
+native-trace**:
+
+```powershell
+$Produced = python $H produce-direct-receipt --run "$R" --evidence "$GuiStderr" --launch-result "$RawGuiResult" | ConvertFrom-Json
+```
+
+Check the producer exit code and use the returned `result` path in the
+native-trace step only if the producer succeeded. A failed invocation creates no generated result. This does not
+launch a program, obtain private data, or claim that the core UI passed.
+It writes a new receipt-bearing result beside the raw launcher JSON,
+leaves the raw evidence untouched, and binds the raw result and trace with
+SHA-256. The original pinned DMG is independently hashed again; its identity
+must match the already verified source probe and actual launcher input.
+The producer never opens a source path from a launcher record. The audit
+re-derives the receipt from the preserved raw launch evidence rather than
+trusting a pasted JSON receipt.
+
+### Trusted desktop launch record contract
+
+The raw GUI launch result must satisfy the ordinary native-trace requirements
+as before (ARM64 direct execution, actual visible-window trace, clean untimed
+exit, explicit zero reported renderer losses, empty fatal-error list). A
+supported direct desktop launcher's own generated `launch_provenance` object
+must additionally contain the following. Never synthesize these values to
+satisfy acceptance.
+
+| Launch record field | Required source of evidence |
 | --- | --- |
-| `schema` | Integer 1 |
-| `run_nonce` | Nonce of the acceptance run |
-| `launch_kind`, `mode`, `node_mode` | `direct-dmg`, `desktop`, JSON false |
-| `initial_input_argument` | Original DMG's resolved absolute path, taken from the actual starting launch argument (same canonical path pinned by init) |
-| `verified_before_launch`, `dmg_sha256`, `dmg_size` | JSON true and digest/byte count of that original DMG independently verified immediately before launching |
-| `metadata_matches`, `macho_arm64` | JSON true, verified against the unmodified original app |
-| `app_version`, `app_commit`, `host_sha256` | Actual verified app and native host identities matching the manifest |
-| `pid`, `process_created_utc` | Actual GUI launch process ID and creation time (timezone-aware ISO 8601; compared to the observed window's process identity within 1 ms) |
-| `gui_trace_sha256` | Digest of the completed actual GUI stderr evidence file |
+| `schema`, `run_nonce` | Integer 1 and the nonce of the actual acceptance run |
+| `launch_kind`, `mode`, `node_mode` | Actual `direct-dmg`, `desktop`, JSON false, from the same trusted launcher invocation |
+| `supported_isolated_desktop_launch` | True only from an actually supported direct desktop workflow retaining existing isolation; not an operator toggle or independent security attestation |
+| `automatic_window_report_seconds` | Integer 0: normal desktop run, not automatic window-count exit |
+| `arguments`, `initial_input_argument` | Actual application launch argument list and original first argument, the same canonical original DMG pinned by init; no CLI-only invocation |
+| `verified_before_launch`, `dmg_sha256`, `dmg_size` | Original bytes independently verified immediately before launch |
+| `metadata_matches`, `macho_arm64`, `app_version`, `app_commit` | Actual unmodified directly opened publisher app identity and architecture, independently verified, not copied from expected inputs |
+| `pid`, `process_created_utc` | Actual Process.Start PID and creation time (timezone-aware ISO 8601; compared to observed process identity within 1 ms) |
 
-This same GUI result must satisfy the normal native-trace gate (ARM64 direct
-execution, visible-window trace, clean untimed exit, explicit zero reported
-renderer losses, empty fatal-error list). The source probe must independently
-report a successful, untimed Node result with verified publisher/host
-identities and architecture. The ledger hashes the source and GUI evidence
-files when recording observations, and verifies those hashes again for the
-direct-DMG gate to reject later substitutions. Missing receipt evidence is
-BLOCKED; malformed, mismatched or changed evidence is INVALID. Supported
-direct desktop launch and the resulting receipt must be demonstrated on the
-native test device before any exact-target pass can be claimed.
+The raw result already includes the native host digest. The producer
+requires matching native GUI trace, source probe, host identity, process
+window observation, exact original DMG argument and bytes, publisher
+metadata, and run nonce. It computes the actual GUI trace digest and raw
+result digest itself. It copies only validated launch facts into the
+`direct_dmg_launch` object. Missing receipt evidence remains BLOCKED.
+Malformed, mismatched, unsupported, or changed evidence is rejected.
+Current staged and Node result modes intentionally fail closed.
+
+The source and native-trace observations pin their evidence file digests.
+The producer must finish before recording native-trace, not add a receipt
+after that observation. The final audit verifies the hashes again and
+compares the original launch record and generated result. A normal window,
+launcher exit or generated provenance alone may never satisfy the core
+editor workflow.
 
 Keep all raw logs, the private run manifest and receipts local; the summary
 stores no raw window title, screenshots or original DMG path. Use synthetic

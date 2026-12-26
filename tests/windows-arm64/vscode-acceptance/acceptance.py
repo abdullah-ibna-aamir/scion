@@ -110,14 +110,114 @@ def gui_ok(run,m,trace,result):
         and type(j.get('renderer_losses')) is int and j['renderer_losses']==0
     )
 
-def direct_dmg_gate(run,m,prev,statuses):
-    """Independent launcher provenance for the *same* GUI run.
+def pinned_source(m):
+    path=m.get('original_dmg_path')
+    if m.get('schema')!=2 or not isinstance(path,str) or not Path(path).is_absolute() or Path(path).suffix.lower()!='.dmg':
+        raise ValueError('New acceptance run with pinned original DMG required')
+    return path
 
-    The ordinary source probe starts Node; the operator's launch-kind label
-    is only intent. A future trusted direct-DMG desktop launcher must emit
-    the documented receipt in its actual GUI result, rather than the operator
-    synthesizing one. Keep its private paths out of the summary.
+def source_record_ok(run,m,source):
+    path=under(run,source['evidence'],1024*1024,True)
+    return source.get('outcome')=='PASS' and source_ok(run,m,path) and equal_hex(source.get('evidence_sha256'),digest(path))
+
+def make_direct_receipt(run,m,source,window,trace,raw_result,verify_input=False):
+    """Build a receipt from actual launcher output and independent UI observation.
+
+    Does not launch anything, inspect another process, alter launch settings,
+    or create provenance from a human's launch-kind declaration alone.
+    Current Node and staged GUI launchers are deliberately ineligible.
     """
+    source_path=pinned_source(m)
+    if not source_record_ok(run,m,source):
+        raise ValueError('Verified independent source probe missing or changed')
+    if window.get('outcome')!='PASS' or window.get('launch_kind_operator')!='direct-dmg':
+        raise ValueError('An observed direct-DMG desktop window is required')
+    observed=window['window']
+    if observed.get('title_is_vscode') is not True or observed.get('host_hash')!=m['host_hash']:
+        raise ValueError('Observed window is not the pinned native host')
+    trace=under(run,trace,launch=True)
+    raw_result=under(run,raw_result,4*1024*1024,True)
+    if not gui_ok(run,m,trace,raw_result):
+        raise ValueError('Matching clean native GUI result and visible-window trace required')
+    raw=read_json(raw_result)
+    if 'direct_dmg_launch' in raw:
+        raise ValueError('Expected untouched raw launcher result, not a generated receipt')
+    p=raw.get('launch_provenance')
+    if not isinstance(p,dict) or type(p.get('schema')) is not int or p['schema']!=1:
+        raise ValueError('Trusted launcher did not capture ordinary launch provenance')
+    # Only a supported direct desktop launcher may reach this branch. Current
+    # standard Node and staged .app launchers identify themselves differently.
+    if p.get('launch_kind')!='direct-dmg' or p.get('mode')!='desktop' or p.get('node_mode') is not False:
+        raise ValueError('Launcher ran Node or a staged app, not the original DMG in desktop mode')
+    # This is an explicit requirement of the trusted launcher's existing
+    # workflow, not a permission change or independent security attestation.
+    if p.get('supported_isolated_desktop_launch') is not True:
+        raise ValueError('Supported direct desktop launch with existing isolation not established')
+    if type(p.get('automatic_window_report_seconds')) is not int or p['automatic_window_report_seconds']!=0:
+        raise ValueError('Normal desktop launch, not an automatic window-count probe, required')
+    args=p.get('arguments')
+    invoked=p.get('initial_input_argument')
+    if not (isinstance(args,list) and args and all(isinstance(x,str) for x in args)
+            and isinstance(invoked,str) and args[0]==invoked
+            and os.path.normcase(invoked)==os.path.normcase(source_path)):
+        raise ValueError('Actual initial launch argument is not the pinned original DMG')
+    if any(x.split('=',1)[0] in ('--version','--help','--list-extensions','--status','--install-extension','--uninstall-extension') for x in args[1:]):
+        raise ValueError('CLI-only invocation is not the desktop workflow')
+    if not (
+        p.get('run_nonce')==m['nonce'] and p.get('verified_before_launch') is True
+        and p.get('metadata_matches') is True and p.get('macho_arm64') is True
+        and p.get('app_version')==m['version'] and equal_hex(p.get('app_commit'),m['commit'])
+        and equal_hex(p.get('dmg_sha256'),m['dmg_hash'])
+        and type(m.get('original_dmg_size')) is int and m['original_dmg_size']>0
+        and type(p.get('dmg_size')) is int and p['dmg_size']==m['original_dmg_size']
+    ):
+        raise ValueError('Launch nonce, prelaunch digest, verified app metadata or architecture mismatch')
+
+    pid=p.get('pid')
+    if type(pid) is not int or pid<=0 or pid!=observed.get('pid'):
+        raise ValueError('Launcher PID does not match the actual observed GUI process')
+    created=dt.datetime.fromisoformat(p['process_created_utc'])
+    seen=dt.datetime.fromisoformat(observed['created'])
+    if created.tzinfo is None or seen.tzinfo is None or abs((created-seen).total_seconds())>0.001:
+        raise ValueError('Launcher process creation time does not match the observed GUI process')
+
+    if verify_input:
+        # Only read the explicitly pinned original DMG from init, never a path
+        # from the launcher result. Its prelaunch hash and current bytes must agree.
+        original=Path(source_path).resolve(strict=True)
+        if (os.path.normcase(str(original))!=os.path.normcase(source_path)
+            or not original.is_file() or original.stat().st_size!=m['original_dmg_size']
+            or digest(original)!=m['dmg_hash']):
+            raise ValueError('Pinned original DMG is missing, changed or was replaced')
+    return {
+        'schema':1,'run_nonce':p['run_nonce'],'launch_kind':p['launch_kind'],
+        'mode':p['mode'],'node_mode':p['node_mode'],'initial_input_argument':invoked,
+        'verified_before_launch':p['verified_before_launch'],'metadata_matches':p['metadata_matches'],
+        'macho_arm64':p['macho_arm64'],'app_version':p['app_version'],'app_commit':p['app_commit'],
+        'dmg_sha256':p['dmg_sha256'],'dmg_size':p['dmg_size'],'host_sha256':raw['host_sha256'],
+        'pid':pid,'process_created_utc':p['process_created_utc'],'gui_trace_sha256':digest(trace),
+        'producer_source_result':str(raw_result.relative_to(run)),
+        'producer_source_sha256':digest(raw_result)
+    }
+
+def produce_direct_receipt(a):
+    """Copy the real GUI result with generated receipt; leave raw evidence intact."""
+    run,m,events=load(a.run);prev=latest(events)
+    if 'native-trace' in prev:
+        raise ValueError('Produce before recording native-trace; start a fresh run for different launch evidence')
+    raw=under(run,a.launch_result,4*1024*1024,True)
+    provenance=make_direct_receipt(run,m,prev.get('dmg-source',{}),prev.get('window',{}),
+                                   a.evidence,raw,verify_input=True)
+    combined=read_json(raw)
+    combined['direct_dmg_launch']=provenance
+    output=raw.parent/('gui-result-direct-'+uuid.uuid4().hex[:8]+'.json')
+    write_json(output,combined)
+    print(json.dumps({'status':'PROVENANCE_GENERATED','result':str(output),
+                      'core_ui_pass_not_asserted':True},indent=2))
+    return 0
+
+def direct_dmg_gate(run,m,prev,statuses):
+    """Check independently produced desktop launch provenance for the same GUI run."""
     def result(status,reason):
         return {'status':status,'reason':reason,'passed':status=='PASS'}
 
@@ -134,60 +234,27 @@ def direct_dmg_gate(run,m,prev,statuses):
         return result('BLOCKED','Older run does not pin the original DMG input; create a new acceptance run')
     try:
         native=prev['native-trace']
-        recorded_window=prev['window']['window']
-        source=prev['dmg-source']
         trace=under(run,native['evidence'],launch=True)
-        trace_hash=digest(trace)
         launch_result=under(run,native['launch_result'],4*1024*1024,True)
-        if not (equal_hex(source.get('evidence_sha256'),digest(under(run,source['evidence'],1024*1024,True)))
-                and equal_hex(native.get('evidence_sha256'),trace_hash)
+        if not (source_record_ok(run,m,prev['dmg-source'])
+                and equal_hex(native.get('evidence_sha256'),digest(trace))
                 and equal_hex(native.get('launch_result_sha256'),digest(launch_result))):
             return result('INVALID','Source or GUI evidence changed after its acceptance observation')
-        receipt=read_json(launch_result).get('direct_dmg_launch')
+        combined=read_json(launch_result)
+        receipt=combined.pop('direct_dmg_launch',None)
         if receipt is None:
             return result('BLOCKED','Trusted launcher did not report original-DMG desktop provenance')
-        if not isinstance(receipt,dict) or type(receipt.get('schema')) is not int or receipt['schema']!=1:
+        if not isinstance(receipt,dict):
             return result('INVALID','Malformed direct-DMG launcher receipt')
-
-        # The path is copied from the actual initial GUI-launch argument by the
-        # launcher. Never open a path supplied by the receipt or expose it.
-        source_path=m.get('original_dmg_path')
-        invoked_path=receipt.get('initial_input_argument')
-        if not (isinstance(source_path,str) and isinstance(invoked_path,str)
-                and Path(source_path).is_absolute() and Path(source_path).suffix.lower()=='.dmg'
-                and os.path.normcase(invoked_path)==os.path.normcase(source_path)):
-            return result('INVALID','Initial GUI launch input does not match the pinned original DMG')
-
-        identity=(
-            receipt.get('run_nonce')==m['nonce']
-            and receipt.get('launch_kind')=='direct-dmg'
-            and receipt.get('mode')=='desktop'
-            and receipt.get('node_mode') is False
-            and receipt.get('verified_before_launch') is True
-            and receipt.get('metadata_matches') is True
-            and receipt.get('macho_arm64') is True
-            and receipt.get('app_version')==m['version']
-            and equal_hex(receipt.get('app_commit'),m['commit'])
-            and equal_hex(receipt.get('dmg_sha256'),m['dmg_hash'])
-            and type(m.get('original_dmg_size')) is int and m['original_dmg_size']>0
-            and type(receipt.get('dmg_size')) is int
-            and receipt['dmg_size']==m['original_dmg_size']
-            and equal_hex(receipt.get('host_sha256'),m['host_hash'])
-        )
-        if not identity:
-            return result('INVALID','Direct desktop input, publisher identity, native architecture or run/build mismatch')
-        pid=receipt.get('pid')
-        if type(pid) is not int or pid<=0 or pid!=recorded_window.get('pid'):
-            return result('INVALID','Launcher PID does not match the observed GUI process')
-        created=dt.datetime.fromisoformat(receipt['process_created_utc'])
-        observed=dt.datetime.fromisoformat(recorded_window['created'])
-        if created.tzinfo is None or observed.tzinfo is None or abs((created-observed).total_seconds())>0.001:
-            return result('INVALID','Launcher process creation time does not match the observed GUI process')
-        if not equal_hex(receipt.get('gui_trace_sha256'),trace_hash):
-            return result('INVALID','Direct launcher receipt is not bound to this GUI trace')
+        original=under(run,receipt['producer_source_result'],4*1024*1024,True)
+        if not (equal_hex(receipt.get('producer_source_sha256'),digest(original)) and combined==read_json(original)):
+            return result('INVALID','Generated result no longer matches the untouched launcher result')
+        expected=make_direct_receipt(run,m,prev['dmg-source'],prev['window'],trace,original)
+        if receipt!=expected:
+            return result('INVALID','Generated receipt does not match independent launcher and UI evidence')
     except (ValueError,OSError,KeyError,TypeError,AttributeError,OverflowError):
-        return result('INVALID','Missing or malformed direct-DMG launcher provenance')
-    return result('PASS','Pinned original DMG desktop input and matching native GUI launch evidence verified')
+        return result('INVALID','Missing, malformed, unsupported or mismatched direct-DMG launcher provenance')
+    return result('PASS','Pinned original DMG desktop launch and generated matching native GUI provenance verified')
 
 def windows():
     if os.name!='nt':raise ValueError('Native window observation needs Windows ARM64')
@@ -323,12 +390,15 @@ def main():
     for k in ('note','seen','evidence','launch-result'):x.add_argument('--'+k)
     x.add_argument('--pid',type=int);x.add_argument('--hwnd',type=lambda s:int(s,0));x.add_argument('--attest',action='store_true');x.add_argument('--launch-kind',choices=LAUNCH_KINDS)
     x=sub.add_parser('observe');x.add_argument('--run',required=True);x.add_argument('--pid',type=int,required=True);x.add_argument('--hwnd',type=lambda s:int(s,0))
+    x=sub.add_parser('produce-direct-receipt',help='Generate from untouched actual supported desktop launcher evidence; does not launch')
+    x.add_argument('--run',required=True);x.add_argument('--evidence',required=True);x.add_argument('--launch-result',required=True)
     x=sub.add_parser('audit');x.add_argument('--run',required=True);x.add_argument('--core-only',action='store_true',help='Exit successfully for core UI acceptance only; never changes exact-target status')
     a=p.parse_args()
     try:
         if a.cmd=='init':init(a)
         elif a.cmd=='record':record(a)
         elif a.cmd=='observe':print(json.dumps(observe(a.pid,a.hwnd,load(a.run)[1]),indent=2))
+        elif a.cmd=='produce-direct-receipt':return produce_direct_receipt(a)
         else:return audit(a)
         return 0
     except (ValueError,OSError,KeyError,TypeError) as e:print('Not recorded:',e,file=sys.stderr);return 2
