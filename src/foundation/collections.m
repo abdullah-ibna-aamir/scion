@@ -502,6 +502,36 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
 - (BOOL)isEqual:(id)o { return o == self || ([o isKindOfClass:[NSSet class]] && [self isEqualToSet:o]); }
 - (NSUInteger)hash { return _t.n; }
 - (NSSet *)setByAddingObject:(id)o { NSMutableSet *m = [[self mutableCopy] autorelease]; [m addObject:o]; return [NSSet setWithSet:m]; }
+- (NSSet *)setByAddingObjectsFromSet:(NSSet *)other {
+    if (!other) { mw_raise("NSInvalidArgumentException", "setByAddingObjectsFromSet: nil set"); return nil; }
+    NSMutableSet *result = [[self mutableCopy] autorelease];
+    [result unionSet:other];
+    return [NSSet setWithSet:result];
+}
+- (NSSet *)setByAddingObjectsFromArray:(NSArray *)other {
+    if (!other) { mw_raise("NSInvalidArgumentException", "setByAddingObjectsFromArray: nil array"); return nil; }
+    NSMutableSet *result = [[self mutableCopy] autorelease];
+    [result addObjectsFromArray:other];
+    return [NSSet setWithSet:result];
+}
+- (void)enumerateObjectsWithOptions:(NSEnumerationOptions)options usingBlock:(void (NS_NOESCAPE ^)(id, BOOL *))block {
+    if (!block) { mw_raise("NSInvalidArgumentException", "enumerateObjectsWithOptions: nil block"); return; }
+    // NSSet is unordered; concurrent enumeration is only a hint.
+    // Reuse the ordinary serial snapshot traversal and its stop flag.
+    (void)options;
+    [self enumerateObjectsUsingBlock:block];
+}
+- (NSSet *)objectsPassingTest:(BOOL (NS_NOESCAPE ^)(id, BOOL *))predicate {
+    return [self objectsWithOptions:0 passingTest:predicate];
+}
+- (NSSet *)objectsWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(id, BOOL *))predicate {
+    if (!predicate) { mw_raise("NSInvalidArgumentException", "objectsWithOptions: nil predicate"); return nil; }
+    NSMutableSet *result = [NSMutableSet set];
+    [self enumerateObjectsWithOptions:options usingBlock:^(id object, BOOL *stop) {
+        if (predicate(object, stop)) [result addObject:object];
+    }];
+    return [NSSet setWithSet:result];
+}
 - (id)copyWithZone:(NSZone *)z { return [self isMemberOfClass:[NSSet class]] ? [self retain] : [[NSSet alloc] initWithArray:[self allObjects]]; }
 - (id)mutableCopyWithZone:(NSZone *)z { return [[NSMutableSet alloc] initWithArray:[self allObjects]]; }
 - (NSString *)description { return [NSString stringWithFormat:@"{(%@)}", [[self allObjects] componentsJoinedByString:@", "]]; }
@@ -514,6 +544,13 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
 - (void)removeAllObjects { hfree(&_t); memset(&_t, 0, sizeof _t); _mut++; }
 - (void)addObjectsFromArray:(NSArray *)a { for (id o in a) [self addObject:o]; }
 - (void)unionSet:(NSSet *)s { for (id o in [s allObjects]) [self addObject:o]; }
+- (void)setSet:(NSSet *)other {
+    if (!other) { mw_raise("NSInvalidArgumentException", "setSet: nil set"); return; }
+    if (other == self) return;
+    NSArray *members = [NSArray arrayWithArray:[other allObjects]];
+    [self removeAllObjects];
+    [self addObjectsFromArray:members];
+}
 - (void)minusSet:(NSSet *)s { for (id o in [s allObjects]) [self removeObject:o]; }
 - (void)intersectSet:(NSSet *)s { for (id o in [self allObjects]) if (![s containsObject:o]) [self removeObject:o]; }
 - (id)copyWithZone:(NSZone *)z { return [[NSSet alloc] initWithArray:[self allObjects]]; }

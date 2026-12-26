@@ -1256,6 +1256,15 @@ FOUNDATION_EXPORT NSString * const NSURLSessionDownloadTaskResumeData;
 - (instancetype)initWithObjects:(const ObjectType [])objects count:(NSUInteger)cnt;
 + (instancetype)setWithObjects:(const ObjectType [])objects count:(NSUInteger)cnt;
 - (NSString *)descriptionWithLocale:(nullable id)locale NS_SWIFT_NAME(description(with:));
+- (NSSet<ObjectType> *)setByAddingObjectsFromSet:(NSSet<ObjectType> *)other;
+- (NSSet<ObjectType> *)setByAddingObjectsFromArray:(NSArray<ObjectType> *)other;
+- (void)enumerateObjectsWithOptions:(NSEnumerationOptions)options usingBlock:(void (NS_NOESCAPE ^)(ObjectType obj, BOOL *stop))block;
+- (NSSet<ObjectType> *)objectsPassingTest:(BOOL (NS_NOESCAPE ^)(ObjectType obj, BOOL *stop))predicate;
+- (NSSet<ObjectType> *)objectsWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(ObjectType obj, BOOL *stop))predicate;
+@end
+
+@interface NSMutableSet<ObjectType> (MWBulkSet)
+- (void)setSet:(NSSet<ObjectType> *)other;
 @end
 
 /* ---- numbers */
