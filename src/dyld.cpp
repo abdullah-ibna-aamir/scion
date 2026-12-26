@@ -1,4 +1,4 @@
-/* dyld.cpp â€” dyld-lite: maps Mach-O images, rebases, binds, exports, TLV, initializers. */
+/* dyld.cpp — dyld-lite: maps Mach-O images, rebases, binds, exports, TLV, initializers. */
 #include "scion.h"
 #ifdef SCION_WINDOWS_ARM64_NATIVE
 #include "arm64_platform.h"
@@ -6,6 +6,7 @@
 
 #include "readers.h"
 #include "explain.h"
+#include <string_view>
 
 /* ======================================================================= Mach-O */
 /* Everything read from the file goes through scion-readers (src/readers, Rust): a malformed image (or one made to attack

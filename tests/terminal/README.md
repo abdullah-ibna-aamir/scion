@@ -4,9 +4,7 @@ Original source at `terminal_streams.c`, independent of the low-level Electron s
 
 ## Scope and status
 
-21 distinct checks: ordinary pipe round trip, pending-byte query, partial reads, EOF after close, redirected stdout byte integrity, `isatty` and `TIOCGWINSZ` behavior for pipe/invalid descriptors. Cross-compiled and linked as ARM64 Mach-O using a previously built Scion `libSystem.B.dylib` on the cloud; 21/21 passed natively on Linux as a reference baseline. **Not run on Windows ARM64/Scion.** The current source's Windows host `hc_isatty` returns zero for invalid descriptors and guest `isatty` unconditionally maps zero to ENOTTY, so invalid fd EBADF check is expected to fail on Scion. Guest `ioctl` has no TIOCGWINSZ handling and returns ENOTTY even on invalid descriptors, so the invalid fd ioctl EBADF check is also expected to fail. These are predictions from source reading, not claimed measurements. Pipe FIONREAD and redirected output are subject to actual runtime verification.
-
-This test does not implement or prove any PTY, terminal interactive mode, terminal resize, child shell, VS Code terminal, or VS Code workbench behavior. Existing Scion `tests/c/spawn.c` separately covers stdin/stdout via a spawned fixture and shell echo, but we did not run it here. `TIOCGETA` in guest currently returns zeroed attributes on reported terminals; passing it is not proof of terminal mode semantics.
+The original 21-case reference suite passed on Linux. The revised 23-case fixture now passes on the physical Windows ARM64 host running the ARM64 guest libSystem. It covers pipe I/O, pending-byte queries, partial reads, EOF, redirection, and bad descriptor versus non-terminal errors. It does not implement or prove an interactive PTY, shell, terminal resizing, or the VS Code terminal.
 
 ## Integration
 
@@ -27,9 +25,4 @@ An authorized native Windows ARM64 run of the original 21-check fixture
 passed 19/21. Both failures were the documented invalid descriptor cases:
 `isatty(-1)` and `ioctl(-1,TIOCGWINSZ)` returned ENOTTY rather than EBADF.
 All ordinary pipe, FIONREAD, EOF and stdout redirection assertions passed.
-This WIP branch changes guest error selection to distinguish a bad descriptor
-from a valid non-terminal descriptor and adds two closed-descriptor checks.
-The revised 23-case source has **not** been built or run** on the device.
-No PTY, window size, interactive shell or real VS Code terminal support is
-claimed. Rebuild and independently test the documented ordinary API behavior
-before merging this pending work.
+The integrated guest library distinguishes invalid and closed descriptors (EBADF) from ordinary non-terminal descriptors (ENOTTY). All 23 updated fixture assertions passed natively on Windows ARM64. No PTY, window size, interactive shell, or integrated VS Code terminal is claimed.
