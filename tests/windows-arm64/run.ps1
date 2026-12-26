@@ -234,6 +234,7 @@ New-Guest proc_exit "$PSScriptRoot\proc_exit.c"
 New-Guest pipes "$PSScriptRoot\pipes.c"
 New-Guest process_limits "$PSScriptRoot\process-limits.c" -Extra @('-U','_task_name_for_pid','-U','_posix_spawnattr_set_csm_np','-U','_task_policy_get','-U','_task_policy_set')
 New-Guest kqueue "$PSScriptRoot\kqueue.c"
+New-Guest kqueue_vnode "$PSScriptRoot\kqueue-vnode.c"
 if ($Pages) { New-Guest shared "$PSScriptRoot\shared.c" -Extra @('-U','_msync','-U','_msync$NOCANCEL') }
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     New-Guest $name "$repo\tests\objc\$name.m"
@@ -300,6 +301,7 @@ Invoke-GuestTest proc_exit 'PROC EXIT OK:'
 Invoke-GuestTest pipes 'PIPES OK:'
 Invoke-GuestTest process_limits 'LIMITS OK:'
 Invoke-GuestTest kqueue 'KQUEUE OK:'
+Invoke-GuestTest kqueue_vnode 'KQUEUE VNODE OK:'
 if ($Pages) { Invoke-GuestTest shared '(?s)SHARED FILE OK:.*SHARED CLEANUP OK:' }
 foreach ($name in 'foundation','foundation2','regex','invocations') {
     Invoke-GuestTest $name ($name.ToUpperInvariant() + ' OK')
