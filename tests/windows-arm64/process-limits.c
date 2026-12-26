@@ -20,6 +20,17 @@ int main(void) {
     named = -1;
     CHECK(sysctl(mib,2,&named,&size,NULL,0) == -1 && errno == ENOMEM && named == -1);
     struct rlimit value = {0};
+    /* Immutable physical capacity must be identical by name and numeric MIB. */
+    uint64_t memory=0, numeric_memory=0;
+    size_t mem_size=0;
+    CHECK(!sysctlbyname("hw.memsize",NULL,&mem_size,NULL,0) && mem_size==sizeof memory);
+    CHECK(!sysctlbyname("hw.memsize",&memory,&mem_size,NULL,0) && memory>=1048576);
+    int mem_mib[2]={6,24};mem_size=sizeof numeric_memory;
+    CHECK(!sysctl(mem_mib,2,&numeric_memory,&mem_size,NULL,0) && numeric_memory==memory);
+    mem_size=1;
+    CHECK(sysctlbyname("hw.memsize",&numeric_memory,&mem_size,NULL,0)==-1 && errno==ENOMEM);
+    mem_size=sizeof numeric_memory;
+    CHECK(sysctlbyname("hw.memsize",&numeric_memory,&mem_size,&memory,sizeof memory)==-1 && errno==EPERM);
     CHECK(!getrlimit(RLIMIT_AS,&value));
     CHECK(value.rlim_cur == RLIM_INFINITY && value.rlim_max == RLIM_INFINITY);
     CHECK(!setrlimit(RLIMIT_AS,&value));

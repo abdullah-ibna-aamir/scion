@@ -333,6 +333,21 @@ static int set_limit(int resource, const ResourceLimit *limit) {
 }
 static int sysbyname(const char *key, void *out, size_t *length, void *value, size_t bytes) {
     if (!key) return guest_error(14);
+    if (!strcmp(key,"hw.memsize")) {
+        // A restricted renderer lacks PROC_STATS by design. Report only the
+        // read-only physical capacity, like the existing CPU count query;
+        // keep process, battery, network, and location host calls denied.
+        if (value || bytes) return guest_error(1);
+        if (!length) return guest_error(14);
+        MEMORYSTATUSEX memory{sizeof memory};
+        if (!GlobalMemoryStatusEx(&memory) || !memory.ullTotalPhys) return guest_error(5);
+        uint64_t capacity = memory.ullTotalPhys;
+        if (out && *length < sizeof capacity) return guest_error(12);
+        if (out) memcpy(out,&capacity,sizeof capacity);
+        *length = sizeof capacity;
+        TRACE("hw.memsize: %llu bytes from Windows\n",(unsigned long long)capacity);
+        return 0;
+    }
     if (!strcmp(key,"hw.availcpu") || !strcmp(key,"hw.activecpu")) {
         if (value || bytes) return guest_error(1);
         if (!length) return guest_error(14);
@@ -658,6 +673,8 @@ using SysCtl = int (*)(const int*,unsigned,void*,size_t*,void*,size_t);
 static SysCtl guest_sysctl;
 static int sysctl(const int *mib,unsigned count,void *out,size_t *n,void *value,size_t bytes) {
     if (!mib || !count) return guest_error(22);
+    if (count == 2 && mib[0] == 6 && mib[1] == 24) // CTL_HW, HW_MEMSIZE
+        return sysbyname("hw.memsize",out,n,value,bytes);
     if (count == 2 && mib[0] == 6 && mib[1] == 25) // CTL_HW, HW_AVAILCPU
         return sysbyname("hw.availcpu",out,n,value,bytes);
     if (count == 2 && mib[0] == 1 && mib[1] == 65)
