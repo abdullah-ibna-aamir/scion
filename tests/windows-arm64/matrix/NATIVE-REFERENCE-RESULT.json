@@ -1,0 +1,200 @@
+{
+  "date": "2026-12-26",
+  "platform": "Windows ARM64 on Snapdragon X Plus",
+  "runtime_commit": "6a37919faa4191fdb311397565de1967718cfebc",
+  "matrix_runner_tested_commit": "f036af97408de12619ea4ea0eae5704b5cb48c29",
+  "test_source_tree_clean": true,
+  "verified_host_sha256": "3ccce3029ded5b06a0bde6aac3016533e537a04639820b3e3b0fcf3898e0b887",
+  "verified_reference_kit_zip_sha256": "3e95676476cdd04a514f68627f4d5e030269bcb169629dc08e9676ee129695fa",
+  "existing_headless_process_baseline": {
+    "passed": 29,
+    "total": 29,
+    "native_traces": true,
+    "overlaps_matrix_not_added_to_assertion_count": true
+  },
+  "native_matrix_runs": 2,
+  "final_native_matrix": {
+    "uniqueObservedAssertions": 769,
+    "uniquePassedAssertions": 769,
+    "uniqueFailedAssertions": 0,
+    "notCreditedFromIncompleteSuites": 0,
+    "assertionEvaluationsNotCountedAsCases": 3767,
+    "suitesPassed": 19,
+    "suitesTotal": 19
+  },
+  "independent_raw_log_audit": "PASS - all fixture stdout and stderr logs re-parsed, every assertion and completion marker matched report, unique count recomputed",
+  "fixtures": [
+    {
+      "fixture": "atomics",
+      "source": "tests/c/atomics.c",
+      "status": "PASS",
+      "observed_callsites": 91,
+      "evaluations": 91,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "signal_self",
+      "source": "tests/windows-arm64/signal_self.c",
+      "status": "PASS",
+      "observed_callsites": 19,
+      "evaluations": 19,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "local_socket",
+      "source": "tests/windows-arm64/local_socket.c",
+      "status": "PASS",
+      "observed_callsites": 17,
+      "evaluations": 17,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "pages",
+      "source": "tests/windows-arm64/pages.c",
+      "status": "PASS",
+      "observed_callsites": 82,
+      "evaluations": 340,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "memory",
+      "source": "tests/windows-arm64/memory.c",
+      "status": "PASS",
+      "observed_callsites": 40,
+      "evaluations": 2560,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "runtime",
+      "source": "tests/objc/runtime.m",
+      "status": "PASS",
+      "observed_callsites": 23,
+      "evaluations": 23,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "foundation",
+      "source": "tests/objc/foundation.m",
+      "status": "PASS",
+      "observed_callsites": 47,
+      "evaluations": 47,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "foundation2",
+      "source": "tests/objc/foundation2.m",
+      "status": "PASS",
+      "observed_callsites": 56,
+      "evaluations": 56,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "regex",
+      "source": "tests/objc/regex.m",
+      "status": "PASS",
+      "observed_callsites": 15,
+      "evaluations": 15,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "invocations",
+      "source": "tests/objc/invocations.m",
+      "status": "PASS",
+      "observed_callsites": 19,
+      "evaluations": 19,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "exceptions",
+      "source": "tests/objc/exceptions.m",
+      "status": "PASS",
+      "observed_callsites": 11,
+      "evaluations": 11,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "ports",
+      "source": "compat/arm64-ports/test.c",
+      "status": "PASS",
+      "observed_callsites": 189,
+      "evaluations": 262,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "zones",
+      "source": "compat/arm64-zones/test.c",
+      "status": "PASS",
+      "observed_callsites": 44,
+      "evaluations": 44,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "cf",
+      "source": "compat/arm64-cf/test.m",
+      "status": "PASS",
+      "observed_callsites": 87,
+      "evaluations": 87,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "bundle",
+      "source": "compat/arm64-bundle/test.m",
+      "status": "PASS",
+      "observed_callsites": 32,
+      "evaluations": 108,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "runloop",
+      "source": "compat/arm64-runloop/test.m",
+      "status": "PASS",
+      "observed_callsites": 21,
+      "evaluations": 21,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "power",
+      "source": "compat/arm64-runloop/power-test.m",
+      "status": "PASS",
+      "observed_callsites": 16,
+      "evaluations": 16,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "power_events",
+      "source": "compat/arm64-runloop/power-test.m",
+      "status": "PASS",
+      "observed_callsites": 14,
+      "evaluations": 14,
+      "native_trace": true,
+      "exit": 0
+    },
+    {
+      "fixture": "machport",
+      "source": "compat/arm64-runloop/machport-test.m",
+      "status": "PASS",
+      "observed_callsites": 17,
+      "evaluations": 17,
+      "native_trace": true,
+      "exit": 0
+    }
+  ],
+  "note": "Counts are distinct observed source assertion expressions from existing fixture code; repeated evaluations and overlapping fixtures are not credited again. No raw log data or machine paths included. Conditional paths not executed are excluded; full async cross-thread signals remain unsupported (ENOTSUP negative contract)."
+}
