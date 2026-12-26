@@ -58,7 +58,9 @@ int main(void){ @autoreleasepool{
     UniChar pairA[]={0xd83d,0xde7c,'A'}, split[]={'Z',0xd83d,0xde7c,'X'};
     CGGlyph glyphs[3]={0};CHECK(CTFontGetGlyphsForCharacters(mono,pairA,glyphs,3));
     CGSize adv[2];CGGlyph measured[]={glyphs[0],glyphs[2]};CTFontGetAdvancesForGlyphs(mono,0,measured,adv,2);
-    CHECK(adv[0].width>0 && adv[1].width>0 && near(adv[0].width,adv[1].width));
+    /* Noto Sans Mono maps U+1F67C to a double-cell glyph. Derive all
+     * clipping and caret thresholds from actual glyph metrics. */
+    CHECK(adv[0].width>0 && adv[1].width>0);
     CTLineRef plain=make(mono,pairA,3,0),spaced=make(mono,pairA,3,7); CHECK(plain && spaced);
     CHECK(near(width(spaced)-width(plain),14));
     CHECK(near(CTLineGetOffsetForStringIndex(spaced,2,NULL),adv[0].width+7));
@@ -71,8 +73,8 @@ int main(void){ @autoreleasepool{
     CFRange r0=CTRunGetStringRange((CTRunRef)CFArrayGetValueAtIndex(rs,0));
     CFRange r1=CTRunGetStringRange((CTRunRef)CFArrayGetValueAtIndex(rs,1));
     CHECK(r0.location==0 && r0.length==3 && r1.location==3 && r1.length==1);
-    CHECK(near(width(line),3*adv[0].width+5));
-    CHECK(CTLineGetStringIndexForPosition(line,CGPointMake(1.8*adv[0].width,0))==3);
+    CHECK(near(width(line),adv[0].width+2*adv[1].width+5));
+    CHECK(CTLineGetStringIndexForPosition(line,CGPointMake(adv[1].width + 0.8*adv[0].width,0))==3);
     __block BOOL interior=NO; CTLineEnumerateCaretOffsets(line,^(double x,CFIndex i,bool leading,bool *stop){
         (void)x;(void)leading;(void)stop;if(i==2)interior=YES;
     });CHECK(!interior);CFRelease(line);
@@ -84,12 +86,13 @@ int main(void){ @autoreleasepool{
     CHECK(holds(joined,mono,pairA,2) && near(width(joined),adv[0].width));CFRelease(joined);
     UniChar longText[]={0xd83d,0xde7c,'A','B','C',0xd83d,0xde7c}, hash='#';
     CTLineRef input=make(mono,longText,7,0),token=make(mono,&hash,1,0);CHECK(input && token);
-    const CGFloat w=adv[0].width*3+0.1;
+    const CGFloat edgeWidth=adv[0].width+adv[1].width+width(token)+0.1;
+    const CGFloat middleWidth=2*adv[0].width+width(token)+0.1;
     UniChar end[]={0xd83d,0xde7c,'A','#'}, start[]={'#','C',0xd83d,0xde7c};
     UniChar middle[]={0xd83d,0xde7c,'#',0xd83d,0xde7c};
-    CHECK(truncates(input,w,kCTLineTruncationEnd,token,mono,end,4));
-    CHECK(truncates(input,w,kCTLineTruncationStart,token,mono,start,4));
-    CHECK(truncates(input,w,kCTLineTruncationMiddle,token,mono,middle,5));
+    CHECK(truncates(input,edgeWidth,kCTLineTruncationEnd,token,mono,end,4));
+    CHECK(truncates(input,edgeWidth,kCTLineTruncationStart,token,mono,start,4));
+    CHECK(truncates(input,middleWidth,kCTLineTruncationMiddle,token,mono,middle,5));
     CHECK(truncates(input,adv[0].width+0.1,kCTLineTruncationEnd,NULL,mono,longText,2));
     CHECK(truncates(input,adv[0].width*0.25,kCTLineTruncationEnd,NULL,mono,NULL,0));
     CTLineRef noFit=CTLineCreateTruncatedLine(input,adv[0].width*0.25,kCTLineTruncationEnd,token);CHECK(!noFit);

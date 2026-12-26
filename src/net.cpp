@@ -658,31 +658,14 @@ static A do_poll(A fdsp, A n, A timeout) {
 /* ======================================================================= kqueue */
 struct Reg { uint64_t udata = 0; uint16_t flags = 0; bool enabled = true, armed = true, eof = false, pipe = false; };
 #ifdef SCION_WINDOWS_ARM64_NATIVE
-#include "native_vnode.h"
+#include "native_vnode_watch.h"
 extern int64_t scion_pipe_readable(int fd);
 static constexpr int D_EVFILT_VNODE = -4;
-static constexpr uint32_t V_DELETE=1, V_WRITE=2, V_EXTEND=4, V_ATTRIB=8, V_LINK=16, V_RENAME=32, V_REVOKE=64;
-struct VnodeEvent {
-    NativeVnodeSnapshot state{};
-    uint32_t interest = 0, pending = 0;
-    uint64_t udata = 0;
-    uint16_t flags = 0;
-    bool enabled = true;
-};
 static void sample_vnode(int fd, VnodeEvent &watch) {
     if (!watch.enabled) return;
     NativeVnodeSnapshot now;
-    uint32_t changes=0;
-    if (!scion_vnode_snapshot(fd,now)) { watch.pending |= watch.interest & V_REVOKE; return; }
-    auto &prev=watch.state;
-    if (now.deleted && !prev.deleted) changes |= V_DELETE;
-    if (now.write != prev.write || now.size != prev.size) changes |= V_WRITE;
-    if (now.size > prev.size) changes |= V_EXTEND;
-    if (now.attributes != prev.attributes || (now.change != prev.change && !(changes & V_WRITE))) changes |= V_ATTRIB;
-    if (now.links != prev.links) changes |= V_LINK;
-    if (now.name && prev.name && now.name != prev.name) changes |= V_RENAME;
-    watch.pending |= changes & watch.interest;
-    watch.state = now;
+    if (scion_vnode_snapshot(fd,now)) watch.observe(now);
+    else watch.pending |= watch.interest & V_REVOKE;
 }
 extern uint64_t scion_child_watch_open(uint32_t pid);
 extern int scion_child_watch_check(uint64_t id);
@@ -898,7 +881,7 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
                     else if (!scion_vnode_snapshot(fd,initial)) err=D_EBADF;
                     else {
                         auto &watch=k->vnodes[fd];
-                        watch={initial,c.fflags,0,c.udata,c.flags,!(c.flags & D_EV_DISABLE)};
+                        watch.configure(initial,c.fflags,c.udata,c.flags,!(c.flags & D_EV_DISABLE));
                         wake=true;
                     }
                 } else if (it==k->vnodes.end()) err=D_ENOENT;
