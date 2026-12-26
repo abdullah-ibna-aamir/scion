@@ -1305,6 +1305,7 @@ FOUNDATION_EXPORT NSString *NSDecimalString(const NSDecimal *dcm, id _Nullable l
 @end
 @interface NSDecimalNumber : NSNumber
 - (instancetype)initWithMantissa:(unsigned long long)mantissa exponent:(short)exponent isNegative:(BOOL)flag;
++ (NSDecimalNumber *)decimalNumberWithMantissa:(unsigned long long)mantissa exponent:(short)exponent isNegative:(BOOL)flag;
 - (instancetype)initWithDecimal:(NSDecimal)dcm NS_DESIGNATED_INITIALIZER;
 - (nullable instancetype)initWithString:(NSString *)numberValue;
 - (nullable instancetype)initWithString:(NSString *)numberValue locale:(nullable id)locale;

@@ -359,6 +359,10 @@ NSString *NSDecimalString(const NSDecimal *d, id locale) {
 - (instancetype)initWithString:(NSString *)s { return [self initWithString:s locale:nil]; }
 - (instancetype)initWithString:(NSString *)s locale:(id)l { return [self initWithDecimal:dec_from_double(strtod([s UTF8String], 0))]; }
 + (NSDecimalNumber *)decimalNumberWithDecimal:(NSDecimal)d { return [[[self alloc] initWithDecimal:d] autorelease]; }
++ (NSDecimalNumber *)decimalNumberWithMantissa:(unsigned long long)m exponent:(short)e isNegative:(BOOL)neg {
+    if (m == 0 && e == 0 && neg) return [self notANumber];
+    return [[[self alloc] initWithMantissa:m exponent:e isNegative:neg] autorelease];
+}
 + (NSDecimalNumber *)decimalNumberWithString:(NSString *)s { return [[[self alloc] initWithString:s] autorelease]; }
 + (NSDecimalNumber *)zero { return [self decimalNumberWithDecimal:dec_from_double(0)]; }
 + (NSDecimalNumber *)one { return [self decimalNumberWithDecimal:dec_from_double(1)]; }
