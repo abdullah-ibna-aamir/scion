@@ -627,25 +627,184 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
 - (NSCharacterSet *)coveredCharacterSet { return [(id)CTFontCopyCharacterSet((CTFontRef)self) autorelease]; }
 @end
 @implementation NSApplication (MWDocuments) - (NSArray *)orderedDocuments { id dc = mw_document_controller_if_any(); return dc ? [dc documents] : @[]; } @end
-/* the drag, find... pasteboards: data of any type, apart from the system's clipboard. ponytail: only within this process, no lazy owner */
-@interface _MWNamedPasteboard : NSPasteboard { NSMutableArray *_order; NSMutableDictionary *_data; NSInteger _count; } @end
+/* Application-local named pasteboards. Keep the first item (including declared
+ * legacy types) separately so direct setData: and declareTypes: continue to
+ * work, and preserve each modern writeObjects: item independently. No host
+ * clipboard calls, cross-process sharing, or lazy owner fulfillment. */
+@interface _MWNamedPasteboard : NSPasteboard {
+    NSMutableArray *_order, *_additionalItems;
+    NSMutableDictionary *_data;
+    NSInteger _count;
+    BOOL _hasFirst;
+}
+@end
+static BOOL named_text_type(NSString *type) {
+    return [type isEqual:NSPasteboardTypeString] || [type isEqual:NSStringPboardType] ||
+           [type isEqual:@"public.plain-text"];
+}
+static NSPasteboardItem *named_item_copy(NSPasteboardItem *source) {
+    NSPasteboardItem *item = [[[NSPasteboardItem alloc] init] autorelease];
+    for (NSString *type in source.types) {
+        NSData *data = [source dataForType:type];
+        if (data) [item setData:[[data copy] autorelease] forType:type];
+    }
+    return item;
+}
+static NSPasteboardItem *named_item_for_object(id object) {
+    if ([object isKindOfClass:[NSPasteboardItem class]]) return named_item_copy(object);
+    NSPasteboardItem *item = [[[NSPasteboardItem alloc] init] autorelease];
+    if ([object isKindOfClass:[NSString class]]) {
+        if (![item setString:object forType:NSPasteboardTypeString]) return nil;
+    } else if ([object isKindOfClass:[NSAttributedString class]]) {
+        /* Preserve the existing plain text representation; rich text is not implemented. */
+        if (![item setString:[object string] forType:NSPasteboardTypeString]) return nil;
+    } else if ([object isKindOfClass:[NSURL class]]) {
+        BOOL file = [object isFileURL];
+        if (![item setString:[object absoluteString] forType:file ? NSPasteboardTypeFileURL : NSPasteboardTypeURL] ||
+            ![item setString:file ? [object path] : [object absoluteString] forType:NSPasteboardTypeString]) return nil;
+    } else {
+        return nil;
+    }
+    return item;
+}
 @implementation _MWNamedPasteboard
-- (instancetype)init { if ((self = [super init])) { _order = [[NSMutableArray alloc] init]; _data = [[NSMutableDictionary alloc] init]; } return self; }
-- (void)dealloc { [_order release]; [_data release]; [super dealloc]; }
-- (NSArray *)types { return [[_order copy] autorelease]; }
+- (instancetype)init {
+    if ((self = [super init])) {
+        _order = [[NSMutableArray alloc] init];
+        _data = [[NSMutableDictionary alloc] init];
+        _additionalItems = [[NSMutableArray alloc] init];
+    }
+    return self;
+}
+- (void)dealloc { [_order release]; [_data release]; [_additionalItems release]; [super dealloc]; }
+- (NSArray *)types {
+    NSMutableArray *types = [[_order mutableCopy] autorelease];
+    for (NSPasteboardItem *item in _additionalItems)
+        for (NSString *type in item.types)
+            if (![types containsObject:type]) [types addObject:type];
+    return [[types copy] autorelease];
+}
 - (NSInteger)changeCount { return _count; }
-- (NSInteger)clearContents { [_order removeAllObjects]; [_data removeAllObjects]; return ++_count; }
-- (NSInteger)declareTypes:(NSArray *)t owner:(id)o { [self clearContents]; [_order addObjectsFromArray:t]; return _count; }
+- (NSInteger)clearContents {
+    [_order removeAllObjects]; [_data removeAllObjects]; [_additionalItems removeAllObjects];
+    _hasFirst = NO;
+    return ++_count;
+}
+- (NSInteger)declareTypes:(NSArray *)t owner:(id)o {
+    [self clearContents];
+    _hasFirst = YES;
+    for (NSString *type in t) if (![_order containsObject:type]) [_order addObject:type];
+    return _count;
+}
 - (BOOL)setData:(NSData *)d forType:(NSPasteboardType)t {
     if (!t) return NO;
+    _hasFirst = YES;
     if (![_order containsObject:t]) [_order addObject:t];
-    if (d) [_data setObject:d forKey:t]; else [_data removeObjectForKey:t];
+    if (d) [_data setObject:[[d copy] autorelease] forKey:t]; else [_data removeObjectForKey:t];
     return YES;
 }
 - (BOOL)setString:(NSString *)s forType:(NSPasteboardType)t { return [self setData:[s dataUsingEncoding:NSUTF8StringEncoding] forType:t]; }
-- (NSData *)dataForType:(NSPasteboardType)t { return t ? [_data objectForKey:t] : nil; }
-- (NSString *)stringForType:(NSPasteboardType)t { NSData *d = [self dataForType:t]; return d ? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease] : nil; }
-- (NSPasteboardType)availableTypeFromArray:(NSArray *)a { for (NSString *t in a) if ([_order containsObject:t]) return t; return nil; }
+- (BOOL)writeObjects:(NSArray *)objects {
+    /* Materialize before changing the board; an unsupported item must not
+     * discard existing selections or partially append the rest of the array. */
+    NSMutableArray *items = [NSMutableArray array];
+    for (id object in objects) {
+        NSPasteboardItem *item = named_item_for_object(object);
+        if (!item) return NO;
+        [items addObject:item];
+    }
+    for (NSPasteboardItem *item in items) {
+        if (!_hasFirst) {
+            _hasFirst = YES;
+            for (NSString *type in item.types) [self setData:[item dataForType:type] forType:type];
+        } else {
+            [_additionalItems addObject:item];
+        }
+    }
+    return items.count != 0;
+}
+- (NSArray *)pasteboardItems {
+    NSMutableArray *items = [NSMutableArray array];
+    if (_hasFirst) {
+        NSPasteboardItem *first = [[[NSPasteboardItem alloc] init] autorelease];
+        for (NSString *type in _order) {
+            NSData *data = _data[type];
+            if (data) [first setData:data forType:type];
+        }
+        [items addObject:first];
+    }
+    for (NSPasteboardItem *item in _additionalItems) [items addObject:named_item_copy(item)];
+    return [[items copy] autorelease];
+}
+- (NSData *)dataForType:(NSPasteboardType)t {
+    if (!t) return nil;
+    NSData *first = _data[t];
+    if (!named_text_type(t)) {
+        if (first) return first;
+        for (NSPasteboardItem *item in _additionalItems) {
+            NSData *data = [item dataForType:t];
+            if (data) return data;
+        }
+        return nil;
+    }
+    /* Combine all plain-text items with newline separators. Keep binary
+     * and property-list types as the first matching item's representation. */
+    NSMutableData *combined = nil;
+    for (NSPasteboardItem *item in _additionalItems) {
+        NSData *data = [item dataForType:t];
+        if (!data) continue;
+        if (!first) { first = data; continue; }
+        if (!combined) combined = [[first mutableCopy] autorelease];
+        [combined appendBytes:"\n" length:1];
+        [combined appendData:data];
+    }
+    return combined ? [[combined copy] autorelease] : first;
+}
+- (NSString *)stringForType:(NSPasteboardType)t {
+    if (!t) return nil;
+    NSMutableArray *strings = [NSMutableArray array];
+    NSData *first = _data[t];
+    NSString *value = first ? [[[NSString alloc] initWithData:first encoding:NSUTF8StringEncoding] autorelease] : nil;
+    if (value) [strings addObject:value];
+    for (NSPasteboardItem *item in _additionalItems) {
+        value = [item stringForType:t];
+        if (value) [strings addObject:value];
+    }
+    return strings.count ? [strings componentsJoinedByString:@"\n"] : nil;
+}
+- (NSArray *)readObjectsForClasses:(NSArray *)classes options:(NSDictionary *)options {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSPasteboardItem *item in self.pasteboardItems) for (Class requested in classes) {
+        id value = nil;
+        if (requested == [NSString class]) {
+            for (NSString *type in @[NSPasteboardTypeString, NSStringPboardType, @"public.plain-text"]) {
+                value = [item stringForType:type];
+                if (value) break;
+            }
+        } else if (requested == [NSPasteboardItem class]) {
+            value = item;
+        } else if (requested == [NSURL class]) {
+            /* Do not inspect file contents to infer a UTI. Unsupported file
+             * type filtering returns no URL; all other representations stay local. */
+            if ([options[NSPasteboardURLReadingContentsConformToTypesKey] count]) continue;
+            BOOL onlyFiles = [options[NSPasteboardURLReadingFileURLsOnlyKey] boolValue];
+            NSString *url = [item stringForType:NSPasteboardTypeFileURL];
+            if (!url && !onlyFiles) url = [item stringForType:NSPasteboardTypeURL];
+            NSURL *candidate = url ? [NSURL URLWithString:url] : nil;
+            if (candidate && (!onlyFiles || candidate.isFileURL)) value = candidate;
+        }
+        if (value) { [result addObject:value]; break; }
+    }
+    return result;
+}
+- (BOOL)canReadObjectForClasses:(NSArray *)c options:(NSDictionary *)o {
+    return [self readObjectsForClasses:c options:o].count != 0;
+}
+- (NSPasteboardType)availableTypeFromArray:(NSArray *)a {
+    NSArray *types = self.types;
+    for (NSString *t in a) if ([types containsObject:t]) return t;
+    return nil;
+}
 @end
 @implementation NSPasteboard (MWMore)
 + (NSPasteboard *)pasteboardWithName:(NSPasteboardName)n {

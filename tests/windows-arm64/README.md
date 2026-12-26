@@ -108,3 +108,11 @@ stress suites):
 The focused mode uses fresh test files and profile, bounded native executions,
 and the same test functions as the full suite. It produces `results.json` and
 requires each test's expected exit code, marker and direct ARM64 trace.
+
+The named pasteboard fixture uses two private application-local named boards,
+not the host/general clipboard. It verifies ordered multi-item writes, type
+union, newline-joined text, binary and property-list snapshots, requested class
+filtering, URL representations without accessing contents, and independent
+board state. Native Windows ARM64: 63 named checks passed, exit 0. Expected
+marker `NAMED PASTEBOARD OK`. General/system clipboard, cross-process sharing,
+rich text and lazy owners remain outside this fixture.
