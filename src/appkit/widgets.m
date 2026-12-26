@@ -863,6 +863,11 @@ static NSRect center_rect(NSRect b, CGFloat w, CGFloat h) { return NSMakeRect(b.
     [_controlView setNeedsDisplay:YES];
 }
 - (void)setStringValue:(NSString *)s { self.objectValue = [[s ?: @"" copy] autorelease]; }
+- (NSComparisonResult)compare:(id)otherCell {
+    if (![otherCell isKindOfClass:[NSCell class]])
+        [NSException raise:@"NSBadComparisonException" format:@"NSCell comparison requires another cell"];
+    return [(self.stringValue ?: @"") caseInsensitiveCompare:(((NSCell *)otherCell).stringValue ?: @"")];
+}
 - (NSString *)title { return _title ?: _stringValue ?: @""; }
 - (void)setTitle:(NSString *)t { [_title release]; _title = [t copy]; if (_type != 2) self.stringValue = t; }
 - (NSAttributedString *)attributedStringValue { return _attributedStringValue ?: [[[NSAttributedString alloc] initWithString:self.stringValue ?: @""] autorelease]; }
@@ -1444,6 +1449,30 @@ SET_OBJ(SelectedSegmentBezelColor, _selectedSegmentBezelColor, NSColor *)
 - (void)dealloc { [_trackFillColor release]; [super dealloc]; }
 SET_VAL(MinValue, _minValue, double)
 SET_VAL(MaxValue, _maxValue, double)
+- (double)tickMarkValueAtIndex:(NSInteger)i {
+    NSInteger n = _numberOfTickMarks;
+    if (i < 0 || i >= n)
+        [NSException raise:NSRangeException format:@"tick mark %ld out of bounds (%ld)", (long)i, (long)n];
+    if (i == 0) return _minValue;
+    if (i == n-1) return _maxValue;
+    double t = (double)i / (double)(n-1);
+    return _minValue*(1-t) + _maxValue*t;
+}
+- (double)closestTickMarkValueToValue:(double)value {
+    NSInteger n = _numberOfTickMarks;
+    if (n <= 0 || isnan(value)) return value;
+    if (n == 1 || _minValue == _maxValue) return _minValue;
+    double span = _maxValue-_minValue;
+    double t = isfinite(span) ? (value-_minValue)/span
+                              : (value*.5-_minValue*.5)/(_maxValue*.5-_minValue*.5);
+    if (isnan(t)) return value;
+    if (t <= 0) return _minValue;
+    if (t >= 1) return _maxValue;
+    double i = round(t*(double)(n-1));
+    if (i <= 0) return _minValue;
+    if (i >= (double)(n-1)) return _maxValue;
+    return [self tickMarkValueAtIndex:(NSInteger)i];
+}
 SET_OBJ(TrackFillColor, _trackFillColor, NSColor *)
 - (NSSize)intrinsicContentSize { return _vertical ? NSMakeSize(21, 96) : NSMakeSize(96, 21); }
 - (BOOL)_mwVertical { return _vertical || self.bounds.size.height > self.bounds.size.width; }

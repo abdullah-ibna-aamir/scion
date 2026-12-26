@@ -333,6 +333,32 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
     }
     return self;
 }
+- (instancetype)initWithObjects:(NSArray *)objects forKeys:(NSArray *)keys {
+    NSUInteger n = [objects count];
+    if (!objects || !keys || n != [keys count])
+        mw_raise("NSInvalidArgumentException", "initWithObjects:forKeys: count mismatch or nil array");
+    if (!n) return [self initWithObjects:NULL forKeys:NULL count:0];
+    if (n > NSUIntegerMax / sizeof(id)) {
+        mw_raise("NSMallocException", "dictionary pair buffers too large");
+        return nil;
+    }
+    id *ov = malloc(n*sizeof(id)), *kv = malloc(n*sizeof(id));
+    if (!ov || !kv) {
+        free(ov); free(kv);
+        mw_raise("NSMallocException", "dictionary pair buffers allocation failed");
+        return nil;
+    }
+    @try {
+        for (NSUInteger i = 0; i < n; ++i) {
+            ov[i] = [objects objectAtIndex:i];
+            kv[i] = [keys objectAtIndex:i];
+        }
+        // Use the existing designated initializer, preserving actual receiver type and key/value ownership.
+        return [self initWithObjects:ov forKeys:kv count:n];
+    } @finally {
+        free(ov); free(kv);
+    }
+}
 - (instancetype)initWithDictionary:(NSDictionary *)d { for (id k in d) hput(&_t, [k copyWithZone:0], [[d objectForKey:k] retain]); return self; }
 - (instancetype)initWithDictionary:(NSDictionary *)d copyItems:(BOOL)c { return [self initWithDictionary:d]; }
 - (void)dealloc { hfree(&_t); [super dealloc]; }
@@ -787,6 +813,26 @@ BOOL mw_number_is_real(NSNumber *n) { char t = [n _mwType]; return t == 'd' || t
         if ([other containsObject:[self objectAtIndex:i]]) return YES;
     return NO;
 }
+- (NSArray *)objectsAtIndexes:(NSIndexSet *)indexes {
+    if (!indexes) mw_raise("NSRangeException", "objectsAtIndexes: nil index set");
+    NSUInteger n = [self count];
+    if ([indexes count] && [indexes lastIndex] >= n)
+        mw_raise("NSRangeException", "objectsAtIndexes: index out of bounds");
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSUInteger i = [indexes firstIndex]; i != NSNotFound;
+         i = [indexes indexGreaterThanIndex:i])
+        [result addObject:[self objectAtIndex:i]];
+    return [NSArray arrayWithArray:result];
+}
+- (void)getObjects:(id *)out range:(NSRange)r {
+    NSUInteger n = [self count];
+    if (r.location > n || r.length > n-r.location)
+        mw_raise("NSRangeException", "getObjects:range: range out of bounds");
+    for (NSUInteger j = 0; j < r.length; ++j)
+        out[j] = [self objectAtIndex:r.location+j];
+}
+- (NSEnumerator *)reverseObjectEnumerator { return [[self array] reverseObjectEnumerator]; }
+- (NSArray *)sortedArrayUsingDescriptors:(NSArray *)descriptors { return [[self array] sortedArrayUsingDescriptors:descriptors]; }
 - (id)firstObject { return _a.firstObject; }
 - (id)lastObject { return _a.lastObject; }
 - (NSArray *)array { return [[_a copy] autorelease]; }

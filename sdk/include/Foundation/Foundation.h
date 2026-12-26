@@ -1233,7 +1233,13 @@ FOUNDATION_EXPORT NSString * const NSURLSessionDownloadTaskResumeData;
 - (void)removeObject:(ObjectType)o inRange:(NSRange)r;
 - (void)removeObjectIdenticalTo:(ObjectType)o inRange:(NSRange)r;
 @end
+@interface NSOrderedSet<ObjectType> (MWAccess)
+- (NSArray<ObjectType> *)objectsAtIndexes:(NSIndexSet *)indexes;
+- (void)getObjects:(ObjectType __unsafe_unretained [])objects range:(NSRange)range;
+- (NSEnumerator<ObjectType> *)reverseObjectEnumerator;
+@end
 @interface NSDictionary<KeyType, ObjectType> (NSExtendedDictionary)
+- (instancetype)initWithObjects:(NSArray<ObjectType> *)objects forKeys:(NSArray<id<NSCopying>> *)keys;
 - (void)getObjects:(ObjectType __unsafe_unretained [])objects andKeys:(KeyType __unsafe_unretained [])keys count:(NSUInteger)count;
 - (instancetype)initWithDictionary:(NSDictionary<KeyType, ObjectType> *)otherDictionary copyItems:(BOOL)flag;
 - (NSArray<KeyType> *)allKeysForObject:(ObjectType)anObject;
@@ -1735,6 +1741,9 @@ NS_SWIFT_NAME(NSSortDescriptor)
 - (NSComparisonResult)compareObject:(id)a toObject:(id)b;
 @end
 @interface NSArray<ObjectType> (MWSortDescriptors) - (NSArray<ObjectType> *)sortedArrayUsingDescriptors:(NSArray<NSSortDescriptor *> *)d; @end
+@interface NSOrderedSet<ObjectType> (MWSortDescriptors)
+- (NSArray<ObjectType> *)sortedArrayUsingDescriptors:(NSArray<NSSortDescriptor *> *)descriptors;
+@end
 @interface NSMutableArray<ObjectType> (MWSortDescriptors) - (void)sortUsingDescriptors:(NSArray<NSSortDescriptor *> *)d; @end
 typedef NSString *NSValueTransformerName NS_EXTENSIBLE_STRING_ENUM;
 FOUNDATION_EXPORT NSValueTransformerName const NSNegateBooleanTransformerName, NSIsNilTransformerName, NSIsNotNilTransformerName,

@@ -1569,6 +1569,7 @@ typedef NS_ENUM(NSUInteger, NSSaveOperationType) { NSSaveOperation = 0, NSSaveAs
 @class NSText;
 @interface NSCell : NSObject <NSCopying>
 @property(copy) NSString *stringValue, *title;
+- (NSComparisonResult)compare:(id)otherCell;
 @property(retain) id objectValue;
 @property(retain) NSFont *font;
 @property NSTextAlignment alignment;
@@ -1745,6 +1746,8 @@ enum { NSNoCellMask = 0, NSContentsCellMask = 1, NSPushInCellMask = 2, NSChangeG
 + (instancetype)sliderWithValue:(double)v minValue:(double)mn maxValue:(double)mx target:(nullable id)t action:(nullable SEL)a;
 @property double minValue, maxValue, altIncrementValue;
 @property NSInteger numberOfTickMarks;
+- (double)tickMarkValueAtIndex:(NSInteger)index;
+- (double)closestTickMarkValueToValue:(double)value;
 @property BOOL allowsTickMarkValuesOnly;
 @property(getter=isVertical) BOOL vertical;
 @property(retain) NSColor *trackFillColor;
