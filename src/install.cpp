@@ -1,4 +1,4 @@
-/* install.cpp — macOS apps as apps of the host system.
+/* install.cpp â€” macOS apps as apps of the host system.
  *   scion install App.app       Start menu shortcut with the app's icon, "Open with" for its document types, and an entry in
  *                                Windows' installed apps (its uninstaller is `scion uninstall`). Under Wine, Wine turns the
  *                                shortcut and the types into a .desktop file and MIME entries, so Linux desktops get the same.
@@ -160,9 +160,15 @@ static bool load_app(const std::wstring &arg, App &a) {
     return true;
 }
 static std::wstring data_dir(const wchar_t *sub) { /* %LOCALAPPDATA%\scion\<sub> */
-    wchar_t *la = nullptr; std::wstring d;
-    if (SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &la) == S_OK) d = la;
-    CoTaskMemFree(la);
+    std::wstring d;
+    /* Match the guest root's LOCALAPPDATA selection so a portable or diagnostic
+     * profile cannot put extracted apps and icons in the real user profile. */
+    if (const wchar_t *local = _wgetenv(L"LOCALAPPDATA"); local && *local) d = local;
+    else {
+        wchar_t *la = nullptr;
+        if (SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &la) == S_OK) d = la;
+        CoTaskMemFree(la);
+    }
     d += L"\\scion"; CreateDirectoryW(d.c_str(), nullptr);
     d += L"\\"; d += sub; CreateDirectoryW(d.c_str(), nullptr);
     return d;
