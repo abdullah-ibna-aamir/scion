@@ -1,6 +1,18 @@
 # Electron apps on Windows ARM64
 
-Scion runs four command-line checks on the original arm64 macOS build of Visual Studio Code 1.151.0. Electron 40.10.6 and 43.8.13 were tested with their default app still in place. **Desktop rendering remains incomplete.** The Electron probes did not display the default application. VS Code painted a host window and then lost its renderer. A window creation event is insufficient evidence of application compatibility.
+Scion runs four native command-line checks on the original arm64 macOS builds
+of Visual Studio Code 1.151.0 and 1.151.1. The original publisher-verified
+1.151.1 DMG also completed the direct archive/Node smoke test. **The full
+VS Code desktop remains incomplete.** A recent isolated 1.151.1 launch
+opened a native window and exited normally after its bounded test, but the
+workbench stayed blank and no document was rendered. A window creation event
+is insufficient evidence of application compatibility.
+
+Separately, the real Electron 43.8.13 ordinary editor fixture passed 14 named
+checks including opening and editing synthetic text, saving the exact copy,
+scroll, canvas glyphs and resize, with a visible native window, clean bounded
+exit and no renderer losses. This demonstrates the smaller editor workflow,
+not the full official VS Code application.
 
 ## Repeat the CLI test
 
@@ -14,6 +26,22 @@ if ($LASTEXITCODE) { throw 'ZIP verification failed' }
 ```
 
 The hash above applies only to the tested 1.151.0 ZIP. Add `--verify-only` to check an existing extraction. The CLI driver follows the environment and arguments in the original macOS `bin/code` launcher, including `ELECTRON_RUN_AS_NODE=1`. It uses the original Mach-O executable and the bundled `out/cli.js`. Checks cover the version, help, an empty extension list and one metadata-only fixture in a temporary directory. They do not verify an extension host or editor.
+
+## Original 1.151.1 DMG check
+
+From the source checkout, use the official Apple Silicon DMG and matching
+Microsoft exact-version metadata. This is an archive and bundled Node/CLI
+smoke test, not a desktop editor test.
+
+```powershell
+.\tests\windows-arm64\probe-vscode-dmg.ps1 -Dmg .\VSCode-darwin-arm64.dmg `
+  -Sha256 190417e4e8d35dfae2186eb8197eb68534e0b890f9571eee267abece4ff30ace `
+  -Version 1.151.1 -Commit 5333c1dd678257d8b3d71cbd683e0923ad2d3d0d `
+  -Scion .\bin\win-arm64\scion.exe -OutDir .\out\vscode-dmg-probe
+```
+
+These values apply only to 1.151.1. Publisher metadata is available from
+[Microsoft's exact-version update endpoint](https://update.code.visualstudio.com/api/versions/1.151.1/darwin-arm64-dmg/stable).
 
 ## Desktop diagnostic
 
@@ -32,3 +60,16 @@ The ARM64 bridge now supports bounded out-of-line messages, paired helper channe
 Run `compat/arm64-ports/test-isolated.ps1` and `test-fileport.ps1` for additional coverage. See the [transport limitations](../compat/arm64-ports/README.md).
 
 For the regression suite see [Windows ARM64](windows-arm64.md). Add `-Isolation -RequireZipVerifier` to exercise restricted workers and require the archive verification tests.
+
+## Ordinary editor regression and release gate
+
+The [ordinary Electron editor fixture](../tests/windows-arm64/electron-editor-smoke/README.md)
+uses synthetic documents and normal public UI APIs; it does not use personal
+files, desktop-wide input or security exceptions. The focused AppKit regression
+mode is `tests/windows-arm64/run.ps1 -OrdinaryGuiOnly`.
+
+The [actual VS Code acceptance ledger](../tests/windows-arm64/vscode-acceptance/README.md)
+requires a genuine readable workbench, real file edits/save, normal editor
+features, terminal, clean quit and reopen. Its portable logic tests do not
+count as native application acceptance. Do not mark an official app launch
+as successful merely because Scion paints a blank window.
