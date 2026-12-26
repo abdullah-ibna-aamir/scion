@@ -19,6 +19,7 @@ CASES = {
  'native-trace':'Actual GUI launch native trace and clean exit result',
  'reopen':'Reopen and read saved text in genuine editor',
 }
+LAUNCH_KINDS = ('direct-dmg', 'staged-official-app')
 LIVE = set(CASES)-{'dmg-source','close','native-trace'}
 MANUAL = {'workbench','secondary','selection-menu','save','resize-after','language-feature','terminal','close','reopen'}
 
@@ -60,12 +61,14 @@ def init(a):
     f=fixtures(n)
     for name,k in [('fixture.txt','initial'),('secondary.txt','secondary'),('sample.js','js')]:
         (run/'workspace'/name).write_bytes(f[k].encode())
-    m={'schema':1,'nonce':n,'created_utc':stamp(),'dmg_hash':a.sha256.lower(),'host_hash':digest(scion),'version':a.version,'commit':a.commit.lower(),'cases':CASES}
+    m={'schema':2,'nonce':n,'created_utc':stamp(),'dmg_hash':a.sha256.lower(),
+       'original_dmg_path':str(dmg),'original_dmg_size':dmg.stat().st_size,
+       'host_hash':digest(scion),'version':a.version,'commit':a.commit.lower(),'cases':CASES}
     write_json(run/'manifest.json',m);(run/'observations.jsonl').touch(exist_ok=False)
     print(json.dumps({'run':str(run),'workspace':str(run/'workspace'),'launch_logs':str(run/'launch'),'nonce':n,'cases':CASES},indent=2))
 def load(path):
     run=Path(path).resolve(strict=True);m=read_json(under(run,'manifest.json',65536))
-    if m.get('schema')!=1 or m.get('cases')!=CASES or not re.fullmatch('[a-f0-9]{12}',m.get('nonce','')):raise ValueError('Wrong manifest schema')
+    if m.get('schema') not in (1,2) or m.get('cases')!=CASES or not re.fullmatch('[a-f0-9]{12}',m.get('nonce','')):raise ValueError('Wrong manifest schema')
     events=[json.loads(x) for x in under(run,'observations.jsonl',2*1024*1024).read_text(encoding='utf-8').splitlines()]
     if any(e.get('case') not in CASES or e.get('outcome') not in ['PASS','FAIL','BLOCKED'] for e in events):raise ValueError('Invalid observation record')
     return run,m,events
@@ -74,9 +77,23 @@ def files_ok(run,n,edited):
     try:
         return all(under(run,'workspace/'+name,4096).read_bytes().decode('utf-8').replace('\r\n','\n')==f[k] for name,k in [('fixture.txt','edited' if edited else 'initial'),('secondary.txt','secondary'),('sample.js','js')])
     except (OSError,ValueError,UnicodeError):return False
+def equal_hex(value, expected):
+    return isinstance(value,str) and value.lower()==expected
+
 def source_ok(run,m,path):
     j=read_json(under(run,path,1024*1024,True))
-    return all(j.get(k) is True for k in ('passed','direct_arm64','macho_arm64','metadata_matches')) and j.get('expected_version')==m['version'] and j.get('expected_commit','').lower()==m['commit'] and j.get('dmg_sha256','').lower()==m['dmg_hash'] and j.get('host_sha256','').lower()==m['host_hash']
+    return (
+        isinstance(j,dict)
+        and all(j.get(k) is True for k in ('passed','direct_arm64','macho_arm64','metadata_matches'))
+        and j.get('timed_out') is False
+        and type(j.get('exit_code')) is int and j['exit_code']==0
+        and isinstance(j.get('node_version'),str) and bool(re.fullmatch(r'v\d+\.\d+\.\d+',j['node_version']))
+        and j.get('expected_version')==m['version']
+        and equal_hex(j.get('expected_commit'),m['commit'])
+        and equal_hex(j.get('dmg_sha256'),m['dmg_hash'])
+        and equal_hex(j.get('host_sha256'),m['host_hash'])
+    )
+
 def gui_ok(run,m,trace,result):
     native=visible=False
     with under(run,trace,launch=True).open(encoding='utf-8',errors='replace') as f:
@@ -84,7 +101,94 @@ def gui_ok(run,m,trace,result):
             if 'native ARM64 direct execution:' in line and 'visual studio code.app' in line.lower() and re.search(r'[\\/]Contents[\\/]MacOS[\\/]Code(?:\s|$|["\'])',line,re.I):native=True
             if re.search(r'\[scion\] window visibility id=\d+ shown=1(?:\s|$)',line):visible=True
     j=read_json(under(run,result,4*1024*1024,True))
-    return native and visible and j.get('direct_arm64') is True and j.get('timed_out') is False and j.get('exit_code')==0 and j.get('host_sha256','').lower()==m['host_hash'] and not j.get('fatal') and not j.get('renderer_losses')
+    return (
+        native and visible and isinstance(j,dict)
+        and j.get('direct_arm64') is True and j.get('timed_out') is False
+        and type(j.get('exit_code')) is int and j['exit_code']==0
+        and equal_hex(j.get('host_sha256'),m['host_hash'])
+        and j.get('fatal')==[]
+        and type(j.get('renderer_losses')) is int and j['renderer_losses']==0
+    )
+
+def direct_dmg_gate(run,m,prev,statuses):
+    """Independent launcher provenance for the *same* GUI run.
+
+    The ordinary source probe starts Node; the operator's launch-kind label
+    is only intent. A future trusted direct-DMG desktop launcher must emit
+    the documented receipt in its actual GUI result, rather than the operator
+    synthesizing one. Keep its private paths out of the summary.
+    """
+    def result(status,reason):
+        return {'status':status,'reason':reason,'passed':status=='PASS'}
+
+    launch_kind=prev.get('window',{}).get('launch_kind_operator')
+    if launch_kind=='staged-official-app':
+        return result('BLOCKED','Staged official app: direct original DMG desktop launch not demonstrated')
+    if not launch_kind:
+        return result('NOT_RUN','No direct original DMG desktop launch recorded')
+    if launch_kind!='direct-dmg':
+        return result('INVALID','Unrecognized GUI launch kind')
+    if any(statuses.get(k)!='PASS' for k in ('dmg-source','window','native-trace')):
+        return result('BLOCKED','Verified source, actual window and clean matching GUI trace required')
+    if m.get('schema')!=2:
+        return result('BLOCKED','Older run does not pin the original DMG input; create a new acceptance run')
+    try:
+        native=prev['native-trace']
+        recorded_window=prev['window']['window']
+        source=prev['dmg-source']
+        trace=under(run,native['evidence'],launch=True)
+        trace_hash=digest(trace)
+        launch_result=under(run,native['launch_result'],4*1024*1024,True)
+        if not (equal_hex(source.get('evidence_sha256'),digest(under(run,source['evidence'],1024*1024,True)))
+                and equal_hex(native.get('evidence_sha256'),trace_hash)
+                and equal_hex(native.get('launch_result_sha256'),digest(launch_result))):
+            return result('INVALID','Source or GUI evidence changed after its acceptance observation')
+        receipt=read_json(launch_result).get('direct_dmg_launch')
+        if receipt is None:
+            return result('BLOCKED','Trusted launcher did not report original-DMG desktop provenance')
+        if not isinstance(receipt,dict) or type(receipt.get('schema')) is not int or receipt['schema']!=1:
+            return result('INVALID','Malformed direct-DMG launcher receipt')
+
+        # The path is copied from the actual initial GUI-launch argument by the
+        # launcher. Never open a path supplied by the receipt or expose it.
+        source_path=m.get('original_dmg_path')
+        invoked_path=receipt.get('initial_input_argument')
+        if not (isinstance(source_path,str) and isinstance(invoked_path,str)
+                and Path(source_path).is_absolute() and Path(source_path).suffix.lower()=='.dmg'
+                and os.path.normcase(invoked_path)==os.path.normcase(source_path)):
+            return result('INVALID','Initial GUI launch input does not match the pinned original DMG')
+
+        identity=(
+            receipt.get('run_nonce')==m['nonce']
+            and receipt.get('launch_kind')=='direct-dmg'
+            and receipt.get('mode')=='desktop'
+            and receipt.get('node_mode') is False
+            and receipt.get('verified_before_launch') is True
+            and receipt.get('metadata_matches') is True
+            and receipt.get('macho_arm64') is True
+            and receipt.get('app_version')==m['version']
+            and equal_hex(receipt.get('app_commit'),m['commit'])
+            and equal_hex(receipt.get('dmg_sha256'),m['dmg_hash'])
+            and type(m.get('original_dmg_size')) is int and m['original_dmg_size']>0
+            and type(receipt.get('dmg_size')) is int
+            and receipt['dmg_size']==m['original_dmg_size']
+            and equal_hex(receipt.get('host_sha256'),m['host_hash'])
+        )
+        if not identity:
+            return result('INVALID','Direct desktop input, publisher identity, native architecture or run/build mismatch')
+        pid=receipt.get('pid')
+        if type(pid) is not int or pid<=0 or pid!=recorded_window.get('pid'):
+            return result('INVALID','Launcher PID does not match the observed GUI process')
+        created=dt.datetime.fromisoformat(receipt['process_created_utc'])
+        observed=dt.datetime.fromisoformat(recorded_window['created'])
+        if created.tzinfo is None or observed.tzinfo is None or abs((created-observed).total_seconds())>0.001:
+            return result('INVALID','Launcher process creation time does not match the observed GUI process')
+        if not equal_hex(receipt.get('gui_trace_sha256'),trace_hash):
+            return result('INVALID','Direct launcher receipt is not bound to this GUI trace')
+    except (ValueError,OSError,KeyError,TypeError,AttributeError,OverflowError):
+        return result('INVALID','Missing or malformed direct-DMG launcher provenance')
+    return result('PASS','Pinned original DMG desktop input and matching native GUI launch evidence verified')
+
 def windows():
     if os.name!='nt':raise ValueError('Native window observation needs Windows ARM64')
     from ctypes import wintypes as w
@@ -160,9 +264,10 @@ def record(a):
             if case not in ('window','reopen') and any(e['window'][k]!=prev['window']['window'][k] for k in ('pid','hwnd','created')):raise ValueError('Different editor process/window')
         if case=='dmg-source':
             if not a.evidence or not source_ok(run,m,a.evidence):raise ValueError('Missing or mismatched original DMG source evidence')
-            e['evidence']=str(under(run,a.evidence,launch=True).relative_to(run))
+            path=under(run,a.evidence,1024*1024,True)
+            e['evidence']=str(path.relative_to(run));e['evidence_sha256']=digest(path)
         elif case=='window':
-            if not a.launch_kind:raise ValueError('Declare direct DMG or verified staged app')
+            if a.launch_kind not in LAUNCH_KINDS:raise ValueError('Declare direct DMG or verified staged app')
             e['launch_kind_operator']=a.launch_kind
         elif case in ('workbench','secondary','selection-menu'):
             if not files_ok(run,n,False):raise ValueError('Unexpected file changes before Save')
@@ -175,7 +280,9 @@ def record(a):
             if not gone(prev['window']['window']):raise ValueError('Test window still visible')
         elif case=='native-trace':
             if not a.evidence or not a.launch_result or not gui_ok(run,m,a.evidence,a.launch_result):raise ValueError('GUI native trace and clean untimed exit missing')
-            e['evidence']=str(under(run,a.evidence,launch=True).relative_to(run));e['launch_result']=str(under(run,a.launch_result,launch=True).relative_to(run))
+            trace=under(run,a.evidence,launch=True);result=under(run,a.launch_result,4*1024*1024,True)
+            e.update(evidence=str(trace.relative_to(run)),evidence_sha256=digest(trace),
+                     launch_result=str(result.relative_to(run)),launch_result_sha256=digest(result))
         if case in MANUAL:e['operator_confirmed']=True
         if case in expected:e['marker_matched']=True
     with under(run,'observations.jsonl',2*1024*1024).open('a',encoding='utf-8',newline='\n') as f:f.write(json.dumps(e)+'\n')
@@ -191,22 +298,32 @@ def audit(a):
             elif case in LIVE and (e.get('window',{}).get('title_is_vscode') is not True or e['window'].get('host_hash')!=m['host_hash']):status='INVALID'
             elif case in ('dmg-source','native-trace'):
                 try:good=source_ok(run,m,e['evidence']) if case=='dmg-source' else gui_ok(run,m,e['evidence'],e['launch_result'])
-                except (ValueError,OSError,KeyError):good=False
+                except (ValueError,OSError,KeyError,TypeError,AttributeError):good=False
                 if not good:status='INVALID'
         last=max(last,seq.get(case,-1));rows.append({'case':case,'description':description,'status':status,'reason':e.get('reason','')})
-    final=files_ok(run,m['nonce'],True);passed=final and all(r['status']=='PASS' for r in rows)
-    report={'schema':1,'nonce':m['nonce'],'utc':stamp(),'version':m['version'],'commit':m['commit'],'dmg_sha256':m['dmg_hash'],'host_sha256':m['host_hash'],'required_cases':len(rows),'passed':sum(r['status']=='PASS' for r in rows),'core_acceptance_pass':passed,'final_file_state_matched':final,'launch_kind_operator':prev.get('window',{}).get('launch_kind_operator'),'scope':'Core observed workflow only; not all features or extensions; launch kind is operator-reported.','cases':rows}
+    final=files_ok(run,m['nonce'],True)
+    core_pass=final and all(r['status']=='PASS' for r in rows)
+    direct=direct_dmg_gate(run,m,prev,{r['case']:r['status'] for r in rows})
+    exact_pass=core_pass and direct['passed']
+    report={'schema':2,'nonce':m['nonce'],'utc':stamp(),'version':m['version'],'commit':m['commit'],
+            'dmg_sha256':m['dmg_hash'],'host_sha256':m['host_hash'],'required_cases':len(rows),
+            'passed':sum(r['status']=='PASS' for r in rows),'core_acceptance_pass':core_pass,
+            'direct_dmg_acceptance_pass':direct['passed'],'direct_dmg_gate':direct,
+            'exact_target_acceptance_pass':exact_pass,'final_file_state_matched':final,
+            'launch_kind_operator':prev.get('window',{}).get('launch_kind_operator'),
+            'scope':'Exact target requires core UI acceptance and original-DMG desktop launch evidence. Tested workflow only, not every feature or extension.',
+            'cases':rows}
     path=run/('acceptance-result-'+uuid.uuid4().hex[:8]+'.json');write_json(path,report);print(json.dumps(report,indent=2));print('Report:',path,file=sys.stderr)
-    return 0 if passed else 1
+    return 0 if (core_pass if getattr(a,'core_only',False) else exact_pass) else 1
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='cmd',required=True)
     x=sub.add_parser('init')
     for k in ('dmg','sha256','version','commit','scion','out'):x.add_argument('--'+k,required=True)
     x=sub.add_parser('record');x.add_argument('--run',required=True);x.add_argument('--case',choices=CASES,required=True);x.add_argument('--outcome',choices=('pass','fail','blocked'),required=True)
     for k in ('note','seen','evidence','launch-result'):x.add_argument('--'+k)
-    x.add_argument('--pid',type=int);x.add_argument('--hwnd',type=lambda s:int(s,0));x.add_argument('--attest',action='store_true');x.add_argument('--launch-kind',choices=('direct-dmg','staged-official-app'))
+    x.add_argument('--pid',type=int);x.add_argument('--hwnd',type=lambda s:int(s,0));x.add_argument('--attest',action='store_true');x.add_argument('--launch-kind',choices=LAUNCH_KINDS)
     x=sub.add_parser('observe');x.add_argument('--run',required=True);x.add_argument('--pid',type=int,required=True);x.add_argument('--hwnd',type=lambda s:int(s,0))
-    x=sub.add_parser('audit');x.add_argument('--run',required=True)
+    x=sub.add_parser('audit');x.add_argument('--run',required=True);x.add_argument('--core-only',action='store_true',help='Exit successfully for core UI acceptance only; never changes exact-target status')
     a=p.parse_args()
     try:
         if a.cmd=='init':init(a)

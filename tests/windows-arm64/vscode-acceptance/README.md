@@ -9,8 +9,8 @@ or changes sandbox/security settings.
 ## Validation
 
 Python 3.9+; use the same current Scion native ARM64 build throughout the run.
-Eight portable harness-logic tests pass on Linux with synthetic files/mock
-window facts (`python -m unittest -v test_acceptance`). No case from the actual
+Twenty-six portable harness-logic tests pass on Linux with synthetic files/mock
+window facts (`python -m unittest -v test_acceptance`), including direct-source receipt checks. No case from the actual
 VS Code application is claimed passed by this cloud-only work. On Windows the
 harness itself additionally checks OS ARM64, the selected process's public
 image identity/creation time, actual ARM64 PE machine value and host SHA-256,
@@ -31,7 +31,9 @@ $W = $init.workspace
 ```
 
 The three fixture files are purpose-built for this run. The nonce marks the
-visible output. In the following commands use a separate variable
+visible output. Schema 2 also pins the resolved original DMG path, byte count
+and verified digest in the private local run manifest. The summary contains
+only version and digest identifiers, not the original path. In the following commands use a separate variable
 `$ScionPid` (not PowerShell's reserved `$PID`). If more than one VS Code
 title window is present in that PID, specify the **test** HWND with `--hwnd`.
 Do not select an existing editor, another process or an unrelated window.
@@ -40,8 +42,8 @@ dimensions and handle, and records nothing.
 
 Run the repo's existing `tests/windows-arm64/probe-vscode-dmg.ps1` using the
 same verified digest, version, commit and Scion binary, with `-OutDir "$R\launch"`.
-It performs the original DMG entry-point/metadata check, not the desktop
-editor. Capture its **actual** result.json path as `$DmgProbeResult`.
+It performs the original DMG entry-point/metadata check in Node mode,
+**not** the desktop editor or the direct-DMG desktop launch gate. Capture its **actual** result.json path as `$DmgProbeResult`.
 
 ```powershell
 python $H record --run "$R" --case dmg-source --outcome pass --evidence "$DmgProbeResult"
@@ -57,7 +59,9 @@ Keep the existing isolation behavior; do not invent additional workarounds,
 change the official package, or run unrelated profile/workspace inputs.
 The direct-DMG GUI launcher, if available, may instead open the actual DMG.
 Report which one was used; **a staged .app launch does not prove a direct
-DMG-to-workbench workflow**.
+DMG-to-workbench workflow**. The existing staged launcher and Node-mode DMG
+probe do not produce direct-DMG desktop provenance. Their core checks remain
+useful; the exact-target gate stays blocked.
 
 Use whatever public UI controls the target window visibly offers (manual
 operator or existing authorized UI tooling); no blind coordinate clicks or
@@ -103,16 +107,74 @@ python $H record --run "$R" --case workbench --outcome fail --note "Window visib
 python $H audit --run "$R"
 ```
 Use `--outcome blocked` for unavailable interaction/unsupported feature.
-The audit creates a machine-readable JSON with 13 required case statuses,
-observed pass count, final saved-file correctness, and the declared launch
-kind. It exits nonzero until **all** cases genuinely pass. Re-recording an
-earlier result makes later evidence stale until retested. If source/host changes
-or another test process replaces the original during editing, start a new run.
+## Two independent completion gates
 
-Keep all raw logs local; the report stores no raw window title or screenshots.
-Use synthetic files only and notes that omit personal paths or credentials.
-The ledger is a reproducible engineering acceptance test, not a tamperproof
-attestation. An all-pass report means the tested core workflow was successful,
-not universal compatibility with every VS Code feature or extension. Source
-DMG checksum/metadata and direct graphical launch mode are distinguished;
-operator-reported launch mode must match the actual invocation.
+The audit creates a schema-2 machine-readable JSON report:
+
+- `core_acceptance_pass`: all 13 actual UI/source cases passed and the final
+  edited file and unchanged companion files match. A staged official app
+  can pass this gate.
+- `direct_dmg_acceptance_pass`: the verified original DMG itself was the
+  starting input of the same native **desktop GUI** launch, not a separately
+  extracted app or a Node-only probe. See the receipt contract below.
+- `exact_target_acceptance_pass`: both gates passed. This is the default
+  audit exit criterion. A staged 13/13 report is partial, exits 1, and must
+  not be presented as exact-target completion.
+- `direct_dmg_gate`: machine-readable PASS, BLOCKED, INVALID or NOT_RUN
+  status with a reason. The operator's launch-kind label alone never passes it.
+
+For automation explicitly testing only the core workflow:
+
+```powershell
+python $H audit --run "$R" --core-only
+```
+
+This changes only the exit criterion, not the report or exact-target status.
+Re-recording an earlier result makes later evidence stale until retested. If
+source/host changes or another test process replaces the original during
+editing, start a new run. Legacy schema-1 run manifests can be audited for the
+core workflow but do not pin the original DMG input and cannot pass the
+direct-DMG gate; create a new run.
+
+### Direct-DMG desktop launcher receipt (required, not yet produced)
+
+An actual supported direct-DMG desktop launcher must produce a
+`direct_dmg_launch` object in **its own actual GUI result.json** before the
+`native-trace` observation is recorded. This is a future evidence producer
+contract, not an instruction to hand-create a passing receipt. Do not
+hand-edit the launcher evidence, mark a Node-mode result as a desktop result,
+or use a staged `.app` with a direct-DMG label.
+
+The trusted launcher must capture the following from the actual verified
+launch, not copy claims from the acceptance report:
+
+| Receipt field | Required observed value |
+| --- | --- |
+| `schema` | Integer 1 |
+| `run_nonce` | Nonce of the acceptance run |
+| `launch_kind`, `mode`, `node_mode` | `direct-dmg`, `desktop`, JSON false |
+| `initial_input_argument` | Original DMG's resolved absolute path, taken from the actual starting launch argument (same canonical path pinned by init) |
+| `verified_before_launch`, `dmg_sha256`, `dmg_size` | JSON true and digest/byte count of that original DMG independently verified immediately before launching |
+| `metadata_matches`, `macho_arm64` | JSON true, verified against the unmodified original app |
+| `app_version`, `app_commit`, `host_sha256` | Actual verified app and native host identities matching the manifest |
+| `pid`, `process_created_utc` | Actual GUI launch process ID and creation time (timezone-aware ISO 8601; compared to the observed window's process identity within 1 ms) |
+| `gui_trace_sha256` | Digest of the completed actual GUI stderr evidence file |
+
+This same GUI result must satisfy the normal native-trace gate (ARM64 direct
+execution, visible-window trace, clean untimed exit, explicit zero reported
+renderer losses, empty fatal-error list). The source probe must independently
+report a successful, untimed Node result with verified publisher/host
+identities and architecture. The ledger hashes the source and GUI evidence
+files when recording observations, and verifies those hashes again for the
+direct-DMG gate to reject later substitutions. Missing receipt evidence is
+BLOCKED; malformed, mismatched or changed evidence is INVALID. Supported
+direct desktop launch and the resulting receipt must be demonstrated on the
+native test device before any exact-target pass can be claimed.
+
+Keep all raw logs, the private run manifest and receipts local; the summary
+stores no raw window title, screenshots or original DMG path. Use synthetic
+files only and notes that omit personal paths or credentials. The ledger is
+a reproducible engineering acceptance test, not a tamperproof attestation or
+a cryptographic proof from an untrusted producer. An all-pass exact-target
+report establishes the observed core workflow starting with the verified
+DMG, not universal compatibility with every VS Code feature or extension.
