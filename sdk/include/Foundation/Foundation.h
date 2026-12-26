@@ -1223,7 +1223,15 @@ FOUNDATION_EXPORT NSString * const NSURLSessionDownloadTaskResumeData;
 - (nullable ObjectType)firstObjectCommonWithArray:(NSArray<ObjectType> *)otherArray;
 - (NSArray<ObjectType> *)objectsAtIndexes:(NSIndexSet *)indexes;
 - (NSUInteger)indexOfObject:(ObjectType)anObject inRange:(NSRange)range;
+- (NSUInteger)indexOfObjectIdenticalTo:(ObjectType)o inRange:(NSRange)r;
 - (NSString *)descriptionWithLocale:(nullable id)locale NS_SWIFT_NAME(description(with:));
+@end
+@interface NSMutableArray<ObjectType> (MWBatchArray)
+- (void)insertObjects:(NSArray<ObjectType> *)objects atIndexes:(NSIndexSet *)indexes;
+- (void)replaceObjectsAtIndexes:(NSIndexSet *)indexes withObjects:(NSArray<ObjectType> *)objects;
+- (void)replaceObjectsInRange:(NSRange)r withObjectsFromArray:(NSArray<ObjectType> *)source range:(NSRange)sr;
+- (void)removeObject:(ObjectType)o inRange:(NSRange)r;
+- (void)removeObjectIdenticalTo:(ObjectType)o inRange:(NSRange)r;
 @end
 @interface NSDictionary<KeyType, ObjectType> (NSExtendedDictionary)
 - (void)getObjects:(ObjectType __unsafe_unretained [])objects andKeys:(KeyType __unsafe_unretained [])keys count:(NSUInteger)count;

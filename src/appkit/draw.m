@@ -69,6 +69,11 @@ static NSMutableArray *g_ctx_stack;
 @end
 CGContextRef mw_cg(void) { return [g_ctx CGContext]; }
 
+/* Foundation's NSAffineTransformStruct has the same six CGFloat fields. */
+@interface NSAffineTransform : NSObject
+- (CGAffineTransform)transformStruct;
+@end
+
 /* ======================================================================= NSBezierPath (a CGPath in user space) */
 @implementation NSBezierPath { CGMutablePathRef _p; NSWindingRule _rule; }
 static CGFloat g_default_width = 1;
@@ -121,7 +126,19 @@ static void count_el(void *info, const CGPathElement *e) { (*(NSInteger *)info)+
     [self appendBezierPathWithArcWithCenter:c radius:r startAngle:a endAngle:b clockwise:NO];
 }
 - (void)appendBezierPathWithArcFromPoint:(NSPoint)a toPoint:(NSPoint)b radius:(CGFloat)r { CGPathAddArcToPoint(_p, NULL, a.x, a.y, b.x, b.y, r); }
-- (void)appendBezierPathWithPoints:(NSPointArray)pts count:(NSInteger)n { for (NSInteger i = 0; i < n; i++) { if (i || CGPathIsEmpty(_p)) [self lineToPoint:pts[i]]; else [self moveToPoint:pts[i]]; } }
+static void last_path_element(void *info, const CGPathElement *e) { *(CGPathElementType *)info = e->type; }
+- (void)appendBezierPathWithPoints:(NSPointArray)pts count:(NSInteger)n {
+    if (!pts || n <= 0) return;
+    CGPathElementType last = kCGPathElementCloseSubpath;
+    CGPathApply(_p, &last, last_path_element);
+    NSInteger i = 0;
+    // Start an empty/new subpath at the first point; an open subpath
+    // instead connects its current point to the first point.
+    if (CGPathIsEmpty(_p) || last == kCGPathElementCloseSubpath) {
+        [self moveToPoint:pts[0]]; i = 1;
+    }
+    for (; i < n; ++i) [self lineToPoint:pts[i]];
+}
 - (void)setLineDash:(const CGFloat *)d count:(NSInteger)n phase:(CGFloat)p { } /* ponytail: solid, like CGContextSetLineDash */
 - (void)fill {
     CGContextRef c = mw_cg();
@@ -143,7 +160,15 @@ static void count_el(void *info, const CGPathElement *e) { (*(NSInteger *)info)+
 }
 - (void)setClip { [self addClip]; } /* ponytail: intersects instead of replacing the clip */
 - (BOOL)containsPoint:(NSPoint)p { return CGPathContainsPoint(_p, NULL, p, _rule == NSWindingRuleEvenOdd); }
-- (void)transformUsingAffineTransform:(id)t { }
+- (void)transformUsingAffineTransform:(id)t {
+    if (!t) return;
+    CGAffineTransform transform = [(NSAffineTransform *)t transformStruct];
+    CGMutablePathRef next = CGPathCreateMutable();
+    if (!next) return;
+    CGPathAddPath(next, &transform, _p);
+    CGPathRelease(_p);
+    _p = next;
+}
 @end
 
 void NSRectFill(NSRect r) { CGContextFillRect(mw_cg(), r); }
@@ -504,10 +529,6 @@ NSString *const NSCalibratedWhiteColorSpace = @"NSCalibratedWhiteColorSpace";
 @interface NSColorSpace (MWGray)
 + (NSColorSpace *)deviceGrayColorSpace;
 + (NSColorSpace *)genericGrayColorSpace;
-@end
-/* Foundation's NSAffineTransformStruct has the same six CGFloat fields. */
-@interface NSAffineTransform : NSObject
-- (CGAffineTransform)transformStruct;
 @end
 static NSSize image_pixels(NSSize size, NSGraphicsContext *context, NSDictionary *hints) {
     NSAffineTransform *hint = hints[NSImageHintCTM];

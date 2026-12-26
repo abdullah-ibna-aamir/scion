@@ -172,8 +172,8 @@ D(findHighlightColor, {1, 1, 0, 1}, {1, 1, 0, 1})
 - (NSColor *)blendedColorWithFraction:(CGFloat)f ofColor:(NSColor *)o {
     return rgba(K(self)[0] + (K(o)[0] - K(self)[0]) * f, K(self)[1] + (K(o)[1] - K(self)[1]) * f, K(self)[2] + (K(o)[2] - K(self)[2]) * f, K(self)[3] + (K(o)[3] - K(self)[3]) * f);
 }
-- (NSColor *)highlightWithLevel:(CGFloat)l { return [self blendedColorWithFraction:l ofColor:[NSColor whiteColor]]; }
-- (NSColor *)shadowWithLevel:(CGFloat)l { return [self blendedColorWithFraction:l ofColor:[NSColor blackColor]]; }
+- (NSColor *)highlightWithLevel:(CGFloat)l { return [self blendedColorWithFraction:(l<0?0:l>1?1:l) ofColor:[NSColor highlightColor]]; }
+- (NSColor *)shadowWithLevel:(CGFloat)l { return [self blendedColorWithFraction:(l<0?0:l>1?1:l) ofColor:[NSColor shadowColor]]; }
 - (BOOL)isEqual:(id)o {
     if (o == self) return YES;
     NSColor *x = o; if (![o isKindOfClass:[NSColor class]] || _dyn != x->_dyn || _provider || x->_provider) return NO;

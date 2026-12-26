@@ -5,6 +5,11 @@ static void range_check(NSUInteger i, NSUInteger n, const char *what) {
     if (i >= n) { char b[160]; snprintf(b, sizeof b, "*** %s: index %lu beyond bounds [0 .. %ld]", what, (unsigned long)i, (long)n - 1); mw_raise("NSRangeException", b); }
 }
 
+static void mw_array_batch_range(NSRange r, NSUInteger n) {
+    if (r.location > n || r.length > n - r.location)
+        mw_raise("NSRangeException", "array range out of bounds");
+}
+
 /* ================================================================ enumerators */
 @interface __NSArrayEnumerator : NSEnumerator { NSArray *_a; NSUInteger _i; BOOL _rev; } - (id)initWithArray:(NSArray *)a reverse:(BOOL)r; @end
 @implementation NSEnumerator
@@ -62,6 +67,12 @@ static void range_check(NSUInteger i, NSUInteger n, const char *what) {
 - (id)lastObject { NSUInteger n = N; return n ? AT(n - 1) : nil; }
 - (NSUInteger)indexOfObject:(id)o { NSUInteger n = N; for (NSUInteger i = 0; i < n; i++) { id e = AT(i); if (e == o || [e isEqual:o]) return i; } return NSNotFound; }
 - (NSUInteger)indexOfObjectIdenticalTo:(id)o { NSUInteger n = N; for (NSUInteger i = 0; i < n; i++) if (AT(i) == o) return i; return NSNotFound; }
+- (NSUInteger)indexOfObjectIdenticalTo:(id)o inRange:(NSRange)r {
+    mw_array_batch_range(r, [self count]);
+    for (NSUInteger j = 0; j < r.length; ++j)
+        if ([self objectAtIndex:r.location+j] == o) return r.location+j;
+    return NSNotFound;
+}
 - (BOOL)containsObject:(id)o { return [self indexOfObject:o] != NSNotFound; }
 - (id)firstObjectCommonWithArray:(NSArray *)otherArray {
     NSUInteger n = [self count], m = [otherArray count];
@@ -191,6 +202,61 @@ static void merge_sort(id *v, NSUInteger n, NSComparisonResult (^cmp)(id, id)) {
     a = [[a copy] autorelease]; /* a may be self */
     [self removeObjectsInRange:r];
     NSUInteger i = r.location; for (id o in a) [self insertObject:o atIndex:i++];
+}
+/* Batch position arguments refer to the post-insertion array at each step.
+   Snapshot both sources and prevalidate before the first primitive mutation. */
+- (void)insertObjects:(NSArray *)objects atIndexes:(NSIndexSet *)indexes {
+    if (!objects || !indexes || [objects count] != [indexes count])
+        mw_raise("NSInvalidArgumentException", "insertObjects:atIndexes: count mismatch or nil");
+    NSArray *values = [NSArray arrayWithArray:objects];
+    NSIndexSet *positions = [[indexes copy] autorelease];
+    NSUInteger running = [self count];
+    for (NSUInteger i = [positions firstIndex]; i != NSNotFound;
+         i = [positions indexGreaterThanIndex:i]) {
+        if (i > running || running == NSUIntegerMax)
+            mw_raise("NSRangeException", "insertObjects:atIndexes: index outside insertion bounds");
+        ++running;
+    }
+    NSUInteger j = 0;
+    for (NSUInteger i = [positions firstIndex]; i != NSNotFound;
+         i = [positions indexGreaterThanIndex:i])
+        [self insertObject:[values objectAtIndex:j++] atIndex:i];
+}
+- (void)replaceObjectsAtIndexes:(NSIndexSet *)indexes withObjects:(NSArray *)objects {
+    if (!indexes || !objects || [indexes count] != [objects count])
+        mw_raise("NSInvalidArgumentException", "replaceObjectsAtIndexes:withObjects: count mismatch or nil");
+    NSArray *values = [NSArray arrayWithArray:objects];
+    NSIndexSet *positions = [[indexes copy] autorelease];
+    if ([positions count] && [positions lastIndex] >= [self count])
+        mw_raise("NSRangeException", "replaceObjectsAtIndexes:withObjects: index outside array bounds");
+    NSUInteger j = 0;
+    for (NSUInteger i = [positions firstIndex]; i != NSNotFound;
+         i = [positions indexGreaterThanIndex:i])
+        [self replaceObjectAtIndex:i withObject:[values objectAtIndex:j++]];
+}
+- (void)replaceObjectsInRange:(NSRange)r withObjectsFromArray:(NSArray *)source range:(NSRange)sr {
+    if (!source) mw_raise("NSInvalidArgumentException", "replaceObjectsInRange: nil source");
+    mw_array_batch_range(r, [self count]);
+    mw_array_batch_range(sr, [source count]);
+    NSArray *pieces = [source subarrayWithRange:sr];
+    [self replaceObjectsInRange:r withObjectsFromArray:pieces];
+}
+- (void)removeObject:(id)o inRange:(NSRange)r {
+    mw_array_batch_range(r, [self count]);
+    id target = [[o retain] autorelease];
+    for (NSUInteger j = r.length; j > 0; --j) {
+        NSUInteger i = r.location+j-1;
+        id item = [self objectAtIndex:i];
+        if (item == target || [target isEqual:item]) [self removeObjectAtIndex:i];
+    }
+}
+- (void)removeObjectIdenticalTo:(id)o inRange:(NSRange)r {
+    mw_array_batch_range(r, [self count]);
+    id target = [[o retain] autorelease];
+    for (NSUInteger j = r.length; j > 0; --j) {
+        NSUInteger i = r.location+j-1;
+        if ([self objectAtIndex:i] == target) [self removeObjectAtIndex:i];
+    }
 }
 - (void)removeObject:(id)o { for (NSUInteger i = _n; i--;) if (_o[i] == o || [_o[i] isEqual:o]) [self removeObjectAtIndex:i]; }
 - (void)removeObjectIdenticalTo:(id)o { for (NSUInteger i = _n; i--;) if (_o[i] == o) [self removeObjectAtIndex:i]; }
@@ -586,8 +652,16 @@ BOOL mw_number_is_real(NSNumber *n) { char t = [n _mwType]; return t == 'd' || t
 - (NSUInteger)hash { NSUInteger h = 5381; for (NSUInteger i = 0; i < _n && i < 80; i++) h = h * 33 + _b[i]; return h; }
 - (NSData *)subdataWithRange:(NSRange)r { if (NSMaxRange(r) > _n) mw_raise("NSRangeException", "subdataWithRange: range out of bounds"); return [NSData dataWithBytes:_b + r.location length:r.length]; }
 - (NSRange)rangeOfData:(NSData *)d options:(NSUInteger)o range:(NSRange)r {
-    NSUInteger m = [d length];
-    for (NSUInteger i = r.location; m && i + m <= NSMaxRange(r); i++) if (!memcmp(_b + i, [d bytes], m)) return NSMakeRange(i, m);
+    NSUInteger n = [self length], m = [d length];
+    if (r.location > n || r.length > n - r.location) mw_raise("NSRangeException", "rangeOfData: range out of bounds");
+    if (!m || m > r.length) return NSMakeRange(NSNotFound, 0);
+    BOOL backwards = (o & NSDataSearchBackwards) != 0;
+    NSUInteger last = r.length - m, limit = (o & NSDataSearchAnchored) ? 1 : last + 1;
+    const unsigned char *hay = [self bytes], *needle = [d bytes];
+    for (NSUInteger k = 0; k < limit; k++) {
+        NSUInteger i = r.location + (backwards ? last - k : k);
+        if (!memcmp(hay + i, needle, m)) return NSMakeRange(i, m);
+    }
     return NSMakeRange(NSNotFound, 0);
 }
 - (BOOL)writeToFile:(NSString *)p atomically:(BOOL)a {

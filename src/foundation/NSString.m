@@ -209,9 +209,17 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
 - (NSRange)rangeOfString:(NSString *)s options:(NSStringCompareOptions)o { return [self rangeOfString:s options:o range:NSMakeRange(0, [self length])]; }
 - (NSRange)rangeOfString:(NSString *)s { return [self rangeOfString:s options:0]; }
 - (NSRange)rangeOfCharacterFromSet:(NSCharacterSet *)set options:(NSStringCompareOptions)o range:(NSRange)r {
-    NSUInteger n; unichar *a = mw_chars(self, &n); NSRange res = {NSNotFound, 0};
-    for (NSUInteger k = 0; k < r.length; k++) { NSUInteger i = (o & NSBackwardsSearch) ? r.location + r.length - 1 - k : r.location + k; if ([set characterIsMember:a[i]]) { res = NSMakeRange(i, 1); break; } }
-    free(a); return res;
+    NSUInteger n = [self length];
+    if (r.location > n || r.length > n - r.location) mw_raise("NSRangeException", "rangeOfCharacterFromSet: range out of bounds");
+    BOOL backwards = (o & NSBackwardsSearch) != 0;
+    // Anchored searches inspect only the chosen boundary of this range.
+    // Keep this existing method's UTF-16/BMP character-set behavior.
+    NSUInteger limit = (o & NSAnchoredSearch) && r.length ? 1 : r.length;
+    for (NSUInteger k = 0; k < limit; k++) {
+        NSUInteger i = backwards ? r.location + r.length - 1 - k : r.location + k;
+        if ([set characterIsMember:[self characterAtIndex:i]]) return NSMakeRange(i, 1);
+    }
+    return NSMakeRange(NSNotFound, 0);
 }
 - (NSRange)rangeOfCharacterFromSet:(NSCharacterSet *)set { return [self rangeOfCharacterFromSet:set options:0 range:NSMakeRange(0, [self length])]; }
 - (NSRange)rangeOfCharacterFromSet:(NSCharacterSet *)set options:(NSStringCompareOptions)o { return [self rangeOfCharacterFromSet:set options:o range:NSMakeRange(0, [self length])]; }
@@ -425,6 +433,16 @@ uintptr_t __CFConstantStringClassReference[12];
 @end
 
 /* ================================================================ NSCharacterSet */
+// Unicode general-category space separators plus tab; ordinary newline
+// category including vertical tab and form feed. Preserve combined tab
+// membership from the existing guest behavior.
+static BOOL mw_text_space(unichar c) {
+    return c == 0x0009 || c == 0x0020 || c == 0x00a0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000;
+}
+static BOOL mw_text_newline(unichar c) {
+    return (c >= 0x000a && c <= 0x000d) || c == 0x0085 || c == 0x2028 || c == 0x2029;
+}
 @implementation NSCharacterSet { int _kind; unichar *_set; NSUInteger _n; BOOL _inv; }
 static NSCharacterSet *mkset(int kind) { NSCharacterSet *s = [[NSCharacterSet alloc] init]; s->_kind = kind; return [s autorelease]; }
 + (NSCharacterSet *)whitespaceCharacterSet { return mkset(1); }
@@ -443,9 +461,9 @@ static NSCharacterSet *mkset(int kind) { NSCharacterSet *s = [[NSCharacterSet al
 - (BOOL)characterIsMember:(unichar)c {
     BOOL r;
     switch (_kind) {
-    case 1: r = c == ' ' || c == '\t' || c == 0xA0; break;
-    case 2: r = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0xB || c == 0xC || c == 0xA0 || c == 0x85 || c == 0x2028 || c == 0x2029; break;
-    case 3: r = c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029; break;
+    case 1: r = mw_text_space(c); break;
+    case 2: r = mw_text_space(c) || mw_text_newline(c); break;
+    case 3: r = mw_text_newline(c); break;
     case 4: r = c >= '0' && c <= '9'; break;
     case 5: r = (c < 128 && isalpha(c)) || (c >= 0xC0 && c != 0xD7 && c != 0xF7); break;
     case 6: r = (c < 128 && isalnum(c)) || (c >= 0xC0 && c != 0xD7 && c != 0xF7); break;
