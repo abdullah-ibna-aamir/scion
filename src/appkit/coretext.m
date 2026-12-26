@@ -88,6 +88,12 @@ static CGColorRef any_color(NSDictionary *a, NSString *cg, NSString *ns) {
     NSColor *n = a[ns];
     return n ? n.CGColor : NULL;
 }
+/* A UTF-16 offset strictly inside a valid scalar. Caller bounds the slice separately. */
+static BOOL inside_scalar(NSString *s, NSUInteger offset) {
+    return offset > 0 && offset < [s length] &&
+           CFStringIsSurrogateHighCharacter([s characterAtIndex:offset - 1]) &&
+           CFStringIsSurrogateLowCharacter([s characterAtIndex:offset]);
+}
 static BOOL is_newline(unichar c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 || c == 0x85; }
 static NSParagraphStyle *para_at(NSAttributedString *s, NSUInteger i) {
     NSParagraphStyle *p = [s length] ? [s attribute:NSParagraphStyleAttributeName atIndex:MIN(i, [s length] - 1) effectiveRange:NULL] : nil;
@@ -195,6 +201,7 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
     NSParagraphStyle *p = para_at(as, r.location);
     NSMutableString *text = [NSMutableString string];
     BOOL tabs = NO;
+    NSUInteger drawnScalars = 0;
     _MWAdvanceTable *table = advance_table(run->font);
     for (NSUInteger k = 0; k < r.length; k++) {
         NSUInteger i = r.location + k;
@@ -216,11 +223,12 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
         run->idx[k] = (CFIndex)i; run->adv[k] = CGSizeMake(w, 0); run->pos[k] = CGPointMake(pen, 0);
         pen += w;
         if (c == '\t') tabs = YES;
+        if (!pairEnd && !is_newline(c)) drawnScalars++;
         if (pairStart) [text appendString:[s substringWithRange:NSMakeRange(i,2)]];
         else if (!pairEnd && !is_newline(c)) [text appendFormat:@"%C", (unichar)(c == '\t' ? ' ' : c)];
     }
     /* drawn as a whole, the text may be narrower or wider than its characters' sum: spread them to its width */
-    CGFloat whole = tabs ? pen : mw_text_width(text, run->font) + kern * [text length];
+    CGFloat whole = tabs ? pen : mw_text_width(text, run->font) + kern * drawnScalars;
     if (!tabs && pen > 0 && whole > 0 && fabs(whole - pen) > 0.01) {
         CGFloat k = whole / pen;
         for (CFIndex j = 0; j < run->n; j++) { run->pos[j].x *= k; run->adv[j].width *= k; }
@@ -240,8 +248,16 @@ static _MWCTLine *make_line(NSAttributedString *as, NSRange r) {
     _MWCTLine *line = [[[_MWCTLine alloc] init] autorelease];
     NSMutableArray *runs = [NSMutableArray array];
     __block CGFloat x = 0;
+    NSString *string = as.string;
     [as enumerateAttributesInRange:r options:0 usingBlock:^(NSDictionary *a, NSRange q, BOOL *stop) {
-        _MWCTRun *run = make_run(as, q, a, x);
+        /* An attribute change can bisect a surrogate pair. The leading unit's
+         * attributes describe its one drawable scalar. Do not expand outside
+         * an explicitly requested line range. */
+        NSUInteger lo = q.location, hi = NSMaxRange(q);
+        if (lo > r.location && inside_scalar(string, lo)) lo++;
+        if (hi < NSMaxRange(r) && inside_scalar(string, hi)) hi++;
+        if (lo >= hi) return;
+        _MWCTRun *run = make_run(as, NSMakeRange(lo, hi - lo), a, x);
         x += run->width;
         [runs addObject:run];
     }];
@@ -375,7 +391,28 @@ static void draw_line_runs(CGContextRef c, _MWCTLine *l, CGAffineTransform place
             CGContextSaveGState(c); CGContextSetFillColorWithColor(c, bg); CGContextFillRect(c, r); CGContextRestoreGState(c);
         }
         CGPoint p = CGPointApplyAffineTransform(CGPointMake(run->x, run->baseline), place);
-        if (run->text) mw_draw_text_line(c, run->text, run->font, run->color, p);
+        if (mw_bfont_enabled() && [run->attrs[NSKernAttributeName] doubleValue] != 0) {
+            /* The bundled backend maps one scalar to one glyph. Draw at the
+             * advances already exposed to hit-testing instead of using the
+             * backend's unspaced whole-string drawing path. */
+            NSMutableData *glyphData = [NSMutableData dataWithLength:(NSUInteger)run->n * sizeof(CGGlyph)];
+            NSMutableData *posData = [NSMutableData dataWithLength:(NSUInteger)run->n * sizeof(CGPoint)];
+            CGGlyph *glyphs = [glyphData mutableBytes];
+            CGPoint *positions = [posData mutableBytes];
+            size_t count = 0;
+            for (CFIndex k = 0; k < run->n; k++) {
+                if (run->chars[k] == 0xFFFF ||
+                    (k && CFStringIsSurrogateLowCharacter(run->chars[k]) &&
+                          CFStringIsSurrogateHighCharacter(run->chars[k-1]))) continue;
+                glyphs[count] = run->glyphs[k];
+                positions[count++] = CGPointApplyAffineTransform(CGPointMake(run->x + run->pos[k].x, run->baseline), place);
+            }
+            CGContextSaveGState(c);
+            CGContextSetTextMatrix(c, CGAffineTransformIdentity);
+            if (run->color) CGContextSetFillColorWithColor(c, run->color);
+            mw_bfont_draw(run->font, c, glyphs, positions, count);
+            CGContextRestoreGState(c);
+        } else if (run->text) mw_draw_text_line(c, run->text, run->font, run->color, p);
         else {   /* tabs: piece by piece */
             for (CFIndex k = 0, from = 0; k <= run->n; k++) {
                 if (k < run->n && run->chars[k] != 0xFFFF) continue;
@@ -479,8 +516,13 @@ CTLineRef CTLineCreateJustifiedLine(CTLineRef l, CGFloat factor, double width) {
 static NSAttributedString *line_string(_MWCTLine *l, NSAttributedString *src) {
     NSMutableAttributedString *m = [[[NSMutableAttributedString alloc] init] autorelease];
     for (_MWCTRun *r in l->runs) {
-        NSMutableString *t = [NSMutableString string];
-        for (CFIndex k = 0; k < r->n; k++) [t appendFormat:@"%C", (unichar)(r->chars[k] == 0xFFFF ? (src ? [src.string characterAtIndex:(NSUInteger)r->idx[k]] : ' ') : r->chars[k])];
+        /* Work in UTF-16, not independent %C format conversions. A surrogate
+         * pair can only round-trip as a scalar when both units stay together. */
+        NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)r->n * sizeof(unichar)];
+        unichar *units = [data mutableBytes];
+        for (CFIndex k = 0; k < r->n; k++)
+            units[k] = r->chars[k] == 0xFFFF ? (src ? [src.string characterAtIndex:(NSUInteger)r->idx[k]] : ' ') : r->chars[k];
+        NSString *t = [NSString stringWithCharacters:units length:(NSUInteger)r->n];
         [m appendAttributedString:[[[NSAttributedString alloc] initWithString:t attributes:r->attrs] autorelease]];
     }
     return m;
@@ -489,19 +531,33 @@ static _MWCTLine *truncated_line(_MWCTLine *l, double width, CTLineTruncationTyp
     if (l->width - l->trailing <= width) return l;
     NSAttributedString *s = line_string(l, src);
     NSAttributedString *tok = token ? line_string(token, nil)
-        : [[[NSAttributedString alloc] initWithString:@"…" attributes:[l->runs count] ? ((_MWCTRun *)(type == kCTLineTruncationStart ? l->runs[0] : [l->runs lastObject]))->attrs : @{}] autorelease];
+        : [[[NSAttributedString alloc] initWithString:(src ? @"…" : @"") attributes:[l->runs count] ? ((_MWCTRun *)(type == kCTLineTruncationStart ? l->runs[0] : [l->runs lastObject]))->attrs : @{}] autorelease];
+    /* Paragraph layout may supply its default ellipsis; the public CTLine
+     * call with NULL token simply clips at a scalar boundary. */
     CGFloat tw = make_line(tok, NSMakeRange(0, [tok length]))->width;
     if (tw > width) return nil;
-    NSUInteger n = [s length], lo = 0, hi = n;
+    NSUInteger n = [s length], scalarCount = 0;
+    NSString *str = s.string;
+    NSMutableData *data = [NSMutableData dataWithLength:(n + 1) * sizeof(NSUInteger)];
+    NSUInteger *offsets = [data mutableBytes];
+    offsets[0] = 0;
+    for (NSUInteger i = 0; i < n;) {
+        i += (inside_scalar(str, i + 1) ? 2 : 1);
+        offsets[++scalarCount] = i;
+    }
+    NSUInteger lo = 0, hi = scalarCount;
     NSAttributedString *best = tok;
     while (lo < hi) {   /* the most characters kept that fit */
         NSUInteger mid = (lo + hi + 1) / 2;
         NSMutableAttributedString *m = [[[NSMutableAttributedString alloc] init] autorelease];
-        if (type == kCTLineTruncationEnd) { [m appendAttributedString:[s attributedSubstringFromRange:NSMakeRange(0, mid)]]; [m appendAttributedString:tok]; }
-        else if (type == kCTLineTruncationStart) { [m appendAttributedString:tok]; [m appendAttributedString:[s attributedSubstringFromRange:NSMakeRange(n - mid, mid)]]; }
-        else { NSUInteger a = (mid + 1) / 2, b = mid / 2;
-               [m appendAttributedString:[s attributedSubstringFromRange:NSMakeRange(0, a)]]; [m appendAttributedString:tok];
-               [m appendAttributedString:[s attributedSubstringFromRange:NSMakeRange(n - b, b)]]; }
+        NSUInteger left = type == kCTLineTruncationStart ? 0 : type == kCTLineTruncationEnd ? mid : (mid + 1)/2;
+        NSUInteger right = mid - left;
+        if (left) [m appendAttributedString:[s attributedSubstringFromRange:NSMakeRange(0, offsets[left])]];
+        if ([tok length]) [m appendAttributedString:tok];
+        if (right) {
+            NSUInteger from = offsets[scalarCount - right];
+            [m appendAttributedString:[s attributedSubstringFromRange:NSMakeRange(from, n - from)]];
+        }
         _MWCTLine *x = make_line(m, NSMakeRange(0, [m length]));
         if (x->width - x->trailing <= width) { lo = mid; best = m; } else hi = mid - 1;
     }
