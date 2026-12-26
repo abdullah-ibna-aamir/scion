@@ -759,8 +759,96 @@ void mw_tracking_update(NSWindow *w, NSEvent *e, BOOL exited) {
     NSMutableDictionary *_prio;
 }
 @end
-static char touchMaskKey;
+static char touchMaskKey, localAXRoleKey, localAXSubroleKey, localAXEnabledKey;
+@interface NSButton (MWLocalAX)
+- (NSInteger)_mwButtonType;
+@end
 @implementation NSView
+@synthesize accessibilityLabel = _accessibilityLabel, accessibilityTitle = _accessibilityTitle,
+    accessibilityValue = _accessibilityValue;
+
+/* Public, in-process accessibility metadata for application-owned views.
+ * The native host's accessibility traversal and external accessibility APIs
+ * are unchanged. Explicit labels, titles and values retain precedence. */
+- (NSString *)accessibilityRole {
+    NSString *role = objc_getAssociatedObject(self, &localAXRoleKey);
+    if (role) return role;
+    if ([self isKindOfClass:[NSPopUpButton class]]) return @"AXPopUpButton";
+    if ([self isKindOfClass:[NSButton class]]) {
+        NSInteger type = [(NSButton *)self _mwButtonType];
+        return type == NSButtonTypeSwitch ? @"AXCheckBox" : type == NSButtonTypeRadio ? @"AXRadioButton" : @"AXButton";
+    }
+    if ([self isKindOfClass:[NSTextField class]]) return ((NSTextField *)self).isEditable ? @"AXTextField" : @"AXStaticText";
+    if ([self isKindOfClass:[NSTextView class]]) return @"AXTextArea";
+    if ([self isKindOfClass:[NSSlider class]]) return @"AXSlider";
+    if ([self isKindOfClass:[NSProgressIndicator class]]) return @"AXProgressIndicator";
+    if ([self isKindOfClass:[NSImageView class]]) return @"AXImage";
+    if ([self isKindOfClass:[NSSegmentedControl class]]) return @"AXGroup";
+    if ([self isKindOfClass:[NSOutlineView class]]) return @"AXOutline";
+    if ([self isKindOfClass:[NSTableView class]]) return @"AXTable";
+    return nil;
+}
+- (void)setAccessibilityRole:(NSString *)role {
+    objc_setAssociatedObject(self, &localAXRoleKey, role, OBJC_ASSOCIATION_COPY_NONATOMIC);
+}
+- (NSString *)accessibilitySubrole { return objc_getAssociatedObject(self, &localAXSubroleKey); }
+- (void)setAccessibilitySubrole:(NSString *)subrole {
+    objc_setAssociatedObject(self, &localAXSubroleKey, subrole, OBJC_ASSOCIATION_COPY_NONATOMIC);
+}
+- (BOOL)isAccessibilityEnabled {
+    if ([self isKindOfClass:[NSControl class]] && !((NSControl *)self).isEnabled) return NO;
+    NSNumber *explicit = objc_getAssociatedObject(self, &localAXEnabledKey);
+    return explicit ? explicit.boolValue : YES;
+}
+- (void)setAccessibilityEnabled:(BOOL)enabled {
+    objc_setAssociatedObject(self, &localAXEnabledKey, @(enabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (NSString *)accessibilityLabel {
+    if (_accessibilityLabel) return _accessibilityLabel;
+    if (_accessibilityTitle) return nil; /* let the app's explicit title take precedence */
+    if ([self isKindOfClass:[NSButton class]] && ![self isKindOfClass:[NSPopUpButton class]]) {
+        NSButton *button = (NSButton *)self;
+        return button.title.length ? button.title : button.image.accessibilityDescription;
+    }
+    if ([self isKindOfClass:[NSTextField class]] && ![self isKindOfClass:[NSSecureTextField class]] &&
+        ((NSTextField *)self).isEditable) return ((NSTextField *)self).placeholderString;
+    if ([self isKindOfClass:[NSImageView class]]) return ((NSImageView *)self).image.accessibilityDescription;
+    return nil;
+}
+- (NSString *)accessibilityTitle {
+    if (_accessibilityTitle) return _accessibilityTitle;
+    if ([self isKindOfClass:[NSButton class]] && ![self isKindOfClass:[NSPopUpButton class]])
+        return ((NSButton *)self).title;
+    return nil;
+}
+- (id)accessibilityValue {
+    if (_accessibilityValue) return _accessibilityValue;
+    if ([self isKindOfClass:[NSPopUpButton class]]) return ((NSPopUpButton *)self).titleOfSelectedItem;
+    if ([self isKindOfClass:[NSButton class]]) {
+        NSButton *button = (NSButton *)self;
+        NSInteger type = [button _mwButtonType];
+        if (type == NSButtonTypeSwitch || type == NSButtonTypeRadio) return @(button.state);
+    }
+    /* Never retrieve a secure text field's underlying contents by default. */
+    if ([self isKindOfClass:[NSSecureTextField class]]) return nil;
+    if ([self isKindOfClass:[NSTextField class]]) {
+        NSTextField *field = (NSTextField *)self;
+        NSText *editor = field.currentEditor;
+        return editor ? editor.string : field.stringValue;
+    }
+    if ([self isKindOfClass:[NSTextView class]]) {
+        NSTextView *editor = (NSTextView *)self;
+        /* Window-owned field editors can be shared with secure text controls.
+         * Only expose ordinary standalone document editor text here. */
+        return editor.fieldEditor ? nil : editor.string;
+    }
+    if ([self isKindOfClass:[NSSlider class]]) return @(((NSSlider *)self).doubleValue);
+    if ([self isKindOfClass:[NSProgressIndicator class]]) {
+        NSProgressIndicator *progress = (NSProgressIndicator *)self;
+        return progress.isIndeterminate ? nil : @(progress.doubleValue);
+    }
+    return nil;
+}
 - (NSUInteger)allowedTouchTypes {
     NSNumber *mask = objc_getAssociatedObject(self,&touchMaskKey);
     return mask ? mask.unsignedIntegerValue : (self.acceptsTouchEvents ? 2u : 0u);

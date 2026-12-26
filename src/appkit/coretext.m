@@ -2,7 +2,8 @@
  * one set of attributes), framesetters stack lines in a rectangle with their paragraph styles. Also the CoreText font
  * calls draw.m does not have, descriptors, font registration and NSAttributedString drawing (which lays out here).
  *
- * A glyph is its UTF-16 character, its advance the width the host measures for it. A run is drawn as one string, so the
+ * Run positions are indexed by UTF-16; bundled fonts use their SFNT glyph IDs, with zero continuation slots
+ * for supplementary scalars. A run is drawn as one string, so the
  * host's own shaping (kerning, ligatures, joined scripts) applies; its glyph positions are spread to match its width.
  * Lines are left to right (ponytail: no bidirectional reordering). */
 #import "internal.h"
@@ -144,7 +145,9 @@ static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, 
     if (is_newline(c)) return 0;
     if (c == '\t') { CGFloat t = tab_interval(p); return (floor(pen / t) + 1) * t - pen; }
     if (CFStringIsSurrogateLowCharacter(c) && i > 0 && CFStringIsSurrogateHighCharacter([s characterAtIndex:i - 1])) return 0;
-    if (CFStringIsSurrogateHighCharacter(c) && i + 1 < [s length]) return mw_text_width([s substringWithRange:NSMakeRange(i, 2)], f) + kern;
+    if (CFStringIsSurrogateHighCharacter(c) && i + 1 < [s length] &&
+        CFStringIsSurrogateLowCharacter([s characterAtIndex:i + 1]))
+        return mw_text_width([s substringWithRange:NSMakeRange(i, 2)], f) + kern;
     if (table) {
         uint8_t hi = (uint8_t)(c >> 8), lo = (uint8_t)(c & 0xFF);
         uint32_t *pg = __atomic_load_n(&table->pages[hi], __ATOMIC_ACQUIRE);
@@ -198,11 +201,23 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
         unichar c = [s characterAtIndex:i];
         CGFloat w = char_advance(s, i, run->font, kern, x + pen, p, table);
         run->chars[k] = is_newline(c) || c == '\t' ? 0xFFFF : c;
-        run->glyphs[k] = run->chars[k]==0xFFFF ? 0xFFFF : mw_bfont_enabled()?mw_bfont_glyph(run->font,c):c;
+        /* Preserve the UTF-16 slots used by selection geometry, but map a complete scalar
+         * to the same bundled glyph ID as CTFontGetGlyphsForCharacters. */
+        BOOL pairStart = CFStringIsSurrogateHighCharacter(c) && k+1 < r.length &&
+                         CFStringIsSurrogateLowCharacter([s characterAtIndex:i+1]);
+        BOOL pairEnd = CFStringIsSurrogateLowCharacter(c) && k > 0 &&
+                       CFStringIsSurrogateHighCharacter([s characterAtIndex:i-1]);
+        if (run->chars[k] == 0xFFFF) run->glyphs[k] = 0xFFFF;
+        else if (mw_bfont_enabled()) {
+            uint32_t scalar = pairStart ? 0x10000u + (((uint32_t)c-0xD800u)<<10) +
+                                          ((uint32_t)[s characterAtIndex:i+1]-0xDC00u) : c;
+            run->glyphs[k] = pairEnd ? 0 : mw_bfont_glyph(run->font, scalar);
+        } else run->glyphs[k] = c;
         run->idx[k] = (CFIndex)i; run->adv[k] = CGSizeMake(w, 0); run->pos[k] = CGPointMake(pen, 0);
         pen += w;
         if (c == '\t') tabs = YES;
-        if (!is_newline(c)) [text appendFormat:@"%C", (unichar)(c == '\t' ? ' ' : c)];
+        if (pairStart) [text appendString:[s substringWithRange:NSMakeRange(i,2)]];
+        else if (!pairEnd && !is_newline(c)) [text appendFormat:@"%C", (unichar)(c == '\t' ? ' ' : c)];
     }
     /* drawn as a whole, the text may be narrower or wider than its characters' sum: spread them to its width */
     CGFloat whole = tabs ? pen : mw_text_width(text, run->font) + kern * [text length];
@@ -267,9 +282,12 @@ static CFIndex suggest_break(NSAttributedString *as, CFIndex start, double width
         if (!NSLocationInRange((NSUInteger)i, ar)) { a = [as attributesAtIndex:(NSUInteger)i effectiveRange:&ar]; f = attr_font(a); kern = [a[NSKernAttributeName] doubleValue]; table = advance_table(f); }
         CGFloat w = char_advance(s, (NSUInteger)i, f, kern, pen, p, table);
         BOOL space = c == ' ' || c == '\t' || c == 0x3000;
-        if (!space && pen + w > width + 0.001 && i > start) {
+        BOOL continuation = i > start && CFStringIsSurrogateLowCharacter(c) &&
+                            CFStringIsSurrogateHighCharacter([s characterAtIndex:(NSUInteger)i-1]);
+        /* A first scalar wider than the line must still advance as one scalar.
+         * Its UTF-16 continuation carries zero width and is never itself a break. */
+        if (!space && !continuation && pen + w > width + 0.001 && i > start) {
             if (!cluster && last > start) return last - start;
-            if (CFStringIsSurrogateLowCharacter(c) && i - 1 > start) i--;
             return i - start;
         }
         pen += w;
@@ -394,6 +412,11 @@ static CGAffineTransform text_place(CGContextRef c, CGFloat dx, CGFloat dy) {
 }
 
 /* ======================================================================= CTLine */
+/* Selection APIs use UTF-16 indices, but never return the interior of a valid pair. */
+static BOOL run_pair_continuation(_MWCTRun *r, CFIndex k) {
+    return k > 0 && CFStringIsSurrogateLowCharacter(r->chars[k]) &&
+                    CFStringIsSurrogateHighCharacter(r->chars[k-1]);
+}
 static CFIndex line_glyphs(_MWCTLine *l) { CFIndex n = 0; for (_MWCTRun *r in l->runs) n += r->n; return n; }
 CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef s) {
     NSAttributedString *as = [[(NSAttributedString *)s copy] autorelease];
@@ -434,6 +457,7 @@ CFIndex CTLineGetStringIndexForPosition(CTLineRef l, CGPoint p) {
     if (![x->runs count]) return x->range.location;
     for (_MWCTRun *r in x->runs)
         for (CFIndex k = 0; k < r->n; k++) {
+            if (run_pair_continuation(r,k)) continue;
             CGFloat a = r->x + r->pos[k].x, w = r->adv[k].width;
             if (p.x < a + w / 2) return r->idx[k];
         }
@@ -443,6 +467,7 @@ void CTLineEnumerateCaretOffsets(CTLineRef l, void (^b)(double, CFIndex, bool, b
     bool stop = false;
     for (_MWCTRun *r in LINE(l)->runs)
         for (CFIndex k = 0; k < r->n && !stop; k++) {
+            if (run_pair_continuation(r,k)) continue;
             b(r->x + r->pos[k].x, r->idx[k], true, &stop);
             if (!stop) b(r->x + r->pos[k].x + r->adv[k].width, r->idx[k], false, &stop);
         }
