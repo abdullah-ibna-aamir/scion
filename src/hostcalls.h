@@ -99,8 +99,9 @@ struct dmcontext_x86 { uint16_t trapno, cpu; uint32_t err; uint64_t faultvaddr;
 struct dmcontext_arm { uint64_t faddr; uint32_t esr, exception;
                        uint64_t x[29], fp, lr, sp, pc; uint32_t cpsr, pad;
                        uint64_t v[64]; uint32_t fpsr, fpcr; uint64_t pad2; };
-enum { D_SIGILL = 4, D_SIGTRAP = 5, D_SIGABRT = 6, D_SIGFPE = 8, D_SIGBUS = 10, D_SIGSEGV = 11, D_SIGURG = 16,
-       D_SA_ONSTACK = 1, D_SA_RESETHAND = 4, D_SA_SIGINFO = 0x40, D_SS_ONSTACK = 1, D_SS_DISABLE = 4 };
+enum { D_SIGILL = 4, D_SIGTRAP = 5, D_SIGABRT = 6, D_SIGFPE = 8, D_SIGKILL = 9, D_SIGBUS = 10, D_SIGSEGV = 11,
+       D_SIGURG = 16, D_SIGSTOP = 17, D_NSIG = 32,
+       D_SA_ONSTACK = 1, D_SA_RESTART = 2, D_SA_RESETHAND = 4, D_SA_SIGINFO = 0x40, D_SS_ONSTACK = 1, D_SS_DISABLE = 4 };
 static inline int dsig_default_ignored(int s) { return s == 16 || s == 19 || s == 20 || s == 28 || s == 29; }
 
 /* HC_math operations (double unless noted) */

@@ -328,6 +328,8 @@ static int raise_self(int sig) {
         H(log, sig == D_SIGABRT ? "Abort trap: 6" : "fatal signal without a handler");
         H(exit, 128 + sig);
     }
+    /* A plain handler has one argument; only SA_SIGINFO handlers take three. */
+    if (!(a.flags & D_SA_SIGINFO)) { ((void (*)(int))a.handler)(sig); return 0; }
     struct dsiginfo si; struct ducontext uc; uint64_t mc[128];
     memset(&si, 0, sizeof si); memset(&uc, 0, sizeof uc); memset(mc, 0, sizeof mc);
     si.signo = sig; si.pid = getpid();
@@ -1081,10 +1083,20 @@ int64_t mktime(struct tm *tm) { tzset(); int64_t t = timegm(tm) + timezone; loca
 int getentropy(void *b, size_t n) { H(random, b, n); return 0; }
 int CCRandomGenerateBytes(void *b, size_t n) { H(random, b, n); return 0; }
 
-/* ---------- signals (bookkeeping only) ---------- */
+/* ---------- signal conveniences ---------- */
 int sigemptyset(uint32_t *s) { *s = 0; return 0; }
 int sigaddset(uint32_t *s, int n) { *s |= 1u << (n - 1); return 0; }
-void *signal(int sig, void *h) { return 0; }
+/* BSD signal() installs a persistent disposition, returning the previous one.
+ * Use the existing host signal-disposition table; asynchronous native ARM64
+ * delivery and signal masks remain separate, unsupported work. */
+void *signal(int sig, void *h) {
+    if (sig <= 0 || sig >= D_NSIG || sig == D_SIGKILL || sig == D_SIGSTOP || h == (void *)-1) {
+        fail(D_EINVAL); return (void *)-1;
+    }
+    struct dsigaction action = {(uint64_t)h, 0, D_SA_RESTART}, old;
+    if (sigaction(sig, &action, &old) < 0) return (void *)-1;
+    return (void *)old.handler;
+}
 int pause(void) { for (;;) H(sleep, 1000000000); }
 
 /* ---------- processes: posix_spawn, wait, on HC_proc (proc.cpp) ---------- */

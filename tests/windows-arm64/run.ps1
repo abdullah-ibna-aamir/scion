@@ -136,6 +136,7 @@ function Invoke-GuestTest {
 New-Guest hello "$PSScriptRoot\hello.c" -Extra '-no_fixup_chains'
 New-Guest hello_chained "$PSScriptRoot\hello.c" -Extra '-fixup_chains'
 New-Guest threadio "$PSScriptRoot\threadio.c"
+New-Guest signal_self "$PSScriptRoot\signal_self.c"
 if ($Pages) {
     New-Guest pages "$PSScriptRoot\pages.c" -Extra @('-U','_mach_make_memory_entry_64','-U','_mach_vm_map')
 }
@@ -180,6 +181,7 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 Invoke-GuestTest hello 'HELLO ARM64 argc=1 result=12 fraction=1\.25' 37
 Invoke-GuestTest hello_chained 'HELLO ARM64 argc=2 result=42 fraction=1\.25' 37 -Parameters 'extra'
 Invoke-GuestTest threadio 'PTHREAD TLS OK\r?\nFILE IO OK'
+Invoke-GuestTest signal_self '(?s)SELF SIGNAL OK:.*CROSS THREAD SIGNAL LIMIT: ENOTSUP'
 if ($Symlinks) {
     Invoke-GuestTest local_socket 'PRIVATE DIRECTORY OK\r?\nLOCAL SOCKET OK\r?\nSYMLINK OK' -Parameters 'links'
 } elseif ($LocalSocket) {
