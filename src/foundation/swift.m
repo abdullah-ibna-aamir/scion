@@ -437,6 +437,47 @@ NSString *NSDecimalString(const NSDecimal *d, id locale) {
     [self enumerateIndexesUsingBlock:^(NSUInteger v, BOOL *stop) { if (t(v, stop)) { found = v; *stop = YES; } }];
     return found;
 }
+/* Serial NSEnumerationReverse uses the existing ordinary traversal.
+ * Concurrent is an optional hint; these methods do not spawn work. */
+- (void)enumerateIndexesWithOptions:(NSEnumerationOptions)o usingBlock:(void (NS_NOESCAPE ^)(NSUInteger, BOOL *))b {
+    if (!b) { mw_raise("NSInvalidArgumentException", "enumerateIndexesWithOptions: nil block"); return; }
+    [self enumerateIndexesInRange:NSMakeRange(0, NSNotFound) options:(o & NSEnumerationReverse) usingBlock:b];
+}
+- (void)enumerateRangesWithOptions:(NSEnumerationOptions)o usingBlock:(void (NS_NOESCAPE ^)(NSRange, BOOL *))b {
+    [self enumerateRangesInRange:NSMakeRange(0, NSNotFound) options:o usingBlock:b];
+}
+- (void)enumerateRangesInRange:(NSRange)r options:(NSEnumerationOptions)o usingBlock:(void (NS_NOESCAPE ^)(NSRange, BOOL *))b {
+    if (!b) { mw_raise("NSInvalidArgumentException", "enumerateRangesInRange: nil block"); return; }
+    if (!r.length) return;
+    if (r.location > NSNotFound || r.length > NSNotFound-r.location) {
+        mw_raise("NSRangeException", "enumerateRangesInRange: range out of bounds"); return;
+    }
+    NSUInteger end = NSMaxRange(r);
+    BOOL reverse = (o & NSEnumerationReverse) != 0, stop = NO;
+    // Stored spans are ordered and already merged. Intersect each span with
+    // the requested range instead of enumerating individual selected indexes.
+    for (NSUInteger k = 0; k < _n && !stop; ++k) {
+        NSRange span = _r[reverse ? _n-1-k : k];
+        NSUInteger lo = span.location > r.location ? span.location : r.location;
+        NSUInteger hi = NSMaxRange(span) < end ? NSMaxRange(span) : end;
+        if (hi > lo) b(NSMakeRange(lo, hi-lo), &stop);
+    }
+}
+- (NSUInteger)indexWithOptions:(NSEnumerationOptions)o passingTest:(BOOL (NS_NOESCAPE ^)(NSUInteger, BOOL *))t {
+    return [self indexInRange:NSMakeRange(0, NSNotFound) options:o passingTest:t];
+}
+- (NSUInteger)indexInRange:(NSRange)r options:(NSEnumerationOptions)o passingTest:(BOOL (NS_NOESCAPE ^)(NSUInteger, BOOL *))t {
+    if (!t) { mw_raise("NSInvalidArgumentException", "indexInRange: nil predicate"); return NSNotFound; }
+    if (!r.length) return NSNotFound;
+    if (r.location > NSNotFound || r.length > NSNotFound-r.location) {
+        mw_raise("NSRangeException", "indexInRange: range out of bounds"); return NSNotFound;
+    }
+    __block NSUInteger found = NSNotFound;
+    [self enumerateIndexesInRange:r options:(o & NSEnumerationReverse) usingBlock:^(NSUInteger i, BOOL *stop) {
+        if (t(i, stop)) { found = i; *stop = YES; }
+    }];
+    return found;
+}
 - (NSString *)description { NSMutableString *s = [NSMutableString stringWithString:@"<NSIndexSet>["]; for (NSUInteger i = 0; i < _n; i++) [s appendFormat:@"%@(%lu-%lu)", i ? @" " : @"", (unsigned long)_r[i].location, (unsigned long)NSMaxRange(_r[i]) - 1]; [s appendString:@"]"]; return s; }
 @end
 @implementation NSMutableIndexSet
