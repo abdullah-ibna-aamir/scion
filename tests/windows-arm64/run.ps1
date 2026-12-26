@@ -243,6 +243,7 @@ if (!$NoGui) {
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
     New-Guest appkit_editor "$PSScriptRoot\appkit-editor-smoke.m" -Kind AppKit
+    New-Guest appkit_icon "$PSScriptRoot\appkit-icon-smoke.m" -Kind AppKit
     New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
     New-Guest bundled_fonts "$PSScriptRoot\bundled-fonts.m" -Kind AppKit -ManualMemoryManagement
@@ -326,6 +327,7 @@ if (!$NoGui) {
             Write-Host '  Independent host check: editor fixture output mismatch or original modified.'
         }
     }
+    Invoke-GuestTest appkit_icon 'APPKIT ICON OK:' 37
     Invoke-GuestTest keyboard 'KEYBOARD OK:'
     Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
     Invoke-GuestTest bundled_fonts 'PASS bundled-fonts:.*raster ink=[1-9][0-9]*' 37

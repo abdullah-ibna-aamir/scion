@@ -75,3 +75,8 @@ exit 37 and `APPKIT EDITOR OK` with a nonzero paint count.
 
 This is ordinary AppKit editor functionality, not a test of the VS Code
 workbench itself.
+
+The accompanying icon fixture uses a small original PNG embedded in its source.
+It verifies PNG decoding and two colour samples, 2x drawing into an offscreen
+bitmap and transparent margins. It opens no files or windows. Expected native
+exit 37 and `APPKIT ICON OK`.
