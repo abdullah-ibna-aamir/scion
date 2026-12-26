@@ -87,3 +87,10 @@ Disabling undo or resetting the text clears the local history; secure field
 editors never keep it. This basic implementation does not yet share a window's
 or delegate's undo manager. See the public Apple AppKit undo guide:
 https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/UndoArchitecture/Articles/AppKitUndo.html
+
+The menu hierarchy fixture checks submenu ownership, hidden-ancestor visibility,
+explicit and inherited menu appearance, detached and deallocated parent
+bookkeeping, and menu action validation and shortcut dispatch. All events are
+synthetic and sent only to the fixture's menu objects, not desktop input.
+Verified on physical Windows ARM64: 26 named PASS checks, exit 0 and native
+direct execution. Expected marker `MENU HIERARCHY OK`.

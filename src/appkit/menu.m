@@ -47,7 +47,11 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 
 /* ======================================================================= NSMenuItem */
 @interface NSMenuItem () { @public NSMenu *_owner; BOOL _sep; } @end
-@interface NSMenu () - (void)_mwSetSuper:(NSMenu *)m; @end
+@interface NSMenu ()
+- (void)_mwSetSuper:(NSMenu *)m;
+- (void)_mwSetParentItem:(NSMenuItem *)i;
+- (NSMenuItem *)_mwParentItem;
+@end
 @implementation NSMenuItem
 + (NSMenuItem *)separatorItem { NSMenuItem *i = [[[self alloc] initWithTitle:@"" action:NULL keyEquivalent:@""] autorelease]; i->_sep = YES; i.enabled = NO; return i; }
 + (NSMenuItem *)sectionHeaderWithTitle:(NSString *)t { NSMenuItem *i = [[[self alloc] initWithTitle:t action:NULL keyEquivalent:@""] autorelease]; i.enabled = NO; return i; }
@@ -60,6 +64,7 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
     return self;
 }
 - (void)dealloc {
+    [_submenu _mwSetSuper:nil]; [_submenu _mwSetParentItem:nil];
     [_title release]; [_keyEquivalent release]; [_toolTip release]; [_attributedTitle release]; [_submenu release];
     [_representedObject release]; [_image release]; [_onStateImage release]; [_offStateImage release]; [_view release];
     [super dealloc];
@@ -81,26 +86,36 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
     if (m == _submenu) return;
     [m retain];
     [_submenu _mwSetSuper:nil];
+    [_submenu _mwSetParentItem:nil];
     [_submenu release]; _submenu = m;
+    [m _mwSetParentItem:self];
     [m _mwSetSuper:_owner];
     [self _changed];
 }
 - (BOOL)isSeparatorItem { return _sep; }
 - (BOOL)hasSubmenu { return _submenu != nil; }
 - (BOOL)isHighlighted { return NO; }
-- (BOOL)isHiddenOrHasHiddenAncestor { return _hidden; }
+- (BOOL)isHiddenOrHasHiddenAncestor {
+    for (NSMenuItem *item = self; item; item = item.parentItem)
+        if (item.isHidden) return YES;
+    return NO;
+}
 - (NSMenu *)menu { return _owner; }
-- (NSMenuItem *)parentItem { return nil; }
+- (NSMenuItem *)parentItem {
+    return [_owner _mwParentItem];
+}
 - (NSString *)description { return [NSString stringWithFormat:@"<NSMenuItem %@>", _title]; }
 @end
 
 /* ======================================================================= NSMenu */
-@interface NSMenu () { NSMutableArray *_items; NSMenu *_sup; } @end
+@interface NSMenu () { NSMutableArray *_items; NSMenu *_sup; NSMenuItem *_parentItem; } @end
 @implementation NSMenu
 /* NSAppearanceCustomization: kept, and followed by nothing (menus are drawn by the host) */
 - (NSAppearance *)appearance { return objc_getAssociatedObject(self, "mw_appearance"); }
 - (void)setAppearance:(NSAppearance *)a { objc_setAssociatedObject(self, "mw_appearance", a, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-- (NSAppearance *)effectiveAppearance { return self.appearance ?: self.supermenu ? self.supermenu.effectiveAppearance : [NSApp effectiveAppearance]; }
+- (NSAppearance *)effectiveAppearance {
+    return self.appearance ?: (self.supermenu ? self.supermenu.effectiveAppearance : [NSApp effectiveAppearance]);
+}
 /* the size it would pop up at: a row per item, separators thinner, as wide as the longest title */
 - (NSSize)size {
     CGFloat w = 0, h = 8;
@@ -122,7 +137,10 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
     return self;
 }
 - (void)dealloc {
-    for (NSMenuItem *i in _items) i->_owner = nil;
+    for (NSMenuItem *i in _items) {
+        i->_owner = nil;
+        [i.submenu _mwSetSuper:nil];
+    }
     [_items release]; [_title release]; [_font release];
     [super dealloc];
 }
@@ -132,6 +150,8 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
     return m;
 }
 - (void)_mwSetSuper:(NSMenu *)m { _sup = m; }
+- (void)_mwSetParentItem:(NSMenuItem *)i { _parentItem = i; }
+- (NSMenuItem *)_mwParentItem { return _parentItem; }
 - (NSMenu *)supermenu { return _sup; }
 - (void)_mwChanged {
     /* only the main menu (and what hangs from it) is on screen */
