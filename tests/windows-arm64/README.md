@@ -94,3 +94,17 @@ bookkeeping, and menu action validation and shortcut dispatch. All events are
 synthetic and sent only to the fixture's menu objects, not desktop input.
 Verified on physical Windows ARM64: 26 named PASS checks, exit 0 and native
 direct execution. Expected marker `MENU HIERARCHY OK`.
+
+### Focused ordinary GUI regression
+
+To run only the standalone synthetic AppKit controls, layout, editor, icon,
+keyboard and font fixtures (without the unrelated systems or application
+stress suites):
+
+```powershell
+.\tests\windows-arm64\run.ps1 -Llvm <llvm-directory> -Scion <native-scion.exe> -OutDir <scratch> -OrdinaryGuiOnly
+```
+
+The focused mode uses fresh test files and profile, bounded native executions,
+and the same test functions as the full suite. It produces `results.json` and
+requires each test's expected exit code, marker and direct ARM64 trace.

@@ -9,6 +9,7 @@ param(
     [string]$OutDir = "$PSScriptRoot\..\..\out\tests-win-arm64",
     [string]$HexFiend,
     [switch]$NoGui,
+    [switch]$OrdinaryGuiOnly,
     [switch]$LocalSocket,
     [switch]$Symlinks,
     [switch]$MachMemory,
@@ -25,6 +26,10 @@ if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitec
 }
 if (!$Llvm) { throw 'Set LLVM_MINGW or pass -Llvm pointing at your extracted LLVM-MinGW folder.' }
 if ($NoGui -and $HexFiend) { throw 'Omit -NoGui when testing Hex Fiend.' }
+if ($OrdinaryGuiOnly -and ($NoGui -or $HexFiend -or $LocalSocket -or $Symlinks -or
+    $MachMemory -or $Pages -or $Supplements -or $Isolation -or $RequireZipVerifier)) {
+    throw 'OrdinaryGuiOnly is a focused synthetic AppKit suite; omit unrelated test switches.'
+}
 if ($Python) {
     $Python = (Resolve-Path -LiteralPath $Python).Path
 } else {
@@ -121,7 +126,7 @@ function Invoke-GuestTest {
         $start.Environment[$key] = $TestDir
     }
     $start.Environment['SCION_ARCH'] = 'arm64'
-    $start.Environment['SCION_TRACE'] = '1'
+    $start.Environment['SCION_TRACE'] = if ($OrdinaryGuiOnly) { 'parent' } else { '1' }
     if ($WorkerSid) {
         $start.Environment['SCION_PROBE_CONTAINER_SID'] = $WorkerSid
         $start.Environment['SCION_TRACE'] = 'parent'
@@ -171,6 +176,54 @@ function Invoke-GuestTest {
     }
 }
 
+function New-OrdinaryGuiFixtures {
+    New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
+    New-Guest window_layout "$PSScriptRoot\window-layout\window_layout.m" -Kind AppKit
+    New-Guest menu_hierarchy "$PSScriptRoot\menu-hierarchy.m" -Kind AppKit
+    New-Guest appkit_editor "$PSScriptRoot\appkit-editor-smoke.m" -Kind AppKit
+    New-Guest appkit_icon "$PSScriptRoot\appkit-icon-smoke.m" -Kind AppKit
+    New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
+    New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
+    New-Guest bundled_fonts "$PSScriptRoot\bundled-fonts.m" -Kind AppKit -ManualMemoryManagement
+    New-Guest cg_font_state "$PSScriptRoot\cg-font-state.m" -Kind AppKit -ManualMemoryManagement
+    New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
+}
+
+function Invoke-OrdinaryGuiFixtures {
+    Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
+    Invoke-GuestTest window_layout 'WINDOW_LAYOUT_RESULT checks=25 failures=0'
+    Invoke-GuestTest menu_hierarchy 'MENU HIERARCHY OK'
+    $editorInput = Join-Path $run 'editor-fixture-input.txt'
+    $editorOutput = Join-Path $run 'editor-fixture-output.txt'
+    $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with café and text"}) -join "`n") + "`n"
+    [IO.File]::WriteAllText($editorInput,$editorOriginal,[Text.UTF8Encoding]::new($false))
+    Invoke-GuestTest appkit_editor 'APPKIT EDITOR OK:.*paints=[1-9][0-9]*' 37 -Parameters @($editorInput,$editorOutput)
+    if ($cases[$cases.Count-1].status -eq 'PASS') {
+        $editorExpected = $editorOriginal.Replace('Scion fixture','Scion edited fixture')
+        if (!(Test-Path -LiteralPath $editorOutput -PathType Leaf) -or
+            [IO.File]::ReadAllText($editorOutput) -cne $editorExpected -or
+            [IO.File]::ReadAllText($editorInput) -cne $editorOriginal) {
+            $cases[$cases.Count-1].status='FAIL'
+            Write-Host '  Independent host check: editor fixture output mismatch or original modified.'
+        }
+    }
+    Invoke-GuestTest appkit_icon 'APPKIT ICON OK:' 37
+    Invoke-GuestTest keyboard 'KEYBOARD OK:'
+    Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
+    Invoke-GuestTest bundled_fonts 'PASS bundled-fonts:.*raster ink=[1-9][0-9]*' 37
+    Invoke-GuestTest cg_font_state 'PASS CGContext fonts:.*size ink=[1-9][0-9]*/[1-9][0-9]*' 37
+    Invoke-GuestTest eventpump 'EVENT PUMP OK'
+}
+
+if ($OrdinaryGuiOnly) {
+    New-OrdinaryGuiFixtures
+    Invoke-OrdinaryGuiFixtures
+    $cases | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $run 'results.json') -Encoding utf8
+    $failures = @($cases | Where-Object status -ne 'PASS')
+    Write-Host "$($cases.Count - $failures.Count) of $($cases.Count) ordinary GUI fixtures passed"
+    if ($failures.Count) { exit 1 }
+    exit 0
+}
 New-Guest hello "$PSScriptRoot\hello.c" -Extra '-no_fixup_chains'
 New-Guest hello_chained "$PSScriptRoot\hello.c" -Extra '-fixup_chains'
 New-Guest threadio "$PSScriptRoot\threadio.c"
@@ -240,17 +293,8 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
     New-Guest $name "$repo\tests\objc\$name.m"
 }
 if (!$NoGui) {
-    New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
+    New-OrdinaryGuiFixtures
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
-    New-Guest window_layout "$PSScriptRoot\window-layout\window_layout.m" -Kind AppKit
-    New-Guest menu_hierarchy "$PSScriptRoot\menu-hierarchy.m" -Kind AppKit
-    New-Guest appkit_editor "$PSScriptRoot\appkit-editor-smoke.m" -Kind AppKit
-    New-Guest appkit_icon "$PSScriptRoot\appkit-icon-smoke.m" -Kind AppKit
-    New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
-    New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
-    New-Guest bundled_fonts "$PSScriptRoot\bundled-fonts.m" -Kind AppKit -ManualMemoryManagement
-    New-Guest cg_font_state "$PSScriptRoot\cg-font-state.m" -Kind AppKit -ManualMemoryManagement
-    New-Guest eventpump "$PSScriptRoot\eventpump.m" -Kind AppKit
     New-Guest legacy_notify "$PSScriptRoot\legacy_notify.m" -Kind AppKit
     New-Guest workspace "$PSScriptRoot\workspace.m" -Kind AppKit -Extra @('-U','_LSSetDefaultHandlerForURLScheme','-U','_LSRegisterURL')
     New-Guest images "$PSScriptRoot\images.m" -Kind AppKit -Extra @("$lib\Metal.dylib")
@@ -313,30 +357,8 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
     Invoke-GuestTest $name ($name.ToUpperInvariant() + ' OK')
 }
 if (!$NoGui) {
-    Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
+    Invoke-OrdinaryGuiFixtures
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
-    Invoke-GuestTest window_layout 'WINDOW_LAYOUT_RESULT checks=25 failures=0'
-    Invoke-GuestTest menu_hierarchy 'MENU HIERARCHY OK'
-    $editorInput = Join-Path $run 'editor-fixture-input.txt'
-    $editorOutput = Join-Path $run 'editor-fixture-output.txt'
-    $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with café and text"}) -join "`n") + "`n"
-    [IO.File]::WriteAllText($editorInput,$editorOriginal,[Text.UTF8Encoding]::new($false))
-    Invoke-GuestTest appkit_editor 'APPKIT EDITOR OK:.*paints=[1-9][0-9]*' 37 -Parameters @($editorInput,$editorOutput)
-    if ($cases[$cases.Count-1].status -eq 'PASS') {
-        $editorExpected = $editorOriginal.Replace('Scion fixture','Scion edited fixture')
-        if (!(Test-Path -LiteralPath $editorOutput -PathType Leaf) -or
-            [IO.File]::ReadAllText($editorOutput) -cne $editorExpected -or
-            [IO.File]::ReadAllText($editorInput) -cne $editorOriginal) {
-            $cases[$cases.Count-1].status='FAIL'
-            Write-Host '  Independent host check: editor fixture output mismatch or original modified.'
-        }
-    }
-    Invoke-GuestTest appkit_icon 'APPKIT ICON OK:' 37
-    Invoke-GuestTest keyboard 'KEYBOARD OK:'
-    Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
-    Invoke-GuestTest bundled_fonts 'PASS bundled-fonts:.*raster ink=[1-9][0-9]*' 37
-    Invoke-GuestTest cg_font_state 'PASS CGContext fonts:.*size ink=[1-9][0-9]*/[1-9][0-9]*' 37
-    Invoke-GuestTest eventpump 'EVENT PUMP OK'
     Invoke-GuestTest legacy_notify 'LEGACY NOTIFY OK'
     Invoke-GuestTest workspace 'WORKSPACE OK'
     Invoke-GuestTest images 'IMAGES OK'
