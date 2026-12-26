@@ -1,4 +1,4 @@
-/* net.cpp â€” sockets, name resolution, poll and kqueue for the guest, on both hosts (Winsock on Windows, the kernel's
+/* net.cpp — sockets, name resolution, poll and kqueue for the guest, on both hosts (Winsock on Windows, the kernel's
  * sockets on Linux). The guest passes Darwin's values (domains, options, flags, sockaddrs with their length byte) and
  * gets Darwin's errnos back; this file translates.
  *
@@ -656,8 +656,34 @@ static A do_poll(A fdsp, A n, A timeout) {
 }
 
 /* ======================================================================= kqueue */
-struct Reg { uint64_t udata = 0; uint16_t flags = 0; bool enabled = true, armed = true, eof = false; };
+struct Reg { uint64_t udata = 0; uint16_t flags = 0; bool enabled = true, armed = true, eof = false, pipe = false; };
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+#include "native_vnode.h"
+extern int64_t scion_pipe_readable(int fd);
+static constexpr int D_EVFILT_VNODE = -4;
+static constexpr uint32_t V_DELETE=1, V_WRITE=2, V_EXTEND=4, V_ATTRIB=8, V_LINK=16, V_RENAME=32, V_REVOKE=64;
+struct VnodeEvent {
+    NativeVnodeSnapshot state{};
+    uint32_t interest = 0, pending = 0;
+    uint64_t udata = 0;
+    uint16_t flags = 0;
+    bool enabled = true;
+};
+static void sample_vnode(int fd, VnodeEvent &watch) {
+    if (!watch.enabled) return;
+    NativeVnodeSnapshot now;
+    uint32_t changes=0;
+    if (!scion_vnode_snapshot(fd,now)) { watch.pending |= watch.interest & V_REVOKE; return; }
+    auto &prev=watch.state;
+    if (now.deleted && !prev.deleted) changes |= V_DELETE;
+    if (now.write != prev.write || now.size != prev.size) changes |= V_WRITE;
+    if (now.size > prev.size) changes |= V_EXTEND;
+    if (now.attributes != prev.attributes || (now.change != prev.change && !(changes & V_WRITE))) changes |= V_ATTRIB;
+    if (now.links != prev.links) changes |= V_LINK;
+    if (now.name && prev.name && now.name != prev.name) changes |= V_RENAME;
+    watch.pending |= changes & watch.interest;
+    watch.state = now;
+}
 extern uint64_t scion_child_watch_open(uint32_t pid);
 extern int scion_child_watch_check(uint64_t id);
 extern void scion_child_watch_close(uint64_t id);
@@ -673,6 +699,7 @@ struct Kq {
 #ifdef SCION_WINDOWS_ARM64_NATIVE
     uint64_t generation = 0;
     std::map<uint32_t, ProcessEvent> children;
+    std::map<int,VnodeEvent> vnodes;
 #endif
     std::mutex mu;
     std::map<std::pair<int, int>, Reg> regs;   /* (fd, filter) */
@@ -802,6 +829,9 @@ void net_fd_closed(int fd) {
     for (auto &k : kqs) {
         std::lock_guard<std::mutex> l(k->mu);
         k->regs.erase({fd, D_EVFILT_READ}); k->regs.erase({fd, D_EVFILT_WRITE});
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+        k->vnodes.erase(fd);
+#endif
     }
 }
 
@@ -856,6 +886,26 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
 #endif
                 }
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+            } else if (c.filter == D_EVFILT_VNODE) {
+                int fd=(int)c.ident;
+                auto it=k->vnodes.find(fd);
+                if (c.ident > INT_MAX) err=D_EBADF;
+                else if (c.flags & D_EV_DELETE) {
+                    if (it==k->vnodes.end()) err=D_ENOENT; else k->vnodes.erase(it);
+                } else if (c.flags & D_EV_ADD) {
+                    NativeVnodeSnapshot initial;
+                    if (c.fflags & ~(V_DELETE|V_WRITE|V_EXTEND|V_ATTRIB|V_LINK|V_RENAME|V_REVOKE)) err=D_EINVAL;
+                    else if (!scion_vnode_snapshot(fd,initial)) err=D_EBADF;
+                    else {
+                        auto &watch=k->vnodes[fd];
+                        watch={initial,c.fflags,0,c.udata,c.flags,!(c.flags & D_EV_DISABLE)};
+                        wake=true;
+                    }
+                } else if (it==k->vnodes.end()) err=D_ENOENT;
+                else {
+                    if (c.flags & D_EV_ENABLE) { it->second.enabled=true; wake=true; }
+                    if (c.flags & D_EV_DISABLE) it->second.enabled=false;
+                }
             } else if (c.filter == D_EVFILT_PROC) {
                 uint32_t pid = (uint32_t)c.ident;
                 auto it = k->children.find(pid);
@@ -882,12 +932,23 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
                 auto key = std::make_pair(fd, (int)c.filter);
                 auto it = k->regs.find(key);
 #ifdef _WIN32
-                if (sock_of(fd) == BAD_SOCK) err = (c.flags & D_EV_DELETE) ? D_ENOENT : D_EINVAL;   /* sockets only */
+                bool pipe=false;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+                if (sock_of(fd) == BAD_SOCK && c.filter == D_EVFILT_READ) {
+                    int64_t count=scion_pipe_readable(fd);
+                    pipe=count >= 0 || count == -D_EPIPE;
+                }
+#endif
+                if (!pipe && sock_of(fd) == BAD_SOCK && !(it!=k->regs.end() && it->second.pipe))
+                    err = (c.flags & D_EV_DELETE) ? D_ENOENT : D_EINVAL;
                 else
 #endif
                 if (c.flags & D_EV_ADD) {
                     Reg &r = k->regs[key];
                     r.udata = c.udata; r.flags = c.flags; r.enabled = !(c.flags & D_EV_DISABLE); r.armed = true; wake = true;
+#ifdef _WIN32
+                    r.pipe=pipe;
+#endif
                 } else if (it == k->regs.end()) err = D_ENOENT;
                 else if (c.flags & D_EV_DELETE) k->regs.erase(it);
                 else {
@@ -897,7 +958,7 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
 #ifndef _WIN32
                 if (!err && (err = -epoll_sync(*k, fd))) k->regs.erase(key);
 #endif
-            } else err = D_EINVAL;   /* ponytail: EVFILT_TIMER, EVFILT_PROC, EVFILT_SIGNAL, EVFILT_VNODE */
+            } else err = D_EINVAL;   /* other filter types are not implemented on this host */
             if (err || (c.flags & D_EV_RECEIPT)) {
                 if (err) TRACE("kevent registration rejected queue=%lld id=%llu filter=%d flags=%x fflags=%x error=%d\n",
                     (long long)kqfd,(unsigned long long)c.ident,(int)c.filter,(unsigned)c.flags,(unsigned)c.fflags,err);
@@ -927,6 +988,13 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
             if (k->closed) return -D_EBADF;
             if (k->user_on && k->user_fired) ms = 0;
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+            // Poll non-socket file metadata and pipe readability only while
+            // such filters are enabled; a timer is not a fabricated event.
+            for (auto &[fd,watch] : k->vnodes) if (watch.enabled) {
+                sample_vnode(fd,watch);
+                if (watch.pending) { ms=0; break; }
+                if (ms<0 || ms>16) ms=16;
+            }
             // WSAPoll can't wait on process handles. Bound the interval
             // only while there are enabled process subscriptions.
             for (auto &[pid,watch] : k->children) if (watch.enabled) {
@@ -937,6 +1005,15 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
             WSAPOLLFD x{}; x.fd = k->wake_rx; x.events = POLLRDNORM; w.push_back(x);
             for (auto &r : k->regs) {
                 if (!r.second.enabled) continue;
+#ifdef SCION_WINDOWS_ARM64_NATIVE
+                if (r.second.pipe) {
+                    int64_t count=scion_pipe_readable(r.first.first);
+                    if (count==0 && !r.second.eof) r.second.armed=true;
+                    if (r.second.armed && (count>0 || count==-D_EPIPE)) ms=0;
+                    else if (ms<0 || ms>16) ms=16;
+                    continue;
+                }
+#endif
                 Sock s = sock_of(r.first.first);
                 if (s == BAD_SOCK) continue;
                 SockInfo si = info_of(s);
@@ -981,6 +1058,28 @@ HCABI A hc_kevent(A kqfd, A chp, A nch, A evp, A nev, A timeout) {
         }
         if (havePair && w[0].revents) { char b[64]; while (recv(k->wake_rx, b, sizeof b, 0) > 0) {} }
 #ifdef SCION_WINDOWS_ARM64_NATIVE
+        for (auto it=k->vnodes.begin();it!=k->vnodes.end() && out<nev;) {
+            auto &watch=it->second;
+            sample_vnode(it->first,watch);
+            if (!watch.enabled || !watch.pending) { ++it; continue; }
+            dkevent event{};event.ident=it->first;event.filter=D_EVFILT_VNODE;
+            event.udata=watch.udata;event.fflags=watch.pending;
+            emit(event);watch.pending=0;
+            if (watch.flags & D_EV_ONESHOT) it=k->vnodes.erase(it);
+            else { if (watch.flags & D_EV_DISPATCH) watch.enabled=false; ++it; }
+        }
+        for (auto it=k->regs.begin();it!=k->regs.end() && out<nev;) {
+            auto &reg=it->second;
+            if (!reg.pipe || !reg.enabled || !reg.armed) { ++it; continue; }
+            int64_t count=scion_pipe_readable(it->first.first);
+            if (count<=0 && count!=-D_EPIPE) { ++it; continue; }
+            dkevent event{};event.ident=it->first.first;event.filter=D_EVFILT_READ;
+            event.udata=reg.udata;event.data=count>0?count:0;
+            if (count==-D_EPIPE) { event.flags=D_EV_EOF;reg.eof=true; }
+            emit(event);
+            if (reg.flags & D_EV_ONESHOT) it=k->regs.erase(it);
+            else { if (reg.flags & D_EV_DISPATCH) reg.enabled=false; if (reg.flags & D_EV_CLEAR) reg.armed=false; ++it; }
+        }
         for (auto it = k->children.begin(); it != k->children.end() && out < nev;) {
             auto &watch = it->second;
             int state = watch.enabled ? scion_child_watch_check(watch.token) : 0;

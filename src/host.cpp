@@ -1912,6 +1912,37 @@ int64_t scion_file_flags(int fd, int flags) {
     }
     return (f.write_only ? D_O_WRONLY : 0) | ((mode & PIPE_NOWAIT) ? D_O_NONBLOCK : 0);
 }
+#include "native_vnode.h"
+bool scion_vnode_snapshot(int fd, NativeVnodeSnapshot &state) {
+    std::lock_guard<std::mutex> lock(g_fdmu);
+    if (fd < 0 || (size_t)fd >= g_fds.size()) return false;
+    auto &f = g_fds[fd];
+    if ((f.kind != FD_FILE && f.kind != FD_DIR) || GetFileType(f.h) != FILE_TYPE_DISK) return false;
+    FILE_BASIC_INFO basic{};
+    FILE_STANDARD_INFO standard{};
+    if (!GetFileInformationByHandleEx(f.h,FileBasicInfo,&basic,sizeof(basic)) ||
+        !GetFileInformationByHandleEx(f.h,FileStandardInfo,&standard,sizeof(standard))) return false;
+    state.write = (uint64_t)basic.LastWriteTime.QuadPart;
+    state.change = (uint64_t)basic.ChangeTime.QuadPart;
+    state.size = (uint64_t)standard.EndOfFile.QuadPart;
+    state.attributes = basic.FileAttributes;
+    state.links = standard.NumberOfLinks;
+    state.deleted = standard.DeletePending || !state.links;
+    /* FileNameInfo refers to the opened handle's name, including renames. Hash
+       locally (not for security decisions); never log the path. */
+    alignas(FILE_NAME_INFO) unsigned char storage[sizeof(FILE_NAME_INFO) + 4096*sizeof(wchar_t)]{};
+    if (GetFileInformationByHandleEx(f.h,FileNameInfo,storage,sizeof storage)) {
+        auto *name = reinterpret_cast<FILE_NAME_INFO *>(storage);
+        if (name->FileNameLength <= sizeof storage - offsetof(FILE_NAME_INFO,FileName)) {
+            uint64_t h = 1469598103934665603ull;
+            for (DWORD i=0; i<name->FileNameLength/sizeof(wchar_t); ++i) {
+                h ^= (uint16_t)name->FileName[i]; h *= 1099511628211ull;
+            }
+            state.name = h;
+        }
+    }
+    return true;
+}
 int64_t scion_pipe_readable(int fd) {
     std::lock_guard<std::mutex> lock(g_fdmu);
     if (fd < 0 || (size_t)fd >= g_fds.size()) return -D_EBADF;
