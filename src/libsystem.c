@@ -104,7 +104,27 @@ int fstat_i(int fd, struct dstat *st) __asm__("_fstat$INODE64");
 int fstat_i(int fd, struct dstat *st) { return fstat(fd, st); }
 int fstatat_i(int d, const char *p, struct dstat *st, int f) __asm__("_fstatat$INODE64");
 int fstatat_i(int d, const char *p, struct dstat *st, int f) { return fstatat(d, p, st, f); }
-char *getcwd(char *b, size_t n) { return ret(H(getcwd, b, n)) < 0 ? 0 : b; }
+char *getcwd(char *b, size_t n) {
+    if (b) {
+        if (!n) { fail(D_EINVAL); return 0; }
+        return ret(H(getcwd, b, n)) < 0 ? 0 : b;
+    }
+
+    /* Darwin's allocating form ignores size. Ask the existing host for a
+     * pathname in guest-owned storage, growing only when it reports ERANGE. */
+    enum { cwd_erange = 34 };
+    size_t cap = 1024;
+    for (;;) {
+        char *out = malloc(cap);
+        if (!out) { fail(D_ENOMEM); return 0; }
+        int64_t rc = H(getcwd, out, cap);
+        if (rc >= 0) return out;
+        free(out);
+        if (rc != -cwd_erange) { ret(rc); return 0; }
+        if (cap > SIZE_MAX / 2) { fail(D_ENOMEM); return 0; }
+        cap *= 2;
+    }
+}
 int mkdir(const char *p, int mode) { return (int)ret(H(mkdir, p, mode)); }
 int rename(const char *a, const char *b);
 /* *at() on top of the path calls: a relative path under a directory descriptor is joined to that directory's path */
