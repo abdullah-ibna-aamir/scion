@@ -473,7 +473,38 @@ static BOOL is_text(NSString *t) { return [t isEqualToString:NSPasteboardTypeStr
 - (void)beginSheetModalForWindow:(NSWindow *)w completionHandler:(void (^)(NSModalResponse))h { NSModalResponse r = [self runModal]; if (h) h(r); }
 @end
 /* the Windows file dialogs (IFileOpenDialog / IFileSaveDialog), modal on the host */
-@interface NSObject (MWUTType) - (NSString *)preferredFilenameExtension; @end
+extern NSArray *mw_dialog_extensions_for_type(UTType *type);
+static void mw_append_dialog_extensions(NSMutableArray *all, NSArray *items) {
+    for (NSString *ext in items)
+        if (ext.length && ![all containsObject:ext]) [all addObject:ext];
+}
+/* Pure public type-to-filter mapping, shared by the native file panels and regression. */
+NSString *mw_dialog_filter_types(NSArray *legacyTypes, NSArray *contentTypes) {
+    NSMutableArray *ext = [NSMutableArray array];
+    BOOL unrestricted = NO;
+    for (NSString *value in legacyTypes) {
+        if (!value.length) continue;
+        if ([value hasPrefix:@"."]) {
+            mw_append_dialog_extensions(ext, @[[value substringFromIndex:1]]);
+            continue;
+        }
+        NSArray *mapped = mw_dialog_extensions_for_type([UTType typeWithIdentifier:value]);
+        if (mapped) {
+            if (!mapped.count) unrestricted = YES;
+            mw_append_dialog_extensions(ext, mapped);
+        } else mw_append_dialog_extensions(ext, @[value]); /* legacy file extension */
+    }
+    for (id type in contentTypes) {
+        if (![type respondsToSelector:@selector(preferredFilenameExtension)]) continue;
+        NSArray *mapped = [type isKindOfClass:[UTType class]] ? mw_dialog_extensions_for_type(type) : nil;
+        if (mapped) {
+            if (!mapped.count) unrestricted = YES;
+            mw_append_dialog_extensions(ext, mapped);
+        } else if ([[type preferredFilenameExtension] length])
+            mw_append_dialog_extensions(ext, @[[type preferredFilenameExtension]]);
+    }
+    return !unrestricted && ext.count ? [ext componentsJoinedByString:@";"] : nil;
+}
 @implementation NSSavePanel { @protected NSURL *_url; NSMutableArray *_urls; }
 - (instancetype)init {
     struct objc_super sup = {self, [NSResponder class]}; /* a panel needs no window of its own */
@@ -490,10 +521,7 @@ static BOOL is_text(NSString *t) { return [t isEqualToString:NSPasteboardTypeStr
 - (NSURL *)URL { return _url; }
 - (uint32_t)_mwFlags { return UI_FD_SAVE | (_canCreateDirectories ? UI_FD_CREATE_DIRS : 0) | (_showsHiddenFiles ? UI_FD_HIDDEN : 0); }
 - (NSModalResponse)_mwRun:(NSWindow *)owner {
-    NSMutableArray *ext = [NSMutableArray array];
-    for (NSString *t in _allowedFileTypes) [ext addObject:[t hasPrefix:@"."] ? [t substringFromIndex:1] : t];
-    for (id t in _allowedContentTypes) if ([t respondsToSelector:@selector(preferredFilenameExtension)] && [t preferredFilenameExtension]) [ext addObject:[t preferredFilenameExtension]];
-    NSString *types = [ext count] ? [ext componentsJoinedByString:@";"] : nil;
+    NSString *types = mw_dialog_filter_types(_allowedFileTypes, _allowedContentTypes);
     NSString *title = self.message.length ? self.message : self.title;
     MwFileDialog d = {[self _mwFlags], owner ? [owner _mwId] : [[NSApp keyWindow] _mwId], [title UTF8String], [_prompt UTF8String],
                       [_directoryURL.path UTF8String], [_nameFieldStringValue UTF8String], [types UTF8String]};

@@ -1403,6 +1403,28 @@ static BOOL mw_ut_conforms(NSString *child, NSString *parent) {
 - (NSString *)description { return _id; }
 @end
 
+/* File panels use the same declared type table and public filename tags as
+ * UTType lookup, rather than passing a type identifier to a host extension
+ * filter. nil means unrecognized; an empty result means not restrictable by
+ * the known filename extensions. Keep the preferred tag first for Save. */
+NSArray *mw_dialog_extensions_for_type(UTType *type) {
+    NSString *identifier = type.identifier;
+    if (!mw_ut(identifier)) return nil;
+    if ([identifier isEqual:@"public.item"] || [identifier isEqual:@"public.data"] ||
+        [identifier isEqual:@"public.content"]) return @[];
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSString *ext in type.tags[UTTagClassFilenameExtension])
+        if (ext.length && ![result containsObject:ext]) [result addObject:ext];
+    for (size_t i = 0; i < sizeof(mwTypes) / sizeof(*mwTypes); ++i) {
+        const MWType *candidate = &mwTypes[i];
+        if (!candidate->ext || !mw_ut_conforms(candidate->identifier, identifier)) continue;
+        UTType *t = [UTType typeWithIdentifier:candidate->identifier];
+        for (NSString *ext in t.tags[UTTagClassFilenameExtension])
+            if (ext.length && ![result containsObject:ext]) [result addObject:ext];
+    }
+    return result;
+}
+
 /* a CGImageDestinationRef is this object (CFRelease releases it); the image is encoded when finalized */
 @interface _MWImageDestination : NSObject { @public NSString *_path; NSMutableData *_data; NSBitmapImageFileType _type; NSBitmapImageRep *_rep; NSDictionary *_props; } @end
 @implementation _MWImageDestination

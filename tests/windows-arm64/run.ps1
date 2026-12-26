@@ -181,6 +181,7 @@ function New-OrdinaryGuiFixtures {
     New-Guest window_layout "$PSScriptRoot\window-layout\window_layout.m" -Kind AppKit
     New-Guest menu_hierarchy "$PSScriptRoot\menu-hierarchy.m" -Kind AppKit
     New-Guest named_pasteboard "$PSScriptRoot\named-pasteboard.m" -Kind AppKit
+    New-Guest dialog_filter_mapping "$PSScriptRoot\dialog-filter-mapping.m" -Kind AppKit
     New-Guest appkit_editor "$PSScriptRoot\appkit-editor-smoke.m" -Kind AppKit
     New-Guest appkit_icon "$PSScriptRoot\appkit-icon-smoke.m" -Kind AppKit
     New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
@@ -195,6 +196,7 @@ function Invoke-OrdinaryGuiFixtures {
     Invoke-GuestTest window_layout 'WINDOW_LAYOUT_RESULT checks=25 failures=0'
     Invoke-GuestTest menu_hierarchy 'MENU HIERARCHY OK'
     Invoke-GuestTest named_pasteboard 'NAMED PASTEBOARD OK'
+    Invoke-GuestTest dialog_filter_mapping 'DIALOG FILTER RESULT checks=20 failures=0'
     $editorInput = Join-Path $run 'editor-fixture-input.txt'
     $editorOutput = Join-Path $run 'editor-fixture-output.txt'
     $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with café and text"}) -join "`n") + "`n"
