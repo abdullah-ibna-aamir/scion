@@ -184,12 +184,20 @@ int fcntl(int fd, int cmd, ...) {
     return fail(D_EINVAL);
 }
 #define TIOCGETA 0x40487413ul
+/* A valid nonterminal descriptor and an invalid descriptor are distinct
+ * POSIX errors. Probe the existing descriptor metadata without changing it.
+ * Do not imply any terminal mode or window-size support for pipes. */
+static int non_tty_error(int fd) {
+    if (fd < 0) return D_EBADF;
+    struct dstat st;
+    return H(stat, fd, 0, &st, 0) == -D_EBADF ? D_EBADF : D_ENOTTY;
+}
 int ioctl(int fd, unsigned long req, ...) {
     va_list ap; va_start(ap, req); void *p = va_arg(ap, void *); va_end(ap);
-    if (req == TIOCGETA) { if (!H(isatty, fd)) return fail(D_ENOTTY); memset(p, 0, 72); return 0; }
+    if (req == TIOCGETA) { if (H(isatty, fd) <= 0) return fail(non_tty_error(fd)); memset(p, 0, 72); return 0; }
     if (req == 0x8004667eul) { int64_t r = ret(H(net, NET_FLAGS, fd, *(int *)p ? D_O_NONBLOCK : 0)); return r < 0 ? -1 : 0; }   /* FIONBIO */
     if (req == 0x4004667ful) { int64_t r = ret(H(net, NET_NREAD, fd)); if (r < 0) return -1; *(int *)p = (int)r; return 0; }  /* FIONREAD */
-    return fail(D_ENOTTY);
+    return fail(non_tty_error(fd));
 }
 
 /* ---------- memory ---------- */
@@ -933,7 +941,7 @@ ssize_t writev(int fd, const uint64_t *iov, int n) {
     for (int i = 0; i < n; i++) { ssize_t w = write(fd, (void *)iov[2 * i], iov[2 * i + 1]); if (w < 0) return t ? t : -1; t += w; if ((uint64_t)w < iov[2 * i + 1]) break; }
     return t;
 }
-int isatty(int fd) { return H(isatty, fd) ? 1 : (fail(D_ENOTTY), 0); }
+int isatty(int fd) { return H(isatty, fd) > 0 ? 1 : (fail(non_tty_error(fd)), 0); }
 int chdir(const char *p) { return (int)ret(H(chdir, p)); }
 int chroot(const char *p) { return fail(D_EPERM); }
 int fchmod(int fd, int m) { return 0; }
