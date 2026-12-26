@@ -1394,6 +1394,14 @@ SET_OBJ(SelectedSegmentBezelColor, _selectedSegmentBezelColor, NSColor *)
 @end
 
 @implementation NSSlider
+/* Keep a slider's assigned numeric value as a number, not as the result
+ * of formatting a double and parsing the resulting display string. String
+ * assignments through NSControl still replace the object and its value. */
+- (void)setDoubleValue:(double)value { self.objectValue = [NSNumber numberWithDouble:value]; }
+- (double)doubleValue {
+    id v = self.objectValue;
+    return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : [super doubleValue];
+}
 + (instancetype)sliderWithTarget:(id)t action:(SEL)a { return [self sliderWithValue:0 minValue:0 maxValue:1 target:t action:a]; }
 + (instancetype)sliderWithValue:(double)v minValue:(double)mn maxValue:(double)mx target:(id)t action:(SEL)a {
     NSSlider *s = [[[self alloc] initWithFrame:NSMakeRect(0, 0, 96, 21)] autorelease];

@@ -177,6 +177,10 @@ function Invoke-GuestTest {
 }
 
 function New-OrdinaryGuiFixtures {
+    New-Guest coretext_unicode_scale "$PSScriptRoot\coretext-unicode-scale.m" -Kind AppKit -ManualMemoryManagement
+    New-Guest local_accessibility "$PSScriptRoot\local-accessibility.m" -Kind AppKit
+    New-Guest workspace_cwd "$repo\tests\workspace\cwd_paths.c"
+    New-Guest terminal_streams "$repo\tests\terminal\streams.c"
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window_layout "$PSScriptRoot\window-layout\window_layout.m" -Kind AppKit
     New-Guest menu_hierarchy "$PSScriptRoot\menu-hierarchy.m" -Kind AppKit
@@ -192,6 +196,11 @@ function New-OrdinaryGuiFixtures {
 }
 
 function Invoke-OrdinaryGuiFixtures {
+    Invoke-GuestTest coretext_unicode_scale 'PASS coretext-unicode-scale:.*2x bitmap ink=[1-9][0-9]*/[1-9][0-9]*' 37
+    Invoke-GuestTest local_accessibility 'LOCAL ACCESSIBILITY OK'
+    $workspace = [IO.Directory]::CreateDirectory((Join-Path $run 'workspace')).FullName
+    Invoke-GuestTest workspace_cwd 'WORKSPACE: 34/34 passed' -Parameters @($workspace)
+    Invoke-GuestTest terminal_streams 'STREAMS: 23/23 passed; interactive PTY not tested'
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
     Invoke-GuestTest window_layout 'WINDOW_LAYOUT_RESULT checks=25 failures=0'
     Invoke-GuestTest menu_hierarchy 'MENU HIERARCHY OK'

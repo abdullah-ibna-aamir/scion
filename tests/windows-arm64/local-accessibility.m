@@ -136,6 +136,13 @@ int main(void) {
         CHECK([slider.accessibilityValue doubleValue] == 0.25);
         slider.doubleValue = 0.75;
         CHECK([slider.accessibilityValue doubleValue] == 0.75);
+        CHECK(slider.doubleValue == 0.75);
+        CHECK([slider.objectValue isKindOfClass:[NSNumber class]]);
+        slider.stringValue = @"0.5";
+        CHECK(slider.doubleValue == 0.5);
+        CHECK([slider.accessibilityValue doubleValue] == 0.5);
+        slider.doubleValue = 0.125;
+        CHECK([slider.accessibilityValue doubleValue] == 0.125);
         slider.enabled = NO;
         CHECK(!slider.isAccessibilityEnabled);
         NSProgressIndicator *progress = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
