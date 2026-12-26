@@ -1,0 +1,136 @@
+{
+  "local_integration_commit": "6a37919faa4191fdb311397565de1967718cfebc",
+  "description": "Reference native-tested headless runtime hashes; only host and nine guest dylibs are required to rebuild matrix fixtures. Copy the signed-off runtime bytes, or supply a separate manifest for a rebuilt runtime. A hash proves bytes, not source provenance by itself.",
+  "binaries": [
+    {
+      "path": "scion.exe",
+      "bytes": 3739136,
+      "sha256": "3ccce3029ded5b06a0bde6aac3016533e537a04639820b3e3b0fcf3898e0b887",
+      "format": "Windows PE ARM64",
+      "machine": "0xAA64"
+    },
+    {
+      "path": "lib/Foundation.dylib",
+      "bytes": 1150784,
+      "sha256": "1184faa0f4c441b56ae2331881c5bf472af031815fc7981c7df35d61f05391d5",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/System/Library/Frameworks/Foundation.framework/Versions/A/Foundation",
+      "dependencies": [
+        "/usr/lib/libobjc.A.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    },
+    {
+      "path": "lib/libScionBundle.dylib",
+      "bytes": 53280,
+      "sha256": "3e15290aee3f44eb9c09d55e7eb6e14f02cd0acc3646b90ec552257ad23a43c7",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libScionBundle.dylib",
+      "dependencies": [
+        "/System/Library/Frameworks/Foundation.framework/Versions/A/Foundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    },
+    {
+      "path": "lib/libScionCF.dylib",
+      "bytes": 79472,
+      "sha256": "a338e26d177484a74c9e5aa604568373925ffc68d70d193ba42773ba69875027",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libScionCF.dylib",
+      "dependencies": [
+        "/System/Library/Frameworks/Foundation.framework/Versions/A/Foundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    },
+    {
+      "path": "lib/libScionPorts.dylib",
+      "bytes": 70736,
+      "sha256": "12219462323cdda696c8461f2bd4046bd824b3ff4bf429d6efe57e5a61dac738",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libScionPorts.dylib",
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    },
+    {
+      "path": "lib/libScionRunLoop.dylib",
+      "bytes": 82752,
+      "sha256": "8abc1cd6d6e527a9c23b3577a05a93637554f837caefe1e0b6c6e91acbc038ca",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libScionRunLoop.dylib",
+      "dependencies": [
+        "/System/Library/Frameworks/Foundation.framework/Versions/A/Foundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    },
+    {
+      "path": "lib/libScionZones.dylib",
+      "bytes": 52160,
+      "sha256": "b7e46c9ddf39ff2bf1bd91748df57039191414670b7481248acd95dfaf5517ee",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libScionZones.dylib",
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    },
+    {
+      "path": "lib/libSystem.B.dylib",
+      "bytes": 273792,
+      "sha256": "4cef5466f10e53ab3fe4187df1fe322ea1d57f3041b9a8fd76c1e042bfc7c2ab",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libSystem.B.dylib",
+      "dependencies": []
+    },
+    {
+      "path": "lib/libc++.1.dylib",
+      "bytes": 1289344,
+      "sha256": "fa937ac1d5b3d0fa23f91ba4876cfb4f28c24d4d6596b98fff981759e0a17147",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libc++.1.dylib",
+      "dependencies": [
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    },
+    {
+      "path": "lib/libobjc.A.dylib",
+      "bytes": 105472,
+      "sha256": "1b7b28ac294a3701ee46597659e42a3f0098d83c3dde26c0141444ae64d9dd8c",
+      "format": "Darwin Mach-O ARM64",
+      "cpu": "0x0100000C",
+      "chained_fixups": false,
+      "install_name": "/usr/lib/libobjc.A.dylib",
+      "dependencies": [
+        "/usr/lib/libc++.1.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ]
+    }
+  ],
+  "toolchain": {
+    "llvm_mingw": "20261215 UCRT / Clang 23.1.8",
+    "llvm_mingw_archive_sha256": "7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be",
+    "rust": "1.101.0 previously built native host",
+    "llvm_runtimes": "Pinned official LLVM 18.1.8 source release assets",
+    "libcxx_source_archive_sha256": "bdecf90be0072bc720fd5c9c8ab061cdb197edd0c8ad3e170dc3e6bfaa49f388",
+    "libcxxabi_source_archive_sha256": "256c30d724eeb72713bc08ae1692f53aaf4ebe8a1d662c92bf59e69d6c53dce9",
+    "libunwind_source_archive_sha256": "c31577d16978b0da0e472ef751f74893a5b459a7ea4a383b75f7ab93cf1e6877"
+  }
+}

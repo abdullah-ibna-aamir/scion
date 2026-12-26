@@ -1,0 +1,28 @@
+# Windows ARM64 — native assertion matrix
+
+A machine-readable, repeatable native test entry point for the stage-two Scion ARM64 work. This is not a new application compatibility claim and does not alter Scion runtime code. It rebuilds 19 existing, substantive C and Objective-C regression fixture programs against a validated headless runtime, instruments their original assertions without evaluating any expression twice, and records observed checks and repeated evaluations separately. The existing unmodified tests remain available.
+
+## Run
+
+1. Build or obtain a Scion **Windows ARM64** host with the stage-two guest `libSystem`, `libc++`, `libobjc`, Foundation, CF, Bundle, Ports, Zones and RunLoop libraries. The previous headless developer test kit is a ready-to-run example; the reference source commit is `6a37919faa4191fdb311397565de1967718cfebc` (stage-one PR #214 is its earlier ancestor). No binary is tracked in this branch. Use the project's `scripts/build-win-arm64.ps1`, `src/build.sh`, `scripts/build-foundation-arm64.ps1` and `compat/arm64-*/build.ps1` entry points to construct the corresponding libraries. The reference used LLVM-MinGW 20261215 UCRT / Clang 23.1.8, Rust 1.101.0, and official LLVM runtimes 18.1.8. The reference SHA-256s for the host and nine required guest dylibs are in `reference-runtime.json`.
+2. Keep `scion.exe` at the kit root and the nine dylibs in its `lib/` directory. The runner verifies the supplied kit's `MANIFEST.json` or the checked-in `reference-runtime.json`. For a separately rebuilt runtime, provide `--manifest <json>` listing `local_integration_commit` and `binaries` with each `path` and `sha256`, plus `--runtime-commit <declared commit>`. This verifies the named byte hashes; it does not cryptographically attest those binaries were compiled from that source. All required runtime binaries are architecture-checked. The runner copies only the verified host and nine guest libraries, not arbitrary files.
+3. Use an existing or portable LLVM-MinGW compiler for ARM64 Windows and a Python 3.10+ installation. No administrator privileges, additional system software, global setting changes, or remote services are required. From the source checkout:
+
+   ```powershell
+   python tests/windows-arm64/matrix/run_matrix.py --repo . `
+     --kit 'C:\path\to\verified-headless-kit' `
+     --llvm-bin 'C:\path\to\llvm-mingw\bin' `
+     --out 'C:\path\to\new-empty-run-folder'
+   ```
+
+   `--only foundation,ports` selects a subset. The output must be a new directory outside the source checkout. Build files, test binaries, process logs and `matrix-results.json` stay there. Every executable runs sequentially with a bounded timeout in its own private scratch directory with a restricted child environment. No test requires admin, installation, system changes, internet services or arbitrary guest execution. The power-events fixture uses a mock bridge; the real power fixture only registers/unregisters OS subscriptions. Keep normal device security protections enabled and stop if the toolchain or test kit is blocked.
+
+## What the count means
+
+- The source wrapper identifies each `CHECK`, `SUCCESS`, `VERIFY` or named runtime check at its original source location. It evaluates the original predicate **once**, preserves the original return/failure behavior, and records the count/failures in a bounded atomic table. A summary is emitted only on ordinary return from the original fixture. A crash, timeout, missing final marker, incorrect exit, no native trace or an incomplete dump makes that fixture fail. Its otherwise observed passing assertions are not credited as verified passes.
+- A distinct case is a **normalized assertion expression in one original source file**. Repeated evaluations in loops/threads, duplicate same-source expressions and common tests compiled in two power modes are counted only once. A grouped assertion is one case, not one case per subexpression. The runner reports both unique assertions and total evaluations separately. Not-executed branches are not counted. The explicit cross-thread signal ENOTSUP check passes a negative contract, not asynchronous delivery support.
+- This adds a repeatable assertion-level native evidence matrix for *existing* meaningful Scion fixture code, not hundreds of newly invented test programs. Results are deliberately separate from the 29-process baseline (which includes overlapping fixtures) rather than summing duplicates. The `--only` subset can facilitate triage and re-iteration.
+
+Coverage: ARM64 guest-host/TLS/synchronous signal limits, atomics, private local socket, page/memory mapping and alias cycles, Objective-C runtime/ARC/classes/weak refs, Foundation and related APIs, regex, invocations, caught exceptions, Mach ports/kqueue, malloc zones, CF and notifications, bundle metadata/files, runloop/timers, safe host power subscriptions and mocked power events. AppKit/GUI, Metal, installer, broader third-party applications, full asynchronous signals/signal masks, actual power transitions and cross-process Mach IPC are not verified by this matrix.
+
+Independently recheck every reported assertion against its actual raw stdout/stderr with `python tests/windows-arm64/matrix/audit_matrix.py <run-folder>`. The audit recomputes the deduplicated count and verifies completion, native trace and expected output per fixture. See `NATIVE-REFERENCE-RESULT.md` for the verified native reference run and its truthful count. No executable, raw private log, SDK payload or proprietary Apple material is committed with this runner.
