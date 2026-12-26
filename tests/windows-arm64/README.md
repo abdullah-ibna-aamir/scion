@@ -61,3 +61,17 @@ logs live in the run's `supplements` subdirectory and their results appear
 in the same JSON report as the other tests.
 
 The `signal_self` fixture checks sigaction/raise, SA_SIGINFO, signal() dispositions, self-directed pthread_kill and the current native ARM64 cross-thread ENOTSUP boundary. This is not asynchronous-signal or signal-mask support.
+
+### AppKit editor workflow
+
+The normal GUI suite also builds `appkit-editor-smoke.m`. It creates its own
+visible, bounded editor window, opens a generated 80-line UTF-8 file, modifies
+the selection, verifies that scrolling changes the visible offset, invokes
+its own save button, checks the edited output, resizes and requires an actual
+window paint. The runner independently compares the saved bytes and checks
+that the original file was not changed. This does not operate on personal
+documents, invoke another app, or inject system-wide input. Expected native
+exit 37 and `APPKIT EDITOR OK` with a nonzero paint count.
+
+This is ordinary AppKit editor functionality, not a test of the VS Code
+workbench itself.

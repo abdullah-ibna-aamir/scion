@@ -242,6 +242,7 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
     New-Guest window "$PSScriptRoot\window.m" -Kind AppKit
+    New-Guest appkit_editor "$PSScriptRoot\appkit-editor-smoke.m" -Kind AppKit
     New-Guest keyboard "$PSScriptRoot\keyboard.m" -Kind AppKit -Extra @("$lib\libScionCF.dylib")
     New-Guest coretext "$PSScriptRoot\coretext.m" -Kind AppKit
     New-Guest bundled_fonts "$PSScriptRoot\bundled-fonts.m" -Kind AppKit -ManualMemoryManagement
@@ -311,6 +312,20 @@ foreach ($name in 'foundation','foundation2','regex','invocations') {
 if (!$NoGui) {
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
     Invoke-GuestTest window 'APPKIT OK paints=[1-9][0-9]*'
+    $editorInput = Join-Path $run 'editor-fixture-input.txt'
+    $editorOutput = Join-Path $run 'editor-fixture-output.txt'
+    $editorOriginal = "Scion fixture`n" + ((1..80 | ForEach-Object {"Synthetic editor line $_ with café and text"}) -join "`n") + "`n"
+    [IO.File]::WriteAllText($editorInput,$editorOriginal,[Text.UTF8Encoding]::new($false))
+    Invoke-GuestTest appkit_editor 'APPKIT EDITOR OK:.*paints=[1-9][0-9]*' 37 -Parameters @($editorInput,$editorOutput)
+    if ($cases[$cases.Count-1].status -eq 'PASS') {
+        $editorExpected = $editorOriginal.Replace('Scion fixture','Scion edited fixture')
+        if (!(Test-Path -LiteralPath $editorOutput -PathType Leaf) -or
+            [IO.File]::ReadAllText($editorOutput) -cne $editorExpected -or
+            [IO.File]::ReadAllText($editorInput) -cne $editorOriginal) {
+            $cases[$cases.Count-1].status='FAIL'
+            Write-Host '  Independent host check: editor fixture output mismatch or original modified.'
+        }
+    }
     Invoke-GuestTest keyboard 'KEYBOARD OK:'
     Invoke-GuestTest coretext 'CORETEXT BRIDGE OK'
     Invoke-GuestTest bundled_fonts 'PASS bundled-fonts:.*raster ink=[1-9][0-9]*' 37
