@@ -21,10 +21,19 @@ extern CFDataRef CFDataCreate(CFAllocatorRef, const uint8_t *, CFIndex);
 extern CFIndex CFDataGetLength(CFDataRef);
 extern const uint8_t *CFDataGetBytePtr(CFDataRef);
 extern uint8_t LMGetKbdType(void), LMGetKbdLast(void);
+extern uint32_t GetCurrentKeyModifiers(void);
 extern int32_t UCKeyTranslate(const void *, uint16_t, uint16_t, uint32_t, uint32_t,
                              uint32_t, uint32_t *, unsigned long, unsigned long *, uint16_t *);
 
 static int testKeyboard(void) {
+    /* Query only the fixture's existing guest event state, not desktop input. */
+    NSEventModifierFlags flags = [NSEvent modifierFlags];
+    uint32_t expectedModifiers = (flags & NSEventModifierFlagCommand ? 0x0100 : 0) |
+        (flags & NSEventModifierFlagShift ? 0x0200 : 0) |
+        (flags & NSEventModifierFlagCapsLock ? 0x0400 : 0) |
+        (flags & NSEventModifierFlagOption ? 0x0800 : 0) |
+        (flags & NSEventModifierFlagControl ? 0x1000 : 0);
+    CHECK(GetCurrentKeyModifiers() == expectedModifiers);
     CHECK(dlsym(RTLD_DEFAULT, "CFDataGetBytePtr") == (void *)CFDataGetBytePtr);
     CHECK(dlsym(RTLD_DEFAULT, "UCKeyTranslate") == (void *)UCKeyTranslate);
     CHECK(dlsym(RTLD_DEFAULT, "TISCopyCurrentASCIICapableKeyboardLayoutInputSource") ==

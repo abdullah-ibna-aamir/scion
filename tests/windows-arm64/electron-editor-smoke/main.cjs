@@ -1,0 +1,23 @@
+'use strict';
+const {app,BrowserWindow,Menu,ipcMain}=require('electron');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+let win,input,output,original,saves=0;
+app.whenReady().then(()=>{
+ const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'scion-editor-smoke-'));
+ input=path.join(scratch,'original.txt');output=path.join(scratch,'edited.txt');
+ original='Scion original document\n'+Array.from({length:80},(_,i)=>'Synthetic editor line '+(i+1)+' – café').join('\n')+'\n';
+ fs.writeFileSync(input,original,{encoding:'utf8',flag:'wx'});
+ ipcMain.handle('editor:open',()=>fs.readFileSync(input,'utf8'));
+ ipcMain.handle('editor:save',(_event,text)=>{if(typeof text!=='string'||text.length>12000)throw Error('invalid fixture text');fs.writeFileSync(output,text,'utf8');saves++;return {saves,copy:fs.readFileSync(output,'utf8'),originalUnchanged:fs.readFileSync(input,'utf8')===original};});
+ ipcMain.handle('editor:read-copy',()=>fs.readFileSync(output,'utf8'));
+ ipcMain.handle('editor:menu',()=>{const item=Menu.getApplicationMenu()?.getMenuItemById('fixture-save');return {label:item?.label,enabled:item?.enabled};});
+ ipcMain.handle('editor:resize',()=>{win.setSize(900,600);return win.getSize();});
+ ipcMain.handle('editor:report',(_event,results)=>{console.log('SCION_EDITOR_WORKFLOW_RESULT '+JSON.stringify(results));return true;});
+ win=new BrowserWindow({width:780,height:520,show:true,webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true,preload:path.join(__dirname,'preload.cjs')}});
+ Menu.setApplicationMenu(Menu.buildFromTemplate([{label:'File',submenu:[{id:'fixture-save',label:'Save test copy',accelerator:'CmdOrCtrl+S',click:()=>win.webContents.send('editor:menu-save')}]},{label:'Edit',submenu:[{role:'undo'},{role:'redo'},{role:'selectAll'}]}]));
+ win.webContents.on('render-process-gone',(_e,d)=>console.error('SCION_EDITOR_RENDERER_GONE '+JSON.stringify(d)));
+ win.webContents.on('did-fail-load',(_e,c,d)=>console.error('SCION_EDITOR_LOAD_FAILED '+c+' '+d));
+ win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+ win.loadFile(path.join(__dirname,'index.html')).catch(e=>console.error('SCION_EDITOR_LOAD_FAILED '+String(e)));
+});
+app.on('window-all-closed',()=>app.quit());

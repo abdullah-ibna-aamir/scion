@@ -36,6 +36,16 @@ void CGEventTapEnable(CFTypeRef t, bool on) { }
 CFTypeRef CGEventSourceCreate(int state) { return NULL; }
 double CGEventSourceSecondsSinceLastEventType(int state, uint32_t type) { return 0; }   /* the user is there */
 uint64_t CGEventSourceFlagsState(int state) { return [NSEvent modifierFlags]; }
+/* Legacy Carbon flags are just the guest's delivered AppKit event state.
+ * Never query desktop-wide input or infer unavailable right-hand modifiers. */
+uint32_t GetCurrentKeyModifiers(void) {
+    NSEventModifierFlags f = [NSEvent modifierFlags];
+    return (f & NSEventModifierFlagCommand ? 0x0100 : 0) |
+           (f & NSEventModifierFlagShift ? 0x0200 : 0) |
+           (f & NSEventModifierFlagCapsLock ? 0x0400 : 0) |
+           (f & NSEventModifierFlagOption ? 0x0800 : 0) |
+           (f & NSEventModifierFlagControl ? 0x1000 : 0);
+}
 void CGEventSourceSetLocalEventsFilterDuringSuppressionState(CFTypeRef s, uint32_t f, uint32_t st) { }
 CFTypeRef CGEventCreateKeyboardEvent(CFTypeRef s, uint16_t k, bool down) { return NULL; }
 CFTypeRef CGEventCreateMouseEvent(CFTypeRef s, uint32_t t, CGPoint p, uint32_t b) { return NULL; }
