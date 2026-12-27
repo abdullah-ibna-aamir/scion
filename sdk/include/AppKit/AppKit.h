@@ -203,6 +203,9 @@ enum { NSCompositeClear = 0, NSCompositeCopy = 1, NSCompositeSourceOver = 2, NSC
        NSCompositeDestinationIn, NSCompositeDestinationOut, NSCompositeDestinationAtop, NSCompositeXOR, NSCompositePlusDarker, NSCompositeHighlight, NSCompositePlusLighter };
 typedef NS_ENUM(NSUInteger, NSLineJoinStyle) { NSLineJoinStyleMiter = 0, NSLineJoinStyleRound = 1, NSLineJoinStyleBevel = 2 };
 typedef NS_ENUM(NSUInteger, NSLineCapStyle) { NSLineCapStyleButt = 0, NSLineCapStyleRound = 1, NSLineCapStyleSquare = 2 };
+typedef NS_ENUM(NSUInteger, NSBezierPathElement) { NSBezierPathElementMoveTo=0, NSBezierPathElementLineTo=1,
+    NSBezierPathElementCurveTo=2, NSBezierPathElementClosePath=3, NSBezierPathElementQuadraticCurveTo=4,
+    NSMoveToBezierPathElement=0, NSLineToBezierPathElement=1, NSCurveToBezierPathElement=2, NSClosePathBezierPathElement=3 };
 typedef NS_ENUM(NSUInteger, NSWindingRule) { NSWindingRuleNonZero = 0, NSWindingRuleEvenOdd = 1 };
 typedef NS_ENUM(NSUInteger, NSImageInterpolation) { NSImageInterpolationDefault = 0, NSImageInterpolationNone = 1, NSImageInterpolationLow = 2,
     NSImageInterpolationMedium = 4, NSImageInterpolationHigh = 3 };
@@ -1069,7 +1072,11 @@ APPKIT_EXTERN NSString *const NSImageCompressionFactor;
 - (void)appendBezierPath:(NSBezierPath *)p; - (void)appendBezierPathWithRect:(NSRect)r; - (void)appendBezierPathWithOvalInRect:(NSRect)r;
 - (void)appendBezierPathWithRoundedRect:(NSRect)r xRadius:(CGFloat)x yRadius:(CGFloat)y;
 - (void)appendBezierPathWithArcWithCenter:(NSPoint)c radius:(CGFloat)r startAngle:(CGFloat)a endAngle:(CGFloat)b;
-- (void)setLineDash:(const CGFloat *)d count:(NSInteger)n phase:(CGFloat)p;
+- (void)setLineDash:(nullable const CGFloat *)d count:(NSInteger)n phase:(CGFloat)p;
+- (void)getLineDash:(nullable CGFloat *)d count:(nullable NSInteger *)n phase:(nullable CGFloat *)p;
+- (NSBezierPathElement)elementAtIndex:(NSInteger)i;
+- (NSBezierPathElement)elementAtIndex:(NSInteger)i associatedPoints:(nullable NSPointArray)p;
+- (void)setAssociatedPoints:(NSPointArray)p atIndex:(NSInteger)i;
 - (void)fill; - (void)stroke; - (void)addClip; - (void)setClip;
 - (BOOL)containsPoint:(NSPoint)p;
 - (void)transformUsingAffineTransform:(nullable id)t;
@@ -1284,10 +1291,12 @@ typedef NS_OPTIONS(NSUInteger, NSGradientDrawingOptions) { NSGradientDrawsBefore
 - (nullable instancetype)initWithColors:(NSArray<NSColor *> *)c atLocations:(nullable const CGFloat *)l colorSpace:(nullable NSColorSpace *)s;
 - (nullable instancetype)initWithColorsAndLocations:(NSColor *)first, ... NS_REQUIRES_NIL_TERMINATION;
 @property(readonly) NSInteger numberOfColorStops;
+@property(readonly) NSColorSpace *colorSpace;
 - (void)getColor:(NSColor * _Nullable * _Nullable)c location:(nullable CGFloat *)l atIndex:(NSInteger)i;
 - (NSColor *)interpolatedColorAtLocation:(CGFloat)t;
 - (void)drawInRect:(NSRect)r angle:(CGFloat)a; - (void)drawInBezierPath:(NSBezierPath *)p angle:(CGFloat)a;
 - (void)drawFromPoint:(NSPoint)a toPoint:(NSPoint)b options:(NSGradientDrawingOptions)o;
+- (void)drawFromCenter:(NSPoint)a radius:(CGFloat)ra toCenter:(NSPoint)b radius:(CGFloat)rb options:(NSGradientDrawingOptions)o;
 - (void)drawInRect:(NSRect)r relativeCenterPosition:(NSPoint)p; - (void)drawInBezierPath:(NSBezierPath *)p relativeCenterPosition:(NSPoint)c;
 @end
 typedef NS_ENUM(NSInteger, NSPopoverBehavior) { NSPopoverBehaviorApplicationDefined = 0, NSPopoverBehaviorTransient = 1, NSPopoverBehaviorSemitransient = 2 };
@@ -1331,8 +1340,15 @@ typedef NS_OPTIONS(NSUInteger, NSFontTraitMask) { NSItalicFontMask = 1, NSBoldFo
 - (nullable NSMenu *)fontMenu:(BOOL)create;
 @end
 @class NSLayoutManager;
+typedef NS_OPTIONS(NSUInteger, NSTextStorageEditActions) {
+    NSTextStorageEditedAttributes=1, NSTextStorageEditedCharacters=2
+};
 @interface NSTextStorage : NSMutableAttributedString
 @property(readonly, copy) NSArray<NSLayoutManager *> *layoutManagers;
+@property(readonly) NSTextStorageEditActions editedMask;
+@property(readonly) NSRange editedRange;
+@property(readonly) NSInteger changeInLength;
+- (void)edited:(NSTextStorageEditActions)mask range:(NSRange)oldRange changeInLength:(NSInteger)delta;
 - (void)addLayoutManager:(NSLayoutManager *)m; - (void)removeLayoutManager:(NSLayoutManager *)m;
 @end
 @class NSTextView;
@@ -1346,11 +1362,19 @@ APPKIT_EXTERN NSNotificationName const NSTextStorageWillProcessEditingNotificati
 @interface NSLayoutManager : NSObject
 @property(nullable, assign) NSTextStorage *textStorage; @property(readonly, copy) NSArray<NSTextContainer *> *textContainers;
 @property BOOL usesFontLeading, allowsNonContiguousLayout, showsInvisibleCharacters, showsControlCharacters;
-- (void)addTextContainer:(NSTextContainer *)c; - (void)removeTextContainerAtIndex:(NSUInteger)i;
+- (void)addTextContainer:(NSTextContainer *)c; - (void)insertTextContainer:(NSTextContainer *)c atIndex:(NSUInteger)i; - (void)removeTextContainerAtIndex:(NSUInteger)i;
+- (NSUInteger)glyphIndexForPoint:(NSPoint)p inTextContainer:(NSTextContainer *)c;
+- (NSUInteger)glyphIndexForPoint:(NSPoint)p inTextContainer:(NSTextContainer *)c fractionOfDistanceThroughGlyph:(nullable CGFloat *)fraction;
+- (NSRange)glyphRangeForCharacterRange:(NSRange)r actualCharacterRange:(nullable NSRange *)actual;
+- (NSRange)characterRangeForGlyphRange:(NSRange)r actualGlyphRange:(nullable NSRange *)actual;
 - (CGFloat)defaultLineHeightForFont:(NSFont *)f; - (CGFloat)defaultBaselineOffsetForFont:(NSFont *)f;
 - (NSRange)glyphRangeForTextContainer:(NSTextContainer *)c; - (NSRect)usedRectForTextContainer:(NSTextContainer *)c;
 - (void)ensureLayoutForTextContainer:(NSTextContainer *)c; @property(readonly) NSUInteger numberOfGlyphs;
 - (NSRect)boundingRectForGlyphRange:(NSRange)r inTextContainer:(NSTextContainer *)c;
+- (NSRect)lineFragmentRectForGlyphAtIndex:(NSUInteger)i effectiveRange:(nullable NSRange *)range;
+- (NSRect)lineFragmentUsedRectForGlyphAtIndex:(NSUInteger)i effectiveRange:(nullable NSRange *)range;
+- (NSPoint)locationForGlyphAtIndex:(NSUInteger)i;
+- (void)enumerateLineFragmentsForGlyphRange:(NSRange)range usingBlock:(void (^)(NSRect rect, NSRect usedRect, NSTextContainer *container, NSRange glyphRange, BOOL *stop))block;
 - (void)drawGlyphsForGlyphRange:(NSRange)r atPoint:(NSPoint)p; - (void)drawBackgroundForGlyphRange:(NSRange)r atPoint:(NSPoint)p;
 @end
 @interface NSController : NSObject <NSCoding> - (BOOL)commitEditing; - (void)discardEditing; @property(readonly, getter=isEditing) BOOL editing; @end
@@ -1781,6 +1805,10 @@ typedef NS_ENUM(NSInteger, NSPathStyle) {
 - (NSInteger)tagForSegment:(NSInteger)s; - (BOOL)selectSegmentWithTag:(NSInteger)t;
 - (void)setMenu:(NSMenu *)m forSegment:(NSInteger)s;
 @end
+@class NSToolbar;
+typedef NSString * NSToolbarItemIdentifier;
+APPKIT_EXTERN NSToolbarItemIdentifier const NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarSeparatorItemIdentifier;
+APPKIT_EXTERN NSNotificationName const NSToolbarWillAddItemNotification, NSToolbarDidRemoveItemNotification;
 @interface NSToolbarItem : NSObject <NSCopying>
 - (instancetype)initWithItemIdentifier:(NSString *)identifier;
 @property(readonly, copy) NSString *itemIdentifier;
@@ -1792,7 +1820,33 @@ typedef NS_ENUM(NSInteger, NSPathStyle) {
 @property NSInteger tag;
 @property(getter=isEnabled) BOOL enabled;
 @property(getter=isBordered) BOOL bordered;
+@property BOOL autovalidates;
+@property(readonly) BOOL allowsDuplicatesInToolbar;
+@property(nullable,readonly,assign) NSToolbar *toolbar;
 - (void)validate;
+@end
+@protocol NSToolbarDelegate <NSObject>
+@optional
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar;
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar;
+- (NSArray<NSToolbarItemIdentifier> *)toolbarSelectableItemIdentifiers:(NSToolbar *)toolbar;
+- (nullable NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)identifier willBeInsertedIntoToolbar:(BOOL)flag;
+- (void)toolbarWillAddItem:(NSNotification *)notification;
+- (void)toolbarDidRemoveItem:(NSNotification *)notification;
+@end
+@interface NSToolbar : NSObject
+- (instancetype)initWithIdentifier:(NSString *)identifier;
+@property(readonly,copy) NSString *identifier;
+@property(nullable,assign) id<NSToolbarDelegate> delegate;
+@property(getter=isVisible) BOOL visible;
+@property BOOL allowsUserCustomization, autosavesConfiguration, showsBaselineSeparator;
+@property NSInteger displayMode, sizeMode;
+@property(nullable,copy) NSToolbarItemIdentifier selectedItemIdentifier;
+@property(readonly,copy) NSArray<NSToolbarItem *> *items;
+@property(nullable,readonly,copy) NSArray<NSToolbarItem *> *visibleItems;
+- (void)insertItemWithItemIdentifier:(NSToolbarItemIdentifier)identifier atIndex:(NSInteger)index;
+- (void)removeItemAtIndex:(NSInteger)index;
+- (void)validateVisibleItems;
 @end
 typedef NS_ENUM(NSInteger, NSToolbarItemGroupSelectionMode) {
     NSToolbarItemGroupSelectionModeSelectOne=0,
@@ -1899,7 +1953,9 @@ typedef NS_ENUM(NSInteger, NSToolbarItemGroupControlRepresentation) {
 @property(nullable, retain) NSView *documentView;
 @property(retain) NSColor *backgroundColor;
 @property BOOL drawsBackground;
+- (void)viewFrameChanged:(NSNotification *)n;
 @end
+@class NSScroller;
 @interface NSScrollView : NSView
 @property(nullable, retain) NSView *documentView;
 @property(nullable, retain) NSClipView *contentView;
@@ -1908,15 +1964,16 @@ typedef NS_ENUM(NSInteger, NSToolbarItemGroupControlRepresentation) {
 @property(retain) NSColor *backgroundColor;
 @property(readonly) NSSize contentSize;
 @property CGFloat magnification;
+@property(nullable,retain) NSScroller *verticalScroller,*horizontalScroller;
+- (void)tile;
+- (void)reflectScrolledClipView:(NSClipView *)c;
 @end
-@class NSScroller;
 @interface NSClipView (MWScrolling)
 @property(readonly) NSRect documentRect, documentVisibleRect;
-- (NSRect)constrainBoundsRect:(NSRect)r; - (void)scrollToPoint:(NSPoint)p; - (void)viewFrameChanged:(NSNotification *)n;
+- (NSRect)constrainBoundsRect:(NSRect)r; - (void)scrollToPoint:(NSPoint)p;
 @end
 @interface NSScrollView (MWScrolling)
-- (void)reflectScrolledClipView:(NSClipView *)c; @property(readonly) NSRect documentVisibleRect; - (void)tile; - (void)flashScrollers;
-@property(retain) NSScroller *verticalScroller, *horizontalScroller;
+@property(readonly) NSRect documentVisibleRect; - (void)flashScrollers;
 @end
 @interface NSView (MWScrolling) @property(nullable, readonly, assign) NSScrollView *enclosingScrollView; - (NSRect)_mwVisible; @end
 @interface NSScrollView (MWSizes)
@@ -2060,7 +2117,7 @@ typedef NS_ENUM(NSInteger, NSBackgroundStyle) { NSBackgroundStyleNormal = 0, NSB
 @property(retain, nullable) NSArray *draggingImageComponents;
 @end
 @interface NSTableView : NSControl
-@property(assign) id dataSource; @property(assign) id delegate;
+@property(assign, nullable) id dataSource; @property(assign, nullable) id delegate;
 @property(nullable, retain) NSTableHeaderView *headerView; @property(nullable, retain) NSView *cornerView;
 @property CGFloat rowHeight; @property NSSize intercellSpacing;
 @property BOOL allowsMultipleSelection, allowsEmptySelection, allowsColumnSelection, allowsColumnReordering, allowsColumnResizing,
@@ -2163,6 +2220,7 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 @property(nullable, readonly) NSTextStorage *textStorage;
 @property(nullable, readonly) NSLayoutManager *layoutManager;
 @property(nullable, retain) NSTextContainer *textContainer;
+- (void)replaceTextContainer:(NSTextContainer *)c;
 @property(copy) NSDictionary<NSAttributedStringKey, id> *typingAttributes;
 @property(copy) NSArray<NSValue *> *selectedRanges;
 @property(retain) NSColor *insertionPointColor;

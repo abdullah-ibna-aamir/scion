@@ -451,17 +451,18 @@ static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat
 /* Draw an ordinary glyph-slot slice at the original line-relative positions.
  * The full-line path retains existing whole-string shaping when possible. */
 static void draw_run_slice(CGContextRef c, _MWCTRun *run, CGAffineTransform place,
-                           CFIndex from, CFIndex end, CGFloat trailing) {
+                           CFIndex from, CFIndex end, CGFloat trailing, unsigned parts) {
     if (from >= end) return;
     BOOL whole = from == 0 && end == run->n;
     CGFloat x = whole ? run->x : run->pos[from].x;
     CGFloat right = end < run->n ? run->pos[end].x : run->x + run->width;
     CGFloat width = whole ? run->width : mw_ct_run_slice_width(x, right);
     CGColorRef bg = any_color(run->attrs, (id)kCTBackgroundColorAttributeName, kBackgroundNS);
-    if (bg && width > 0) {
+    if ((parts&1) && bg && width > 0) {
         CGRect r = CGRectApplyAffineTransform(CGRectMake(x, -run->descent + run->baseline, width, run->ascent + run->descent), place);
         CGContextSaveGState(c); CGContextSetFillColorWithColor(c, bg); CGContextFillRect(c, r); CGContextRestoreGState(c);
     }
+    if(!(parts&2))return;
     CGPoint p = CGPointApplyAffineTransform(CGPointMake(x, run->baseline), place);
     if (mw_bfont_enabled() && (!whole || run->positioned || [run->attrs[NSKernAttributeName] doubleValue] != 0)) {
         /* Partial runs use existing glyph positions instead of reshaping a
@@ -521,7 +522,7 @@ static void draw_run_slice(CGContextRef c, _MWCTRun *run, CGAffineTransform plac
 static void draw_line_runs(CGContextRef c, _MWCTLine *l, CGAffineTransform place, CFRange only) {
     for (_MWCTRun *run in l->runs) {
         if (only.length && (run->range.location + run->n <= only.location || run->range.location >= only.location + only.length)) continue;
-        draw_run_slice(c, run, place, 0, run->n, run == [l->runs lastObject] ? l->trailing : 0);
+        draw_run_slice(c, run, place, 0, run->n, run == [l->runs lastObject] ? l->trailing : 0, 3);
     }
 }
 static CGAffineTransform text_place(CGContextRef c, CGFloat dx, CGFloat dy) {
@@ -801,7 +802,7 @@ CGRect CTRunGetImageBounds(CTRunRef r, CGContextRef c, CFRange q) {
 }
 void CTRunDraw(CTRunRef r, CGContextRef c, CFRange q) {
     if (!c || !run_sub_range(RUN(r), &q) || !q.length) return;
-    draw_run_slice(c, RUN(r), text_place(c, 0, 0), q.location, q.location+q.length, 0);
+    draw_run_slice(c, RUN(r), text_place(c, 0, 0), q.location, q.location+q.length, 0, 3);
 }
 
 /* ======================================================================= CTTypesetter */
@@ -988,6 +989,110 @@ NSArray *mw_text_rects(_MWTextLayout *t, NSRange r) {
         [out addObject:[NSValue valueWithRect:NSMakeRect(t->x[k] + a, t->base[k] - l->ascent, fmax(b - a, 4), l->ascent + l->descent)]];
     }
     return out;
+}
+/* TextKit uses the same UTF-16 glyph-slot model as CoreText above.
+ * Return an enclosing rect limited to selected slots, not the whole text.
+ * Include the actual bundled outline overhang and rendered decorations. */
+#include "textkit_model.h"
+NSRect mw_text_glyph_range_bounds(_MWTextLayout *t, NSRange r, CGFloat padding) {
+    MWTKRange q=mw_tk_clip((MWTKRange){r.location,r.length},t->length);
+    if(!q.length)return NSZeroRect;
+    MWTKBounds b={0};
+    for(NSUInteger k=0;k<t->lines.count;k++){
+        _MWCTLine *line=t->lines[k]; CGFloat left=padding+t->x[k],base=t->base[k];
+        for(_MWCTRun *run in line->runs){
+            CFIndex first=(CFIndex)MAX(q.location,(NSUInteger)run->range.location)-run->range.location;
+            CFIndex end=(CFIndex)MIN(q.location+q.length,(NSUInteger)(run->range.location+run->n))-run->range.location;
+            if(first>=end||first>=run->n||end<=0)continue;
+            if(run_pair_continuation(run,first))first--;
+            if(end<run->n && run_pair_continuation(run,end))end++;
+            CGFloat x=run->pos[first].x;
+            CGFloat right=end<run->n?run->pos[end].x:run->x+run->width;
+            CGFloat w=mw_ct_run_slice_width(x,right);
+            /* Enclose typographic span and background even for glyphs without ink. */
+            mw_tk_include(&b,left+x,base-run->baseline-run->ascent,w,run->ascent+run->descent);
+            if(mw_bfont_enabled()){
+                MWCTInkExtent ink={0};
+                add_run_ink(&ink,run,first,end,CGAffineTransformMake(1,0,0,-1,left,base),NO);
+                if(ink.hasInk)mw_tk_include(&b,ink.minX,ink.minY,ink.maxX-ink.minX,ink.maxY-ink.minY);
+            }
+            int styles[]={[run->attrs[NSUnderlineStyleAttributeName] intValue],[run->attrs[kStrikeNS] intValue]};
+            for(int i=0;i<2;i++){
+                int s=styles[i]&0xff;if(!s)continue;
+                CGFloat th=s==kCTUnderlineStyleThick?2:1,y=i?run->ascent*0.3:-fmax(1,run->descent*0.4);
+                CGFloat top=base-run->baseline-y-th/2;
+                mw_tk_include(&b,left+x,top,w,th+(s==kCTUnderlineStyleDouble?2:0));
+            }
+        }
+    }
+    return b.valid?NSMakeRect(b.minx,b.miny,b.maxx-b.minx,b.maxy-b.miny):NSZeroRect;
+}
+/* Read-only inverse geometry, not event handling. Use the same positioned
+ * line/run glyph advances as the renderer; return a fractional advance
+ * rather than CTLine's nearest insertion-character result. */
+NSUInteger mw_text_glyph_at(_MWTextLayout *t,NSPoint p,double *fraction){
+    if(fraction)*fraction=0;
+    if(!t->lines.count||!t->length||!isfinite(p.x)||!isfinite(p.y))return 0;
+    NSUInteger k=0;
+    while(k+1<t->lines.count&&p.y>t->base[k]+LINE(t->lines[k])->descent)k++;
+    _MWCTLine *l=LINE(t->lines[k]);MWTKHit hit={0};
+    for(_MWCTRun *run in l->runs)for(CFIndex n=0;n<run->n;n++){
+        if(run_pair_continuation(run,n))continue;
+        mw_tk_hit_span(&hit,(NSUInteger)run->idx[n],p.x,t->x[k]+run->pos[n].x,run->adv[n].width);
+    }
+    if(hit.valid){if(fraction)*fraction=hit.fraction;return hit.index;}
+    return MIN((NSUInteger)l->range.location,t->length-1);
+}
+/* Single rectangular-container TextKit queries use the existing
+ * positioned lines, including paragraph alignment and line padding. */
+BOOL mw_text_line_fragment(_MWTextLayout *t,NSUInteger idx,CGFloat width,CGFloat padding,
+                           NSRange *range,NSRect *fragment,NSRect *used,NSPoint *location){
+    if(range)*range=NSMakeRange(NSNotFound,0);
+    if(fragment)*fragment=NSZeroRect;if(used)*used=NSZeroRect;if(location)*location=NSZeroPoint;
+    if(idx>=t->length)return NO;
+    for(NSUInteger k=0;k<t->lines.count;k++){
+        _MWCTLine *l=LINE(t->lines[k]);
+        NSRange lr=NSMakeRange((NSUInteger)l->range.location,(NSUInteger)l->range.length);
+        if(!NSLocationInRange(idx,lr))continue;
+        if(range)*range=lr;
+        MWTKRect f=mw_tk_fragment(width,t->x[k],t->base[k],l->ascent,l->descent,l->leading,l->width,l->trailing,padding,0);
+        MWTKRect u=mw_tk_fragment(width,t->x[k],t->base[k],l->ascent,l->descent,l->leading,l->width,l->trailing,padding,1);
+        if(fragment)*fragment=NSMakeRect(f.x,f.y,f.w,f.h);if(used)*used=NSMakeRect(u.x,u.y,u.w,u.h);
+        if(location){
+            CGFloat x=CTLineGetOffsetForStringIndex((CTLineRef)l,(CFIndex)idx,NULL),dy=0;
+            for(_MWCTRun *run in l->runs)if(idx>=(NSUInteger)run->range.location && idx-(NSUInteger)run->range.location<(NSUInteger)run->n){
+                CFIndex j=(CFIndex)idx-run->range.location;
+                if(run_pair_continuation(run,j))j--;
+                x=run->pos[j].x;dy=run->pos[j].y;break;
+            }
+            *location=NSMakePoint(padding+t->x[k]+x,l->ascent-dy);
+        }
+        return YES;
+    }
+    return NO;
+}
+/* Separate foreground and background passes use the same range clipping,
+ * original glyph positions and line origins as the existing renderer. */
+void mw_text_layout_draw_range(_MWTextLayout *t,NSRange r,NSPoint at,BOOL background){
+    CGContextRef c=mw_cg();
+    MWTKRange wanted=mw_tk_clip((MWTKRange){r.location,r.length},t->length);
+    if(!c||!wanted.length)return;
+    BOOL flipped=[[NSGraphicsContext currentContext] isFlipped];
+    CGContextSaveGState(c);
+    for(NSUInteger k=0;k<t->lines.count;k++){
+        _MWCTLine *l=LINE(t->lines[k]);
+        CGAffineTransform place=flipped?CGAffineTransformMake(1,0,0,-1,at.x+t->x[k],at.y+t->base[k])
+                                          :CGAffineTransformMake(1,0,0,1,at.x+t->x[k],at.y-t->base[k]);
+        for(_MWCTRun *run in l->runs){
+            MWTKRange q=mw_tk_intersect(wanted,(MWTKRange){(NSUInteger)run->range.location,(NSUInteger)run->n},t->length);
+            if(!q.length)continue;
+            CFIndex first=(CFIndex)q.location-run->range.location,end=first+(CFIndex)q.length;
+            if(run_pair_continuation(run,first))first--;
+            if(end<run->n&&run_pair_continuation(run,end))end++;
+            draw_run_slice(c,run,place,first,end,run==[l->runs lastObject]?l->trailing:0,background?1:2);
+        }
+    }
+    CGContextRestoreGState(c);
 }
 NSSize mw_attr_size(NSAttributedString *s, CGFloat maxw) {
     _MWTextLayout *t = mw_text_layout(s, maxw);

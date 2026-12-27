@@ -68,6 +68,11 @@ NSRect mw_text_caret(_MWTextLayout *t, NSUInteger index, NSFont *emptyFont);
 NSUInteger mw_text_index(_MWTextLayout *t, NSPoint p);
 NSUInteger mw_text_vertical(_MWTextLayout *t, NSUInteger index, int dir, NSFont *f);
 NSArray<NSValue *> *mw_text_rects(_MWTextLayout *t, NSRange r);
+__attribute__((visibility("hidden"))) NSRect mw_text_glyph_range_bounds(_MWTextLayout *t, NSRange range, CGFloat padding);
+__attribute__((visibility("hidden"))) NSUInteger mw_text_glyph_at(_MWTextLayout *t, NSPoint point, double *fraction);
+__attribute__((visibility("hidden"))) BOOL mw_text_line_fragment(_MWTextLayout *t, NSUInteger idx, CGFloat width, CGFloat padding,
+    NSRange *range, NSRect *fragment, NSRect *used, NSPoint *location);
+__attribute__((visibility("hidden"))) void mw_text_layout_draw_range(_MWTextLayout *t, NSRange r, NSPoint at, BOOL background);
 /* text in a rect of the current context: wraps unless lb truncates or clips; vcenter centers the block vertically */
 void mw_draw_text_in(NSString *s, NSRect r, NSFont *f, NSColor *c, NSTextAlignment a, NSLineBreakMode lb, BOOL wrap, BOOL vcenter);
 NSImage *mw_catalog_image(NSString *name, NSBundle *bundle);   /* assets.m: an image of a bundle's Assets.car (nil: main) */

@@ -2,6 +2,7 @@
  * conventions), the Gregorian calendar, date components and date formatters (Unicode date patterns), for Foundation and
  * Swift's Foundation overlay. Written from Apple's public documentation. */
 #include "internal.h"
+#include "relativeformat.h"
 double floor(double);
 
 /* ======================================================================= time zones (fixed offsets) */
@@ -586,6 +587,58 @@ ACC(quarter, setQuarter, 10) ACC(weekOfMonth, setWeekOfMonth, 11) ACC(weekOfYear
 - (NSString *)editingStringForObjectValue:(id)o { return [self stringForObjectValue:o]; }
 - (BOOL)getObjectValue:(id *)obj forString:(NSString *)s errorDescription:(NSString **)e { if (obj) *obj = s; return YES; }
 @end
+/* Ordinary locale-aware human-readable list labels.  No app-specific
+ * behavior and no locale service dependency beyond the public NSLocale. */
+#include "listformat.h"
+@interface NSObject (MWListTextDescription)
+- (NSString *)descriptionWithLocale:(id)locale;
+- (NSString *)localizedDescription;
+@end
+@implementation NSListFormatter {
+    NSLocale *_locale;
+    NSFormatter *_itemFormatter;
+}
+- (void)dealloc { [_locale release]; [_itemFormatter release]; [super dealloc]; }
+- (NSLocale *)locale { return _locale ?: [NSLocale autoupdatingCurrentLocale]; }
+- (void)setLocale:(NSLocale *)locale {
+    NSLocale *v=[locale copy]; [_locale release]; _locale=v;
+}
+- (NSFormatter *)itemFormatter { return _itemFormatter; }
+- (void)setItemFormatter:(NSFormatter *)formatter {
+    NSFormatter *v=[formatter copy]; [_itemFormatter release]; _itemFormatter=v;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    NSListFormatter *f=[[[self class] allocWithZone:zone] init];
+    [f setLocale:_locale]; [f setItemFormatter:_itemFormatter];
+    return f;
+}
++ (NSString *)localizedStringByJoiningStrings:(NSArray *)strings {
+    NSListFormatter *f=[[[self alloc] init] autorelease];
+    return [f stringFromItems:strings];
+}
+- (NSString *)stringFromItems:(NSArray *)items {
+    if (![items isKindOfClass:[NSArray class]]) return nil;
+    NSLocale *locale=[self locale];
+    NSUInteger count=[items count];
+    MWListPattern pattern=mw_list_pattern([[locale localeIdentifier] UTF8String]);
+    NSMutableString *result=[NSMutableString string];
+    for (NSUInteger index=0; index<count; ++index) {
+        id item=[items objectAtIndex:index];
+        id label=[_itemFormatter stringForObjectValue:item];
+        if (![label isKindOfClass:[NSString class]] && [item respondsToSelector:@selector(descriptionWithLocale:)])
+            label=[item descriptionWithLocale:locale];
+        if (![label isKindOfClass:[NSString class]] && [item respondsToSelector:@selector(localizedDescription)])
+            label=[item localizedDescription];
+        if (![label isKindOfClass:[NSString class]]) label=[item description];
+        if (![label isKindOfClass:[NSString class]]) return nil;
+        if (index) [result appendString:[NSString stringWithUTF8String:mw_list_separator(pattern,count,index)]];
+        [result appendString:label];
+    }
+    return [[result copy] autorelease];
+}
+- (NSString *)stringForObjectValue:(id)obj { return [self stringFromItems:obj]; }
+@end
+
 // Use the same ordinary formatting and standalone label tables for writing
 // and reading. Existing width >= 4 handling uses the full names (narrow names
 // and the full CLDR repertoire are not implemented here).
@@ -876,4 +929,73 @@ static NSString *iso_pattern(NSISO8601DateFormatOptions o) {
     NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierISO8601];
     return format_date(iso_pattern(o), d, tz, cal, nil);
 }
+@end
+
+
+/* Common relative-time labels: English wide, shortened and basic spellout
+ * with numeric fallback. Other locale languages currently use English.
+ * Date pairs use the existing calendar component model for ordinary spans. */
+static NSString *mw_relative_spell(uint64_t n){
+    static NSString *const small[]={@"zero",@"one",@"two",@"three",@"four",@"five",@"six",@"seven",@"eight",@"nine",@"ten",@"eleven",@"twelve",@"thirteen",@"fourteen",@"fifteen",@"sixteen",@"seventeen",@"eighteen",@"nineteen"};
+    static NSString *const tens[]={@"",@"",@"twenty",@"thirty",@"forty",@"fifty",@"sixty",@"seventy",@"eighty",@"ninety"};
+    if(n<20)return small[n];
+    if(n<100)return n%10?[NSString stringWithFormat:@"%@-%@",tens[n/10],small[n%10]]:tens[n/10];
+    if(n<1000)return n%100?[NSString stringWithFormat:@"%@ hundred %@",small[n/100],mw_relative_spell(n%100)]:[NSString stringWithFormat:@"%@ hundred",small[n/100]];
+    if(n<1000000)return n%1000?[NSString stringWithFormat:@"%@ thousand %@",mw_relative_spell(n/1000),mw_relative_spell(n%1000)]:[NSString stringWithFormat:@"%@ thousand",mw_relative_spell(n/1000)];
+    return [NSString stringWithFormat:@"%llu",(unsigned long long)n];
+}
+@implementation NSRelativeDateTimeFormatter {
+    NSLocale *_locale; NSCalendar *_calendar;
+    NSRelativeDateTimeFormatterUnitsStyle _unitsStyle;
+    NSRelativeDateTimeFormatterDateTimeStyle _dateTimeStyle; NSFormattingContext _formattingContext;
+}
+@synthesize unitsStyle=_unitsStyle,dateTimeStyle=_dateTimeStyle,formattingContext=_formattingContext;
+- (void)dealloc {[_locale release];[_calendar release];[super dealloc];}
+- (NSLocale *)locale {return _locale?:[NSLocale currentLocale];}
+- (void)setLocale:(NSLocale *)l {NSLocale *v=[l copy];[_locale release];_locale=v;}
+- (NSCalendar *)calendar {if(!_calendar)_calendar=[[NSCalendar currentCalendar] copy];return _calendar;}
+- (void)setCalendar:(NSCalendar *)c {NSCalendar *v=[c copy];[_calendar release];_calendar=v;}
+- (id)copyWithZone:(NSZone *)z {
+    NSRelativeDateTimeFormatter *f=[[NSRelativeDateTimeFormatter allocWithZone:z]init];
+    f.locale=_locale;f.calendar=_calendar;f.unitsStyle=_unitsStyle;f.dateTimeStyle=_dateTimeStyle;f.formattingContext=_formattingContext;return f;
+}
+- (NSString *)_mwRelativeValue:(MWRelValue)v {
+    const char *named=_dateTimeStyle==NSRelativeDateTimeFormatterDateTimeStyleNamed?mw_relative_named(v):NULL;
+    NSString *text;
+    if(named)text=[NSString stringWithUTF8String:named];
+    else{
+        uint64_t mag=v.amount<0?0ull-(uint64_t)v.amount:(uint64_t)v.amount;
+        NSString *num=_unitsStyle==NSRelativeDateTimeFormatterUnitsStyleSpellOut?mw_relative_spell(mag):[NSString stringWithFormat:@"%llu",(unsigned long long)mag];
+        BOOL shortUnit=_unitsStyle==NSRelativeDateTimeFormatterUnitsStyleShort||_unitsStyle==NSRelativeDateTimeFormatterUnitsStyleAbbreviated;
+        const char *unit=mw_relative_unit(v,shortUnit);
+        text=v.amount<0?[NSString stringWithFormat:@"%@ %s ago",num,unit]:[NSString stringWithFormat:@"in %@ %s",num,unit];
+    }
+    if(_formattingContext==NSFormattingContextBeginningOfSentence&&[text length])
+        return [[[text substringToIndex:1]uppercaseString]stringByAppendingString:[text substringFromIndex:1]];
+    return text;
+}
+- (NSString *)localizedStringFromDateComponents:(NSDateComponents *)c {
+    if(!c)return nil;
+    NSInteger week=c.weekOfYear;
+    if(week==NSDateComponentUndefined)week=c.weekOfMonth;
+    int64_t vals[]={c.year,c.month,week,c.day,c.hour,c.minute,c.second};
+    MWRelValue v;mw_relative_select(vals,&v);return [self _mwRelativeValue:v];
+}
+- (NSString *)localizedStringFromTimeInterval:(NSTimeInterval)t {
+    MWRelValue v;if(!mw_relative_elapsed(t,&v))return nil;
+    return [self _mwRelativeValue:v];
+}
+- (NSString *)localizedStringForDate:(NSDate *)date relativeToDate:(NSDate *)referenceDate {
+    if(!date||!referenceDate)return nil;
+    NSTimeInterval diff=[date timeIntervalSinceDate:referenceDate];
+    if(!__builtin_isfinite(diff)||__builtin_fabs(diff)>=9.0e18)return nil;
+    /* Short countdowns use exact elapsed units. For longer, ordinary
+     * calendar ranges use the explicit calendar's component model. */
+    if(__builtin_fabs(diff)<86400||__builtin_fabs(diff)>3.2e11)return [self localizedStringFromTimeInterval:diff];
+    NSCalendarUnit units=NSCalendarUnitYear|NSCalendarUnitMonth|NSCalendarUnitWeekOfYear|NSCalendarUnitDay|NSCalendarUnitHour|NSCalendarUnitMinute|NSCalendarUnitSecond;
+    NSDateComponents *c=[[self calendar]components:units fromDate:referenceDate toDate:date options:0];
+    if(!c)return [self localizedStringFromTimeInterval:diff];
+    return [self localizedStringFromDateComponents:c];
+}
+- (NSString *)stringForObjectValue:(id)o {return [o isKindOfClass:[NSDate class]]?[self localizedStringForDate:o relativeToDate:[NSDate date]]:nil;}
 @end

@@ -97,6 +97,15 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 - (void)setHidden:(BOOL)h { if (h == _hidden) return; _hidden = h; [self _changed]; }
 - (void)setSubmenu:(NSMenu *)m {
     if (m == _submenu) return;
+    if(m) {
+        if(m.supermenu || [m _mwParentItem]) {
+            [NSException raise:NSInvalidArgumentException format:@"Submenu already belongs to a menu item"];return;
+        }
+        for(NSMenu *ancestor=_owner;ancestor;ancestor=ancestor.supermenu)
+            if(ancestor==m) {
+                [NSException raise:NSInvalidArgumentException format:@"Submenu would create a cycle"];return;
+            }
+    }
     [m retain];
     [_submenu _mwSetSuper:nil];
     [_submenu _mwSetParentItem:nil];
@@ -121,7 +130,7 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 @end
 
 /* ======================================================================= NSMenu */
-@interface NSMenu () { NSMutableArray *_items; NSMenu *_sup; NSMenuItem *_parentItem; } @end
+@interface NSMenu () { NSMutableArray *_items; NSMenu *_sup; NSMenuItem *_parentItem; BOOL _mwUpdatingMenu; } @end
 @implementation NSMenu
 /* NSAppearanceCustomization: kept, and followed by nothing (menus are drawn by the host) */
 - (NSAppearance *)appearance { return objc_getAssociatedObject(self, "mw_appearance"); }
@@ -182,11 +191,18 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 - (NSMenuItem *)highlightedItem { return nil; }
 - (void)insertItem:(NSMenuItem *)i atIndex:(NSInteger)n {
     if (!i) return;
-    if (i->_owner) [i->_owner removeItem:i];
-    [_items insertObject:i atIndex:(NSUInteger)(n < 0 ? 0 : n > (NSInteger)[_items count] ? (NSInteger)[_items count] : n)];
-    i->_owner = self;
-    [i.submenu _mwSetSuper:self];
-    [self _mwChanged];
+    if(i.submenu)for(NSMenu *ancestor=self;ancestor;ancestor=ancestor.supermenu)
+        if(ancestor==i.submenu) {
+            [NSException raise:NSInvalidArgumentException format:@"Menu item would create a submenu cycle"];return;
+        }
+    [i retain];
+    @try {
+        if (i->_owner) [i->_owner removeItem:i];
+        [_items insertObject:i atIndex:(NSUInteger)(n < 0 ? 0 : n > (NSInteger)[_items count] ? (NSInteger)[_items count] : n)];
+        i->_owner = self;
+        [i.submenu _mwSetSuper:self];
+        [self _mwChanged];
+    } @finally { [i release]; }
 }
 - (void)addItem:(NSMenuItem *)i { [self insertItem:i atIndex:(NSInteger)[_items count]]; }
 - (NSMenuItem *)insertItemWithTitle:(NSString *)t action:(SEL)a keyEquivalent:(NSString *)k atIndex:(NSInteger)n {
@@ -248,13 +264,31 @@ static BOOL item_valid(NSMenuItem *i, NSMenu *m) {
     if ([t respondsToSelector:@selector(validateUserInterfaceItem:)]) return [t validateUserInterfaceItem:i];
     return YES;
 }
+/* Ordinary detached update with explicit target does not require a window
+ * or an application responder chain. Existing input validation is untouched. */
+static BOOL model_item_valid(NSMenuItem *i, NSMenu *m) {
+    if(!m.autoenablesItems || NSApp || !i.action || !i.target ||
+        objc_getAssociatedObject(m, "mw_popup")) return item_valid(i,m);
+    id target=i.target;
+    if(![target respondsToSelector:i.action])return NO;
+    if([target respondsToSelector:@selector(validateMenuItem:)])return [target validateMenuItem:i];
+    if([target respondsToSelector:@selector(validateUserInterfaceItem:)])return [target validateUserInterfaceItem:i];
+    return YES;
+}
 - (void)update {
-    if ([(id)_delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [_delegate menuNeedsUpdate:self];
-    for (NSMenuItem *i in [[_items copy] autorelease]) {
-        BOOL v = item_valid(i, self);
-        if (_autoenablesItems && v != i.enabled) i.enabled = v; /* AppKit stores the result */
-        [i.submenu update];
-    }
+    if(_mwUpdatingMenu)return;
+    [self retain];_mwUpdatingMenu=YES;
+    @try {
+        if ([(id)_delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [_delegate menuNeedsUpdate:self];
+        for (NSMenuItem *i in [[_items copy] autorelease]) {
+            if(i.menu!=self)continue;
+            BOOL v=model_item_valid(i,self);
+            /* Validation/delegate code can remove or move its own item. */
+            if(i.menu!=self)continue;
+            if (_autoenablesItems && v != i.enabled) i.enabled = v;
+            [i.submenu update];
+        }
+    } @finally { _mwUpdatingMenu=NO; [self release]; }
 }
 - (void)performActionForItemAtIndex:(NSInteger)n {
     NSMenuItem *i = [self itemAtIndex:n];

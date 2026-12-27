@@ -197,6 +197,8 @@ CGColorRenderingIntent CGImageGetRenderingIntent(CGImageRef i);
 CGImageRef CGImageCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t bpr, CGColorSpaceRef space, CGBitmapInfo info,
                          CGDataProviderRef provider, const CGFloat *decode, bool interpolate, CGColorRenderingIntent intent);
 CGImageRef CGImageCreateWithImageInRect(CGImageRef i, CGRect r);
+CGImageRef CGImageCreateWithMask(CGImageRef i, CGImageRef mask);
+CGImageRef CGImageCreateWithMaskingColors(CGImageRef i, const CGFloat *components);
 CGImageRef CGImageCreateCopy(CGImageRef i);
 CGImageRef CGImageCreateCopyWithColorSpace(CGImageRef i, CGColorSpaceRef space);
 CGImageRef CGImageRetain(CGImageRef i); void CGImageRelease(CGImageRef i);

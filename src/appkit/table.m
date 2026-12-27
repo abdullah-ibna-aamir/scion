@@ -6,19 +6,25 @@
 #include "table_row_geometry.h"
 #include "table_selection_index.h"
 #include "table_column_width.h"
+#include "clip_viewport_model.h"
+#include "scroll_indicator_model.h"
 #include <float.h>
 @interface NSView (MWNibDecode) - (void)_mwDecodeNib:(NSCoder *)c; @end
 
 /* ======================================================================= scrolling */
 @implementation NSClipView (MWScrolling)
-- (NSRect)documentRect { NSView *d = self.documentView; return d ? NSUnionRect(d.frame, self.bounds) : self.bounds; }
+- (NSRect)documentRect {
+    NSView *doc=self.documentView;if(!doc)return self.bounds;
+    NSRect d=doc.frame,b=self.bounds;
+    MWClipAxis x=mw_clip_document_axis(d.origin.x,d.size.width,b.size.width),
+               y=mw_clip_document_axis(d.origin.y,d.size.height,b.size.height);
+    return NSMakeRect(x.min,y.min,x.length,y.length);
+}
 - (NSRect)documentVisibleRect { NSView *d = self.documentView; return d ? [d convertRect:self.bounds fromView:self] : NSZeroRect; }
 - (NSRect)constrainBoundsRect:(NSRect)r {
     NSRect d = self.documentView ? self.documentView.frame : NSZeroRect;
-    r.origin.x = fmax(d.origin.x, fmin(r.origin.x, NSMaxX(d) - r.size.width));
-    r.origin.y = fmax(d.origin.y, fmin(r.origin.y, NSMaxY(d) - r.size.height));
-    if (d.size.width <= r.size.width) r.origin.x = d.origin.x;
-    if (d.size.height <= r.size.height) r.origin.y = d.origin.y;
+    r.origin.x=mw_clip_constrain_axis(d.origin.x,d.size.width,r.size.width,r.origin.x);
+    r.origin.y=mw_clip_constrain_axis(d.origin.y,d.size.height,r.size.height,r.origin.y);
     return r;
 }
 - (void)scrollToPoint:(NSPoint)p {
@@ -26,7 +32,6 @@
     if (NSEqualPoints(r.origin, self.bounds.origin)) return;
     [self setBoundsOrigin:r.origin];
     self.needsDisplay = YES;
-    [[NSNotificationCenter defaultCenter] postNotificationName:NSViewBoundsDidChangeNotification object:self];
     NSScrollView *s = (NSScrollView *)self.superview;
     if ([s isKindOfClass:[NSScrollView class]]) [s reflectScrolledClipView:self];
 }
@@ -37,20 +42,12 @@
     if (d.size.height <= b.size.height && d.size.width <= b.size.width) { [super scrollWheel:e]; return; }
     [self scrollToPoint:NSMakePoint(b.origin.x - dx, b.origin.y - dy)];
 }
-- (void)viewFrameChanged:(NSNotification *)n { [self scrollToPoint:self.bounds.origin]; }
 @end
 @implementation NSScrollView (MWScrolling)
 - (NSScrollerStyle)scrollerStyle { return NSScrollerStyleLegacy; } - (void)setScrollerStyle:(NSScrollerStyle)s {}   /* ours are always legacy */
-- (void)reflectScrolledClipView:(NSClipView *)c {
-    for (NSView *v in self.subviews) /* the table header follows the horizontal scroll */
-        if (v != c && [v isKindOfClass:[NSClipView class]]) { NSRect b = v.bounds; b.origin.x = c.bounds.origin.x; [v setBoundsOrigin:b.origin]; v.needsDisplay = YES; }
-}
 - (NSRect)documentVisibleRect { return [self.contentView documentVisibleRect]; }
 - (void)scrollWheel:(NSEvent *)e { [self.contentView scrollWheel:e]; }
-- (void)tile {}
 - (void)flashScrollers {}
-- (NSScroller *)verticalScroller { return nil; } - (void)setVerticalScroller:(NSScroller *)s {}
-- (NSScroller *)horizontalScroller { return nil; } - (void)setHorizontalScroller:(NSScroller *)s {}
 @end
 @implementation NSView (MWScrolling)
 - (NSScrollView *)enclosingScrollView { for (NSView *v = self.superview; v; v = v.superview) if ([v isKindOfClass:[NSScrollView class]]) return (NSScrollView *)v; return nil; }
@@ -96,7 +93,7 @@ static CGFloat mw_reveal_origin(CGFloat origin, CGFloat extent, CGFloat targetMi
     NSRect b = self.bounds; BOOL v = b.size.height >= b.size.width;
     if (p == NSScrollerKnobSlot || p == NSScrollerNoPart) return b;
     if (p != NSScrollerKnob) return NSZeroRect;
-    CGFloat len = v ? b.size.height : b.size.width, k = fmax(16, len * fmin(1, fmax(0, _knobProportion))), pos = (len - k) * fmax(0, fmin(1, self.doubleValue));
+    CGFloat len = v ? b.size.height : b.size.width, k = mw_scroll_knob_length(len,_knobProportion), pos = (len - k) * fmax(0, fmin(1, self.doubleValue));
     return v ? NSMakeRect(b.origin.x + 2, b.origin.y + pos, b.size.width - 4, k) : NSMakeRect(b.origin.x + pos, b.origin.y + 2, k, b.size.height - 4);
 }
 - (BOOL)isFlipped { return YES; }
@@ -326,11 +323,13 @@ static NSInteger mw_last_table_selection(NSIndexSet *before, NSIndexSet *after, 
 }
 @interface NSTableView (MWSelectionChange)
 - (void)_mwSelectionChanged;
+- (BOOL)_mwReplaceRows:(NSInteger)count mapSelection:(NSInteger (^)(NSInteger))map;
 @end
 @implementation NSTableView {
     NSMutableArray *_cols; NSMutableIndexSet *_sel, *_selectedCols;
     NSInteger _rows, _clickedRow, _clickedCol, _anchor, _lastSelectedRow, _lastSelectedColumn;
     BOOL _rowsValid, _columnSelectionMode;
+    NSUInteger _rowUpdateDepth;
     NSMutableArray *_rowViews;                 /* view-based: one NSTableRowView per row (index = row) */
     NSMutableDictionary *_reuse, *_nibs;       /* identifier -> unused views / registered nib */
     BOOL _viewsDirty, _laying;
@@ -489,6 +488,7 @@ static NSInteger mw_last_table_selection(NSIndexSet *before, NSIndexSet *after, 
 }
 /* size to the rows and columns (at least the clip view) */
 - (void)tile {
+    if (_rowUpdateDepth) return; /* Data source may already have the final grouped state. */
     CGFloat w = 0, h = 0, sp = _intercellSpacing.height;
     for (NSTableColumn *c in _cols) if (!c.isHidden) w += c.width + _intercellSpacing.width;
     NSInteger n = [self numberOfRows];
@@ -521,10 +521,80 @@ static NSInteger mw_last_table_selection(NSIndexSet *before, NSIndexSet *after, 
 - (void)reloadDataForRowIndexes:(NSIndexSet *)r columnIndexes:(NSIndexSet *)c { if ([self _mwViewBased]) { _viewsDirty = YES; [self _mwLayoutViews]; } self.needsDisplay = YES; }
 - (void)noteNumberOfRowsChanged { [self reloadData]; }
 - (void)noteHeightOfRowsWithIndexesChanged:(NSIndexSet *)r { [self tile]; }
-- (void)beginUpdates {} - (void)endUpdates { [self reloadData]; }
-- (void)insertRowsAtIndexes:(NSIndexSet *)i withAnimation:(NSTableViewAnimationOptions)a { [self reloadData]; }
-- (void)removeRowsAtIndexes:(NSIndexSet *)i withAnimation:(NSTableViewAnimationOptions)a { [self reloadData]; }
-- (void)moveRowAtIndex:(NSInteger)a toIndex:(NSInteger)b { [self reloadData]; }
+/* Selected row identities, not physical row numbers, survive explicit
+ * mutations. Increment row counts even in a grouped update; only tile
+ * once the data source and all partial mutations agree. */
+- (BOOL)_mwReplaceRows:(NSInteger)count mapSelection:(NSInteger (^)(NSInteger))map {
+    NSMutableIndexSet *mapped=[NSMutableIndexSet indexSet];
+    [_sel enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
+        NSInteger j=map((NSInteger)i);
+        if(j>=0 && j<count)[mapped addIndex:(NSUInteger)j];
+    }];
+    BOOL lost=mapped.count<_sel.count;
+    NSInteger last=map(_lastSelectedRow), anchor=map(_anchor);
+    [_sel removeAllIndexes]; [_sel addIndexes:mapped];
+    if(last<0 || ![_sel containsIndex:(NSUInteger)last])
+        last=mw_nearest_selected_index(_sel,last);
+    if(anchor<0 || ![_sel containsIndex:(NSUInteger)anchor]) anchor=last;
+    _lastSelectedRow=last; _anchor=anchor;
+    _rows=MAX(0,count); _rowsValid=YES; _viewsDirty=YES;
+    [self tile];
+    return lost;
+}
+- (void)beginUpdates {
+    if(!_rowUpdateDepth)(void)self.numberOfRows;
+    _rowUpdateDepth++;
+}
+- (void)endUpdates {
+    if(!_rowUpdateDepth)return;
+    if(--_rowUpdateDepth==0) {
+        NSInteger n=MAX(0,[self _mwCountRows]);
+        if(n!=_rows)[self reloadData]; else [self tile];
+    }
+}
+- (void)insertRowsAtIndexes:(NSIndexSet *)indexes withAnimation:(NSTableViewAnimationOptions)a {
+    NSUInteger n=indexes.count;if(!n)return;
+    NSInteger old=MAX(0,self.numberOfRows);
+    if(n>(NSUInteger)NSIntegerMax-(NSUInteger)old ||
+       indexes.lastIndex>=(NSUInteger)old+n) {
+        [NSException raise:NSRangeException format:@"Invalid table row insertion"];return;
+    }
+    NSIndexSet *snapshot=[[indexes copy] autorelease];
+    [self _mwReplaceRows:old+(NSInteger)n mapSelection:^NSInteger(NSInteger i) {
+        if(i<0)return -1;
+        for(NSUInteger j=snapshot.firstIndex;j!=NSNotFound && j<=(NSUInteger)i;j=[snapshot indexGreaterThanIndex:j])
+            i=mw_table_index_after_insert(i,(NSInteger)j);
+        return i;
+    }];
+}
+- (void)removeRowsAtIndexes:(NSIndexSet *)indexes withAnimation:(NSTableViewAnimationOptions)a {
+    NSUInteger n=indexes.count;if(!n)return;
+    NSInteger old=MAX(0,self.numberOfRows);
+    if(n>(NSUInteger)old || indexes.lastIndex>=(NSUInteger)old) {
+        [NSException raise:NSRangeException format:@"Invalid table row removal"];return;
+    }
+    NSIndexSet *snapshot=[[indexes copy] autorelease];
+    [self retain];
+    @try {
+        BOOL lost=[self _mwReplaceRows:old-(NSInteger)n mapSelection:^NSInteger(NSInteger i) {
+            if(i<0)return -1;
+            return mw_table_index_after_remove_count(i,
+                (NSInteger)[snapshot countOfIndexesInRange:NSMakeRange(0,(NSUInteger)i)],
+                [snapshot containsIndex:(NSUInteger)i]);
+        }];
+        if(lost)[self _mwSelectionChanged];
+    } @finally { [self release]; }
+}
+- (void)moveRowAtIndex:(NSInteger)from toIndex:(NSInteger)to {
+    NSInteger n=self.numberOfRows;
+    if(from<0||to<0||from>=n||to>=n) {
+        [NSException raise:NSRangeException format:@"Invalid table row move"];return;
+    }
+    if(from==to)return;
+    [self _mwReplaceRows:n mapSelection:^NSInteger(NSInteger i) {
+        return mw_table_index_after_move(i,from,to);
+    }];
+}
 /* Programmatic selection is not restricted by the user-interaction
  * allowsMultipleSelection/allowsColumnSelection/empty-selection settings. */
 - (NSIndexSet *)selectedRowIndexes { return [[_sel copy] autorelease]; }
@@ -943,6 +1013,30 @@ static id key_of(id item) { return item ? [NSValue valueWithPointer:item] : [NSN
     }
 }
 - (void)_mwRebuild { [self _mwInit]; [_items removeAllObjects]; [_levels removeAllObjects]; [_parents removeAllObjects]; [self _mwFlatten:nil level:0]; }
+/* Flattening a changed tree can shift rows even where the selected objects
+ * are unchanged. Keep the old objects alive while constructing the new
+ * visible list. Only still-visible identities are remapped; a collapsed
+ * descendant loses selection instead of selecting a different row. */
+- (void)reloadData {
+    [self _mwInit];
+    NSArray *before=[_items copy]; [self retain];
+    @try {
+        [self _mwRebuild];
+        BOOL lost=[self _mwReplaceRows:(NSInteger)_items.count mapSelection:^NSInteger(NSInteger row) {
+            if(row<0||(NSUInteger)row>=before.count)return -1;
+            NSUInteger i=[self->_items indexOfObjectIdenticalTo:before[(NSUInteger)row]];
+            return i==NSNotFound?-1:(NSInteger)i;
+        }];
+        if(lost)[self _mwSelectionChanged];
+    } @finally { [before release]; [self release]; }
+}
+- (void)_mwSelectionChanged {
+    [self retain];
+    @try {
+        [super _mwSelectionChanged];
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSOutlineViewSelectionDidChangeNotification object:self];
+    } @finally { [self release]; }
+}
 - (NSInteger)_mwCountRows { [self _mwRebuild]; return (NSInteger)[_items count]; }
 - (id)itemAtRow:(NSInteger)r { [self numberOfRows]; return r >= 0 && r < (NSInteger)[_items count] ? _items[(NSUInteger)r] : nil; }
 - (NSInteger)rowForItem:(id)item { [self numberOfRows]; NSUInteger i = [_items indexOfObjectIdenticalTo:item]; return i == NSNotFound ? -1 : (NSInteger)i; }

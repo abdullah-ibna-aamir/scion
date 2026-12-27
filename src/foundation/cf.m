@@ -446,9 +446,14 @@ CFTypeRef CFAttributedStringGetAttribute(CFAttributedStringRef s, CFIndex i, CFS
     return v;
 }
 CFDictionaryRef CFAttributedStringGetAttributesAndLongestEffectiveRange(CFAttributedStringRef s, CFIndex i, CFRange in, CFRange *eff) {
-    NSRange r; NSDictionary *d = [AS(s) attributesAtIndex:(NSUInteger)i longestEffectiveRange:&r inRange:ns_range(in)];
-    out_range(eff, r);
+    NSRange r; NSDictionary *d = [AS(s) attributesAtIndex:(NSUInteger)i longestEffectiveRange:eff?&r:NULL inRange:ns_range(in)];
+    if (eff) out_range(eff, r);
     return (CFDictionaryRef)d;
+}
+CFTypeRef CFAttributedStringGetAttributeAndLongestEffectiveRange(CFAttributedStringRef s, CFIndex i, CFStringRef name, CFRange in, CFRange *eff) {
+    NSRange r; id v=[AS(s) attribute:(NSString *)name atIndex:(NSUInteger)i longestEffectiveRange:eff?&r:NULL inRange:ns_range(in)];
+    if (eff) out_range(eff,r);
+    return (CFTypeRef)v;
 }
 void CFAttributedStringReplaceString(CFMutableAttributedStringRef s, CFRange r, CFStringRef str) { [MAS(s) replaceCharactersInRange:ns_range(r) withString:(NSString *)str]; }
 CFMutableStringRef CFAttributedStringGetMutableString(CFMutableAttributedStringRef s) { return (CFMutableStringRef)[MAS(s) mutableString]; }

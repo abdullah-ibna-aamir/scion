@@ -213,6 +213,7 @@ CFStringRef CFAttributedStringGetString(CFAttributedStringRef s);
 CFDictionaryRef CFAttributedStringGetAttributes(CFAttributedStringRef s, CFIndex loc, CFRange *_Nullable effectiveRange);
 CFTypeRef _Nullable CFAttributedStringGetAttribute(CFAttributedStringRef s, CFIndex loc, CFStringRef name, CFRange *_Nullable effectiveRange);
 CFDictionaryRef CFAttributedStringGetAttributesAndLongestEffectiveRange(CFAttributedStringRef s, CFIndex loc, CFRange inRange, CFRange *_Nullable longestEffectiveRange);
+CFTypeRef _Nullable CFAttributedStringGetAttributeAndLongestEffectiveRange(CFAttributedStringRef s, CFIndex loc, CFStringRef name, CFRange inRange, CFRange *_Nullable longestEffectiveRange);
 void CFAttributedStringReplaceString(CFMutableAttributedStringRef s, CFRange r, CFStringRef replacement);
 CFMutableStringRef CFAttributedStringGetMutableString(CFMutableAttributedStringRef s);
 void CFAttributedStringSetAttributes(CFMutableAttributedStringRef s, CFRange r, CFDictionaryRef _Nullable replacement, Boolean clearOtherAttributes);

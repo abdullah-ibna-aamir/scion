@@ -2101,25 +2101,167 @@ SET_VAL(CornerRadius, _cornerRadius, CGFloat)
 /* no blur behind windows: a translucent material */
 - (void)drawRect:(NSRect)r { mw_fill_round(self.bounds, self.layer ? self.layer.cornerRadius : 0, [NSColor colorWithWhite:mw_dark() ? 0.14 : 0.95 alpha:0.94]); }
 @end
-@implementation NSClipView
-- (void)dealloc { [_documentView release]; [_backgroundColor release]; [super dealloc]; }
+@implementation NSClipView { BOOL _mwChangingDocument; }
+- (instancetype)initWithFrame:(NSRect)r {
+    if((self=[super initWithFrame:r]))self.postsBoundsChangedNotifications=YES;
+    return self;
+}
+- (void)_mwStopObservingDocument {
+    if(!_documentView)return;
+    NSNotificationCenter *nc=[NSNotificationCenter defaultCenter];
+    [nc removeObserver:self name:NSViewFrameDidChangeNotification object:_documentView];
+    [nc removeObserver:self name:NSViewBoundsDidChangeNotification object:_documentView];
+}
+- (void)dealloc { [self _mwStopObservingDocument]; [_documentView release]; [_backgroundColor release]; [super dealloc]; }
 - (BOOL)isFlipped { return YES; }
-- (void)setDocumentView:(NSView *)v { [_documentView removeFromSuperview]; [v retain]; [_documentView release]; _documentView = v; if (v) [self addSubview:v]; }
+- (void)_mwReflectDocumentGeometry {
+    self.needsDisplay=YES;
+    NSView *parent=self.superview;
+    if([parent isKindOfClass:[NSScrollView class]])[(NSScrollView *)parent reflectScrolledClipView:self];
+}
+- (void)_mwRefreshDocumentGeometry {
+    NSPoint old=self.bounds.origin;
+    [self scrollToPoint:old];
+    /* scrollToPoint reflects a moving viewport itself, but a size change
+       also affects indicators when the origin remains stationary. */
+    if(NSEqualPoints(old,self.bounds.origin))[self _mwReflectDocumentGeometry];
+}
+- (void)setDocumentView:(NSView *)v {
+    if(v==_documentView)return;
+    [self retain];[v retain];_mwChangingDocument=YES;
+    @try {
+        [self _mwStopObservingDocument];
+        [_documentView removeFromSuperview];
+        [_documentView release];_documentView=v;
+        if(v) {
+            [self addSubview:v];
+            v.postsFrameChangedNotifications=YES;
+            v.postsBoundsChangedNotifications=YES;
+            NSNotificationCenter *nc=[NSNotificationCenter defaultCenter];
+            [nc addObserver:self selector:@selector(viewFrameChanged:) name:NSViewFrameDidChangeNotification object:v];
+            [nc addObserver:self selector:@selector(viewFrameChanged:) name:NSViewBoundsDidChangeNotification object:v];
+        }
+        NSPoint origin=v?v.frame.origin:NSZeroPoint;
+        if(!NSEqualPoints(self.bounds.origin,origin))[self setBoundsOrigin:origin];
+        [self _mwReflectDocumentGeometry];
+    } @finally { _mwChangingDocument=NO;[self release]; }
+}
+- (void)viewFrameChanged:(NSNotification *)note {
+    if(_mwChangingDocument || !_documentView || (note && note.object!=_documentView))return;
+    [self retain];_mwChangingDocument=YES;
+    @try { [self _mwRefreshDocumentGeometry]; }
+    @finally { _mwChangingDocument=NO;[self release]; }
+}
+- (void)setFrameSize:(NSSize)s {
+    BOOL changed=!NSEqualSizes(self.frame.size,s);
+    if(_mwChangingDocument || !changed){[super setFrameSize:s];return;}
+    [self retain];_mwChangingDocument=YES;
+    @try {
+        [super setFrameSize:s];
+        [self _mwRefreshDocumentGeometry];
+    } @finally { _mwChangingDocument=NO;[self release]; }
+}
 @end
-@implementation NSScrollView
+#include "scroll_indicator_model.h"
+@implementation NSScrollView { NSScroller *_verticalScroller,*_horizontalScroller;BOOL _mwTiling; }
 - (instancetype)initWithFrame:(NSRect)r {
     if ((self = [super initWithFrame:r])) {
         NSClipView *c = [[NSClipView alloc] initWithFrame:NSMakeRect(0, 0, r.size.width, r.size.height)];
-        c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         self.contentView = c; [c release];
     }
     return self;
 }
-- (void)dealloc { [_contentView release]; [_backgroundColor release]; [super dealloc]; }
-- (void)setContentView:(NSClipView *)c { [_contentView removeFromSuperview]; [c retain]; [_contentView release]; _contentView = c; if (c) [self addSubview:c]; }
+- (void)dealloc { [_contentView release]; [_verticalScroller release]; [_horizontalScroller release]; [_backgroundColor release]; [super dealloc]; }
+- (void)setContentView:(NSClipView *)c {
+    if(c==_contentView)return;
+    [c retain];[_contentView removeFromSuperview];[_contentView release];_contentView=c;
+    if(c)[self addSubview:c];
+    [self tile];
+}
 - (NSView *)documentView { return _contentView.documentView; }
 - (void)setDocumentView:(NSView *)v { _contentView.documentView = v; }
 - (NSSize)contentSize { return _contentView.frame.size; }
+- (NSScroller *)verticalScroller{return _verticalScroller;}
+- (NSScroller *)horizontalScroller{return _horizontalScroller;}
+- (void)setVerticalScroller:(NSScroller *)scroller {
+    if(scroller==_verticalScroller)return;
+    [scroller retain];[_verticalScroller removeFromSuperview];[_verticalScroller release];_verticalScroller=scroller;
+    if(scroller&&_hasVerticalScroller)[self addSubview:scroller];
+    [self tile];
+}
+- (void)setHorizontalScroller:(NSScroller *)scroller {
+    if(scroller==_horizontalScroller)return;
+    [scroller retain];[_horizontalScroller removeFromSuperview];[_horizontalScroller release];_horizontalScroller=scroller;
+    if(scroller&&_hasHorizontalScroller)[self addSubview:scroller];
+    [self tile];
+}
+- (void)setHasVerticalScroller:(BOOL)flag {
+    if(_hasVerticalScroller==flag)return;
+    _hasVerticalScroller=flag;
+    if(flag) {
+        if(!_verticalScroller)_verticalScroller=[[NSScroller alloc]initWithFrame:NSZeroRect];
+        if(_verticalScroller.superview!=self)[self addSubview:_verticalScroller];
+    } else [_verticalScroller removeFromSuperview];
+    [self tile];
+}
+- (void)setHasHorizontalScroller:(BOOL)flag {
+    if(_hasHorizontalScroller==flag)return;
+    _hasHorizontalScroller=flag;
+    if(flag) {
+        if(!_horizontalScroller)_horizontalScroller=[[NSScroller alloc]initWithFrame:NSZeroRect];
+        if(_horizontalScroller.superview!=self)[self addSubview:_horizontalScroller];
+    } else [_horizontalScroller removeFromSuperview];
+    [self tile];
+}
+- (void)setAutohidesScrollers:(BOOL)flag {if(_autohidesScrollers==flag)return;_autohidesScrollers=flag;[self tile];}
+- (void)setBorderType:(NSBorderType)border {if(_borderType==border)return;_borderType=border;[self tile];}
+- (MWScrollTile)_mwScrollTile {
+    NSRect b=self.bounds; NSSize doc=_contentView.documentView.frame.size;
+    return mw_scroll_tile(b.size.width,b.size.height,_borderType==NSNoBorder?0:1,[NSScroller scrollerWidth],doc.width,doc.height,
+        _hasVerticalScroller&&_verticalScroller!=nil,_hasHorizontalScroller&&_horizontalScroller!=nil,_autohidesScrollers);
+}
+- (void)tile {
+    if(_mwTiling||!_contentView)return;
+    [self retain];_mwTiling=YES;
+    @try {
+        NSRect b=self.bounds;CGFloat e=_borderType==NSNoBorder?0:1;MWScrollTile layout=[self _mwScrollTile];
+        CGFloat x=b.origin.x+fmin(e,b.size.width/2),y=b.origin.y+fmin(e,b.size.height/2);
+        CGFloat cy=self.isFlipped?y:y+layout.horizontal;
+        NSRect content=NSMakeRect(x,cy,layout.width,layout.height);
+        if(!NSEqualRects(_contentView.frame,content))_contentView.frame=content;
+        if(_hasVerticalScroller) {
+            _verticalScroller.hidden=layout.vertical==0;
+            _verticalScroller.frame=NSMakeRect(x+layout.width,cy,layout.vertical,layout.height);
+        }
+        if(_hasHorizontalScroller) {
+            _horizontalScroller.hidden=layout.horizontal==0;
+            _horizontalScroller.frame=NSMakeRect(x,self.isFlipped?y+layout.height:y,layout.width,layout.horizontal);
+        }
+        [self reflectScrolledClipView:_contentView];
+        self.needsDisplay=YES;
+    } @finally {_mwTiling=NO;[self release];}
+}
+- (void)resizeSubviewsWithOldSize:(NSSize)old {
+    [super resizeSubviewsWithOldSize:old];[self tile];
+}
+- (void)reflectScrolledClipView:(NSClipView *)c {
+    if(c!=_contentView||!c)return;
+    if(!_mwTiling&&_autohidesScrollers) {
+        MWScrollTile t=[self _mwScrollTile];
+        if((_hasVerticalScroller&&_verticalScroller&&(t.vertical==0)!=_verticalScroller.isHidden)||
+            (_hasHorizontalScroller&&_horizontalScroller&&(t.horizontal==0)!=_horizontalScroller.isHidden)){[self tile];return;}
+    }
+    NSRect b=c.bounds,d=c.documentRect;
+    MWScrollIndicator vx=mw_scroll_indicator(d.size.width,b.size.width,b.origin.x-d.origin.x),
+                      vy=mw_scroll_indicator(d.size.height,b.size.height,b.origin.y-d.origin.y);
+    if(_hasVerticalScroller){_verticalScroller.knobProportion=vy.proportion;_verticalScroller.doubleValue=vy.value;_verticalScroller.enabled=vy.enabled;}
+    if(_hasHorizontalScroller){_horizontalScroller.knobProportion=vx.proportion;_horizontalScroller.doubleValue=vx.value;_horizontalScroller.enabled=vx.enabled;}
+    for(NSView *v in self.subviews)
+        if(v!=c&&[v isKindOfClass:[NSClipView class]]) {
+            NSRect header=v.bounds;
+            if(header.origin.x!=b.origin.x){header.origin.x=b.origin.x;[v setBoundsOrigin:header.origin];v.needsDisplay=YES;}
+        }
+}
 @end
 static void mw_text_option_set(id self, SEL _cmd, void *v) { }
 @implementation NSText
@@ -2143,6 +2285,7 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
  * and a caret; clicking and dragging, typing, deleting, moving by character, word and line, and copy/paste. A window's
  * field editor is one too: on a single line it scrolls sideways, and over a password it shows dots.
  * text an input method is still composing is not shown (only what it commits). */
+#include "textkit_model.h"
 @implementation NSTextView {
     NSTextStorage *_storage; NSLayoutManager *_lm; NSTextContainer *_tc; NSDictionary *_typing; NSColor *_ipColor; NSUndoManager *_textUndo;
     NSRange _sel; id<NSTextViewDelegate> _tvDelegate; BOOL _allowsUndo, _fieldEditor, _ending, _vres, _hres; NSInteger _movement; NSSize _minSize, _maxSize, _inset;
@@ -2163,11 +2306,16 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 + (NSScrollView *)scrollableDocumentContentTextView { return [self scrollableTextView]; }
 - (instancetype)initWithFrame:(NSRect)r textContainer:(NSTextContainer *)c {
     if ((self = [super initWithFrame:r])) {
-        _storage = [[NSTextStorage alloc] init];
-        _lm = [[NSLayoutManager alloc] init]; [_storage addLayoutManager:_lm];
-        _tc = c ? [c retain] : [[NSTextContainer alloc] initWithSize:NSMakeSize(r.size.width, 1e7)];
-        [_lm addTextContainer:_tc];
-        _tc.textView = self;
+        /* A supplied container may already be part of an assembled text
+         * system. Reuse its storage and layout manager, not a new document.
+         * The local implementation retains its three objects and uses
+         * nonretained reverse links so an ordinary detached graph cannot cycle. */
+        if(c.textView){[self release];[NSException raise:NSInvalidArgumentException format:@"Text container already has a text view"];return nil;}
+        _tc=c?[c retain]:[[NSTextContainer alloc] initWithSize:NSMakeSize(r.size.width,1e7)];
+        _lm=_tc.layoutManager?[_tc.layoutManager retain]:[[NSLayoutManager alloc]init];
+        _storage=_lm.textStorage?[_lm.textStorage retain]:[[NSTextStorage alloc]init];
+        [_storage addLayoutManager:_lm];[_lm addTextContainer:_tc];
+        _tc.textView=self;
         self.editable = YES; self.selectable = YES; self.drawsBackground = YES; self.richText = YES;
         _vres = YES; _maxSize = NSMakeSize(1e7, 1e7);
         _typing = [@{NSFontAttributeName: [NSFont systemFontOfSize:12], NSForegroundColorAttributeName: [NSColor textColor]} copy];
@@ -2175,13 +2323,31 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     return self;
 }
 - (instancetype)initWithFrame:(NSRect)r { return [self initWithFrame:r textContainer:nil]; }
-- (void)dealloc { [_textUndo removeAllActions]; [_textUndo release]; [_storage release]; [_lm release]; [_tc release]; [_typing release]; [_ipColor release]; [_layout release]; [_layoutText release]; [super dealloc]; }
+- (void)dealloc {
+    if(_tc.textView==self)_tc.textView=nil;
+    [_textUndo removeAllActions];[_textUndo release];[_storage release];[_lm release];[_tc release];
+    [_typing release];[_ipColor release];[_layout release];[_layoutText release];[super dealloc];
+}
 - (BOOL)isFlipped { return YES; }
 - (NSTextStorage *)textStorage { return _storage; }
 - (NSLayoutManager *)layoutManager { return _lm; }
 - (NSTextContainer *)textContainer { return _tc; }
-- (void)setTextContainer:(NSTextContainer *)c { [c retain]; [_tc release]; _tc = c; c.textView = self; }
-- (void)replaceTextContainer:(NSTextContainer *)c { self.textContainer = c; }
+- (void)setTextContainer:(NSTextContainer *)c {
+    if(c==_tc)return;
+    if(c&&(c.layoutManager||c.textView)){[NSException raise:NSInvalidArgumentException format:@"Replacement container must be unattached"];return;}
+    NSArray *list=_lm.textContainers;NSUInteger idx=[list indexOfObjectIdenticalTo:_tc];
+    [c retain];
+    if(_tc.textView==self)_tc.textView=nil;
+    if(idx!=NSNotFound)[_lm removeTextContainerAtIndex:idx];
+    [_tc release];_tc=c;
+    if(c){[_lm insertTextContainer:c atIndex:mw_tk_replacement_index(idx,_lm.textContainers.count)];c.textView=self;}
+    [_layout release];_layout=nil;[_layoutText release];_layoutText=nil;
+    self.needsDisplay=YES;
+}
+- (void)replaceTextContainer:(NSTextContainer *)c {
+    if(!c){[NSException raise:NSInvalidArgumentException format:@"Replacement text container is nil"];return;}
+    self.textContainer=c;
+}
 - (id<NSTextViewDelegate>)delegate { return _tvDelegate; }
 - (void)setDelegate:(id<NSTextViewDelegate>)d { _tvDelegate = d; }
 - (NSDictionary *)typingAttributes { return _typing; }

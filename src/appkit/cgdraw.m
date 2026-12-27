@@ -11,6 +11,7 @@
 #include "cgdashmodel.h"
 #include "cgclipmask_model.h"
 #include "cglineargradient_model.h"
+#include "cgtransparency_model.h"
 #include "cgseparableblend_model.h"
 #include "cgvectorblend_model.h"
 #include "cgradial_model.h"
@@ -22,6 +23,10 @@
 #include "cgcontrolbounds.h"
 #include "cgpath_rect.h"
 #include "cgbitmap_sampling.h"
+#include "cgimage_mask_model.h"
+#define MW_BEZIER_POINT CGPoint
+#include "bezieredit_model.h"
+#undef MW_BEZIER_POINT
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,8 +64,8 @@ CGRect CGRectApplyAffineTransform(CGRect r, CGAffineTransform t) {
 }
 
 /* ======================================================================= CGPath */
-enum { E_MOVE, E_LINE, E_QUAD, E_CUBIC, E_CLOSE };
-typedef struct { int type; CGPoint p[3]; } Elem;
+enum { E_MOVE=MWBezierMove, E_LINE=MWBezierLine, E_QUAD=MWBezierQuad, E_CUBIC=MWBezierCubic, E_CLOSE=MWBezierClose };
+typedef MWBezierElement Elem;
 @interface _MWCGPath : NSObject { @public Elem *_e; size_t _n, _cap; CGPoint _start, _cur; } @end
 @implementation _MWCGPath
 - (void)dealloc { free(_e); [super dealloc]; }
@@ -253,6 +258,19 @@ bool CGPathIsRect(CGPathRef path, CGRect *rect) {
     return true;
 }
 CGPoint CGPathGetCurrentPoint(CGPathRef p) { return p && P(p)->_n ? P(p)->_cur : CGPointZero; }
+/* Internal AppKit bridge for ordinary NSBezierPath element editing. No
+ * conversion of cubic control points or changes to command types. */
+__attribute__((visibility("hidden"))) size_t mw_appkit_path_count(CGPathRef p) {
+    return p ? P(p)->_n : 0;
+}
+__attribute__((visibility("hidden"))) bool mw_appkit_path_element(CGPathRef p,size_t i,int *kind,CGPoint *points){
+    return p && mw_bezier_inspect(P(p)->_e,P(p)->_n,i,kind,points);
+}
+__attribute__((visibility("hidden"))) bool mw_appkit_path_set_element(CGMutablePathRef p,size_t i,const CGPoint *points){
+    if(!p||!mw_bezier_replace(P(p)->_e,P(p)->_n,i,points))return false;
+    return mw_bezier_tail(P(p)->_e,P(p)->_n,&P(p)->_start,&P(p)->_cur);
+}
+
 static CGRect pbounds(_MWCGPath *p, const CGAffineTransform *t) {
     if (!p->_n) return CGRectNull;
     MWControlAffine affine;
@@ -431,7 +449,7 @@ static inline void px_store(const Fmt *f, uint8_t *p, const float c[4]) {
 }
 
 @interface _MWCGImage : NSObject {
-@public size_t _w, _h, _bpc, _bpp, _bpr; uint32_t _info; Fmt _f; BOOL _mask, _interpolate; CGColorRenderingIntent _intent; _MWCGDataProvider *_prov; CGColorSpaceRef _cs; const uint8_t *_px;
+@public size_t _w, _h, _bpc, _bpp, _bpr; uint32_t _info; Fmt _f; BOOL _mask, _interpolate, _appliedMask; CGColorRenderingIntent _intent; _MWCGDataProvider *_prov; CGColorSpaceRef _cs; const uint8_t *_px;
 } @end
 @implementation _MWCGImage
 - (void)dealloc { [_prov release]; if (_cs) [(id)_cs release]; [super dealloc]; }
@@ -452,17 +470,91 @@ CGImageRef CGImageCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t bpr,
     return (CGImageRef)i;
 }
 static void free_data(void *info, const void *data, size_t size) { free((void *)data); }
+/* Check the image's actual logical crop within its retained provider.
+ * These are ordinary caller-provided image bytes; never read row padding
+ * or a region outside the provider. */
+static bool valid_image_pixels(_MWCGImage *i) {
+    if(!i||!i->_prov||!i->_px||!i->_prov->_data||!i->_f.ok||i->_bpc!=8||
+       i->_w>INT_MAX||i->_h>INT_MAX||i->_f.bpp<=0)return false;
+    uintptr_t base=(uintptr_t)i->_prov->_data,p=(uintptr_t)i->_px;
+    if(p<base)return false;
+    return mw_image_layout_valid(i->_w,i->_h,(size_t)i->_f.bpp,i->_bpr,p-base,i->_prov->_size);
+}
 CGImageRef CGImageMaskCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t bpr, CGDataProviderRef prov, const CGFloat *decode, bool interpolate) {
     _MWCGImage *i = (id)CGImageCreate(w, h, bpc, bpp, bpr, NULL, kCGImageAlphaOnly, prov, decode, interpolate, 0);
-    /* an image mask paints where its samples are 0 (decode {0, 1}): store the inverse once */
+    /* The ordinary 8-bit stencil renderer stores coverage, already
+     * inverted from mask sample values. Decode endpoints are applied once. */
     if (i && bpc == 8 && bpp == 8) {
+        if(!valid_image_pixels(i)||(decode&&(!isfinite(decode[0])||!isfinite(decode[1])||
+            decode[0]<0||decode[0]>1||decode[1]<0||decode[1]>1))){[i release];return NULL;}
         uint8_t *inv = malloc(w * h);
-        for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) inv[y * w + x] = mw_mask_inverse8(i->_px[y * bpr + x]);
+        if(!inv){[i release];return NULL;}
+        for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) {
+            uint8_t v=i->_px[y*bpr+x];
+            inv[y*w+x]=decode?mw_image_stencil8(v,decode[0],decode[1]):mw_mask_inverse8(v);
+        }
         [i->_prov release];
         i->_prov = (id)CGDataProviderCreateWithData(NULL, inv, w * h, free_data);
         i->_px = inv; i->_bpr = w;
     }
     return (CGImageRef)i;
+}
+/* Result samples are owned and premultiplied in the source's ordinary
+ * represented RGB or gray color model; no retained foreign pixel pointer. */
+static size_t maskable_components(_MWCGImage *s) {
+    if(!valid_image_pixels(s)||s->_mask||s->_appliedMask||!s->_cs||s->_f.off[0]<0)return 0;
+    size_t n=CGColorSpaceGetNumberOfComponents(s->_cs);
+    if(n==1&&s->_f.gray)return 1;
+    if(n==3&&!s->_f.gray&&s->_f.off[1]>=0&&s->_f.off[2]>=0)return 3;
+    return 0;
+}
+static CGImageRef finish_masked_image(_MWCGImage *s,uint8_t *out,size_t stride,size_t n) {
+    CGDataProviderRef p=CGDataProviderCreateWithData(NULL,out,stride*s->_h,free_data);
+    if(!p){free(out);return NULL;}
+    _MWCGImage *i=(id)CGImageCreate(s->_w,s->_h,8,(n+1)*8,stride,s->_cs,
+                    kCGImageAlphaPremultipliedLast,p,NULL,s->_interpolate,s->_intent);
+    CGDataProviderRelease(p);
+    if(i)i->_appliedMask=YES;
+    return (CGImageRef)i;
+}
+static uint8_t *new_masked_pixels(_MWCGImage *s,size_t n,size_t *stride) {
+    if(s->_w>SIZE_MAX/(n+1))return NULL;
+    *stride=s->_w*(n+1);
+    if(s->_h>SIZE_MAX/(*stride))return NULL;
+    return malloc((*stride)*s->_h);
+}
+static void texel(const void *image,int u,int v,float out[4]);
+CGImageRef CGImageCreateWithMask(CGImageRef src,CGImageRef mask) {
+    _MWCGImage *s=(id)src,*m=(id)mask;
+    size_t n=maskable_components(s);
+    if(!n||!valid_image_pixels(m)||m->_appliedMask)return NULL;
+    if(m->_mask) { if(m->_bpp!=8||m->_f.off[3]<0)return NULL; }
+    else if(!m->_cs||CGColorSpaceGetNumberOfComponents(m->_cs)!=1||!m->_f.gray||
+            m->_f.off[3]>=0||m->_bpp!=8)return NULL;
+    size_t stride;uint8_t *out=new_masked_pixels(s,n,&stride);if(!out)return NULL;
+    Fmt f=fmt_of(8,(n+1)*8,kCGImageAlphaPremultipliedLast,n);
+    bool nearest=!m->_interpolate;
+    for(size_t y=0;y<s->_h;y++)for(size_t x=0;x<s->_w;x++){
+        float rgba[4],coverage[4];
+        px_load(&s->_f,s->_px+y*s->_bpr+x*s->_f.bpp,rgba);
+        mw_bitmap_sample(m,texel,(x+.5)*(double)m->_w/s->_w,
+                         (y+.5)*(double)m->_h/s->_h,nearest,coverage);
+        mw_image_apply_alpha(rgba,m->_mask?coverage[3]:coverage[0]);
+        px_store(&f,out+y*stride+x*(n+1),rgba);
+    }
+    return finish_masked_image(s,out,stride,n);
+}
+CGImageRef CGImageCreateWithMaskingColors(CGImageRef src,const CGFloat *components) {
+    _MWCGImage *s=(id)src;size_t n=maskable_components(s);
+    if(!n||s->_f.off[3]>=0||!mw_image_key_bounds(components,n))return NULL;
+    size_t stride;uint8_t *out=new_masked_pixels(s,n,&stride);if(!out)return NULL;
+    Fmt f=fmt_of(8,(n+1)*8,kCGImageAlphaPremultipliedLast,n);
+    for(size_t y=0;y<s->_h;y++)for(size_t x=0;x<s->_w;x++){
+        const uint8_t *p=s->_px+y*s->_bpr+x*s->_f.bpp;float rgba[4]={0};
+        if(!mw_image_key_matches(p,s->_f.off,components,n))px_load(&s->_f,p,rgba);
+        px_store(&f,out+y*stride+x*(n+1),rgba);
+    }
+    return finish_masked_image(s,out,stride,n);
 }
 CGImageRef CGImageCreateWithImageInRect(CGImageRef src, CGRect r) {
     _MWCGImage *s = (id)src;
@@ -471,7 +563,7 @@ CGImageRef CGImageCreateWithImageInRect(CGImageRef src, CGRect r) {
     if (CGRectIsEmpty(r) || !s->_f.ok) return NULL;
     _MWCGImage *i = (id)CGImageCreate((size_t)r.size.width, (size_t)r.size.height, s->_bpc, s->_bpp, s->_bpr, s->_cs, s->_info, (CGDataProviderRef)s->_prov, NULL, s->_interpolate, s->_intent);
     i->_px = s->_px + (size_t)r.origin.y * s->_bpr + (size_t)r.origin.x * s->_f.bpp;
-    i->_mask = s->_mask;
+    i->_mask = s->_mask; i->_appliedMask=s->_appliedMask;
     return (CGImageRef)i;
 }
 CGImageRef CGImageCreateCopy(CGImageRef i) { return i ? (CGImageRef)[(id)i retain] : NULL; }
@@ -485,7 +577,7 @@ CGImageRef CGImageCreateCopyWithColorSpace(CGImageRef image, CGColorSpaceRef cs)
     _MWCGImage *i = [[_MWCGImage alloc] init];
     if (!i) return NULL;
     i->_w = s->_w; i->_h = s->_h; i->_bpc = s->_bpc; i->_bpp = s->_bpp; i->_bpr = s->_bpr;
-    i->_info = s->_info; i->_f = s->_f; i->_mask = s->_mask; i->_interpolate = s->_interpolate; i->_intent = s->_intent;
+    i->_info = s->_info; i->_f = s->_f; i->_mask = s->_mask; i->_appliedMask=s->_appliedMask; i->_interpolate = s->_interpolate; i->_intent = s->_intent;
     i->_prov = [s->_prov retain]; i->_px = s->_px;
     i->_cs = CGColorSpaceRetain(cs);
     return (CGImageRef)i;
@@ -550,8 +642,16 @@ typedef struct GState {
     BOOL shouldSubpixelPosition, shouldSubpixelQuantize;
     struct GState *prev;
 } GState;
+typedef struct CGGroup {
+    uint8_t *pixels, *parentData;
+    size_t parentStride;
+    Fmt parentFormat;
+    GState *drawing;
+    struct CGGroup *prev;
+} CGGroup;
 @interface _MWCGContext : NSObject {
 @public uint8_t *_data; size_t _w, _h, _bpr, _bpc, _bitsPP; uint32_t _info; Fmt _f; BOOL _owns; BOOL _allowsAntialiasing, _allowsSubpixelPosition, _allowsSubpixelQuantize; GState *_gs; _MWCGPath *_path; CGColorSpaceRef _cs;
+    uint8_t *_baseData; size_t _baseStride; CGGroup *_groups; unsigned _failedGroupDepth;
 } @end
 @implementation _MWCGContext
 - (void)dealloc {
@@ -562,7 +662,8 @@ typedef struct GState {
     }
     [_path release];
     CGColorSpaceRelease(_cs);
-    if (_owns) free(_data);
+    while (_groups) { CGGroup *p = _groups->prev; free(_groups->pixels); free(_groups); _groups = p; }
+    if (_owns) free(_baseData);
     [super dealloc];
 }
 @end
@@ -586,7 +687,9 @@ CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bpc, s
         fprintf(stderr, "scion: CGBitmapContextCreate: out of memory for %zux%zu\n", w, h);
         [c release]; return NULL;
     }
+    c->_baseData = c->_data; c->_baseStride = c->_bpr;
     GState *g = calloc(1, sizeof *g);
+    if (!g) { [c release]; return NULL; }
     g->ctm = CGAffineTransformIdentity; g->fill[3] = g->stroke[3] = 1; g->alpha = 1; g->lw = 1; g->miter = 10; g->aa = YES;
     g->fillComponents = g->strokeComponents = 1; /* initial device gray, opaque black */
     g->cx1 = (int)w; g->cy1 = (int)h; g->textm = CGAffineTransformIdentity;
@@ -596,10 +699,10 @@ CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bpc, s
     c->_path = [[_MWCGPath alloc] init];
     return (CGContextRef)c;
 }
-void *CGBitmapContextGetData(CGContextRef c) { return c ? C(c)->_data : NULL; }
+void *CGBitmapContextGetData(CGContextRef c) { return c ? C(c)->_baseData : NULL; }
 size_t CGBitmapContextGetWidth(CGContextRef c) { return c ? C(c)->_w : 0; }
 size_t CGBitmapContextGetHeight(CGContextRef c) { return c ? C(c)->_h : 0; }
-size_t CGBitmapContextGetBytesPerRow(CGContextRef c) { return c ? C(c)->_bpr : 0; }
+size_t CGBitmapContextGetBytesPerRow(CGContextRef c) { return c ? C(c)->_baseStride : 0; }
 size_t CGBitmapContextGetBitsPerComponent(CGContextRef c) { return c ? C(c)->_bpc : 0; }
 size_t CGBitmapContextGetBitsPerPixel(CGContextRef c) { return c ? C(c)->_bitsPP : 0; }
 CGBitmapInfo CGBitmapContextGetBitmapInfo(CGContextRef c) { return c ? C(c)->_info : 0; }
@@ -608,10 +711,10 @@ CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef c) { return c ? C(c)->
 CGImageRef CGBitmapContextCreateImage(CGContextRef c) {
     if (!c) return NULL;
     _MWCGContext *x = C(c);
-    NSData *d = [[NSData alloc] initWithBytes:x->_data length:x->_bpr * x->_h];
+    NSData *d = [[NSData alloc] initWithBytes:x->_baseData length:x->_baseStride * x->_h];
     CGDataProviderRef p = CGDataProviderCreateWithCFData((CFTypeRef)d);
     [d release];
-    CGImageRef i = CGImageCreate(x->_w, x->_h, x->_bpc, x->_bitsPP, x->_bpr, x->_cs, x->_info, p, NULL, true, 0);
+    CGImageRef i = CGImageCreate(x->_w, x->_h, x->_bpc, x->_bitsPP, x->_baseStride, x->_cs, x->_info, p, NULL, true, 0);
     CGDataProviderRelease(p);
     return i;
 }
@@ -621,21 +724,32 @@ void CGContextFlush(CGContextRef c) { }
 void CGContextSynchronize(CGContextRef c) { }
 
 /* ---------------------------------------------------------------- graphics state */
-void CGContextSaveGState(CGContextRef c) {
-    if (!c) return;
-    GState *g = malloc(sizeof *g);
-    *g = *C(c)->_gs;
+static GState *save_state(_MWCGContext *x) {
+    GState *g = malloc(sizeof *g); if (!g) return NULL;
+    *g = *x->_gs;
+    if (g->mask) {
+        if (x->_w > SIZE_MAX / x->_h) { free(g); return NULL; }
+        size_t n = x->_w * x->_h;
+        g->mask = malloc(n);
+        if (!g->mask) { free(g); return NULL; }
+        memcpy(g->mask, x->_gs->mask, n);
+    }
     [g->font retain]; [g->dash retain];
     CGColorSpaceRetain(g->fillSpace); CGColorSpaceRetain(g->strokeSpace);
-    if (g->mask) { size_t n = C(c)->_w * C(c)->_h; g->mask = malloc(n); memcpy(g->mask, C(c)->_gs->mask, n); }
-    g->prev = C(c)->_gs; C(c)->_gs = g;
+    g->prev = x->_gs; x->_gs = g; return g;
 }
-void CGContextRestoreGState(CGContextRef c) {
-    if (!c || !C(c)->_gs->prev) return;
-    GState *g = C(c)->_gs; C(c)->_gs = g->prev;
+static void restore_state(_MWCGContext *x) {
+    GState *g = x->_gs; x->_gs = g->prev;
     [g->font release]; [g->dash release];
     CGColorSpaceRelease(g->fillSpace); CGColorSpaceRelease(g->strokeSpace);
     free(g->mask); free(g);
+}
+void CGContextSaveGState(CGContextRef c) { if (c) save_state(C(c)); }
+void CGContextRestoreGState(CGContextRef c) {
+    if (!c || !C(c)->_gs->prev) return;
+    _MWCGContext *x = C(c);
+    if (x->_groups && x->_gs == x->_groups->drawing) return;
+    restore_state(x);
 }
 #define G (C(c)->_gs)
 /* The allow gate belongs to the CGContext, whereas shouldAntialias is
@@ -687,10 +801,6 @@ CGAffineTransform _mwCGContextFontOrigin(CGContextRef c, CGAffineTransform m) {
     CGPoint p=CGPointApplyAffineTransform(CGPointMake(round(q.x*step)/step,round(q.y*step)/step),CGAffineTransformInvert(G->ctm));
     m.tx=p.x;m.ty=p.y;return m;
 }
-/* ponytail: transparency layers draw straight into the context (no group compositing) */
-void CGContextBeginTransparencyLayer(CGContextRef c, CFDictionaryRef aux) { CGContextSaveGState(c); }
-void CGContextBeginTransparencyLayerWithRect(CGContextRef c, CGRect r, CFDictionaryRef aux) { CGContextSaveGState(c); }
-void CGContextEndTransparencyLayer(CGContextRef c) { CGContextRestoreGState(c); }
 void CGContextConcatCTM(CGContextRef c, CGAffineTransform t) { if (c) G->ctm = CGAffineTransformConcat(t, G->ctm); }
 void CGContextTranslateCTM(CGContextRef c, CGFloat x, CGFloat y) { CGContextConcatCTM(c, CGAffineTransformMakeTranslation(x, y)); }
 void CGContextScaleCTM(CGContextRef c, CGFloat x, CGFloat y) { CGContextConcatCTM(c, CGAffineTransformMakeScale(x, y)); }
@@ -827,7 +937,7 @@ typedef void (*Sink)(_MWCGContext *, int y, int x0, int x1, const float *cov, vo
 /* coverage of the shape (edges, pixel space) row by row, inside the clip box */
 static void raster(_MWCGContext *x, Edges *E, BOOL eo, BOOL aa, Sink sink, void *ctx) {
     GState *g = x->_gs;
-    if (!E->n) return;
+    if (!E->n || x->_failedGroupDepth) return;
     int y0 = (int)fmaxf(floorf(E->miny), g->cy0), y1 = (int)fminf(ceilf(E->maxy), g->cy1);
     int x0 = (int)fmaxf(floorf(E->minx), g->cx0), x1 = (int)fminf(ceilf(E->maxx) + 1, g->cx1);
     if (y0 >= y1 || x0 >= x1) return;
@@ -894,6 +1004,7 @@ _Static_assert((int)kCGBlendModeMultiply==MWBlendMultiply&&(int)kCGBlendModeScre
     (int)kCGBlendModeHardLight==MWBlendHardLight&&(int)kCGBlendModeDifference==MWBlendDifference&&
     (int)kCGBlendModeExclusion==MWBlendExclusion,"CoreGraphics separable mode values");
 static void blend_sink(_MWCGContext *x, int y, int x0, int x1, const float *cov, void *ctx) {
+    if (x->_failedGroupDepth) return;
     const Paint *p = ctx;
     GState *g = x->_gs;
     uint8_t *row = x->_data + (size_t)y * x->_bpr;
@@ -932,11 +1043,66 @@ static void blend_sink(_MWCGContext *x, int y, int x0, int x1, const float *cov,
                 d[k] += c * (r - d[k]);
             }
         } else {
-            float a = c * g->alpha, ia = 1 - s[3] * a;
-            for (int k = 0; k < 4; k++) d[k] = s[k] * a + d[k] * ia;
+            mw_group_source_over(s,d,(float)g->alpha,c);
         }
         px_store(&x->_f, px, d);
     }
+}
+/* Each isolated group accumulates ordinary paints in a separate
+ * premultiplied RGBA surface. The inherited alpha, blend and fractional clip
+ * are used once, when the completed group is composited to its parent. */
+static void clip_rect(_MWCGContext *x, CGRect r);
+static void begin_group(CGContextRef c, const CGRect *r) {
+    if (!c) return;
+    _MWCGContext *x = C(c);
+    if (x->_failedGroupDepth) { x->_failedGroupDepth++; return; }
+    CGGroup *layer = calloc(1,sizeof *layer);
+    GState *composite = layer ? save_state(x) : NULL;
+    if (!composite) { free(layer); x->_failedGroupDepth++; return; }
+    if (r) {
+        if (isfinite(r->origin.x) && isfinite(r->origin.y) &&
+            isfinite(r->size.width) && isfinite(r->size.height)) clip_rect(x,*r);
+        else { composite->cx1=composite->cx0; composite->cy1=composite->cy0; }
+    }
+    GState *drawing = save_state(x);
+    if (!drawing) { restore_state(x); free(layer); x->_failedGroupDepth++; return; }
+    size_t stride=0, bytes=0;
+    if (drawing->cx0<drawing->cx1 && drawing->cy0<drawing->cy1 &&
+        mw_group_surface_size(x->_w,x->_h,&stride,&bytes)) layer->pixels=calloc(1,bytes);
+    layer->parentData=x->_data; layer->parentStride=x->_bpr; layer->parentFormat=x->_f;
+    layer->drawing=drawing; layer->prev=x->_groups; x->_groups=layer;
+    drawing->alpha=1; drawing->blend=kCGBlendModeNormal;
+    if (drawing->mask) mw_group_inner_clip(drawing->mask,x->_w*x->_h);
+    if (layer->pixels) {
+        x->_data=layer->pixels; x->_bpr=stride;
+        x->_f=fmt_of(8,32,kCGImageAlphaPremultipliedLast,3);
+    } else { drawing->cx1=drawing->cx0; drawing->cy1=drawing->cy0; }
+}
+void CGContextBeginTransparencyLayer(CGContextRef c, CFDictionaryRef aux) { begin_group(c,NULL); }
+void CGContextBeginTransparencyLayerWithRect(CGContextRef c, CGRect r, CFDictionaryRef aux) { begin_group(c,&r); }
+void CGContextEndTransparencyLayer(CGContextRef c) {
+    if (!c) return;
+    _MWCGContext *x=C(c);
+    if (x->_failedGroupDepth) { x->_failedGroupDepth--; return; }
+    CGGroup *layer=x->_groups; if (!layer) return;
+    while (x->_gs!=layer->drawing) restore_state(x);
+    restore_state(x); /* the inherited composite state, optionally bounded */
+    x->_groups=layer->prev;
+    x->_data=layer->parentData; x->_bpr=layer->parentStride; x->_f=layer->parentFormat;
+    GState *g=x->_gs;
+    if (layer->pixels) {
+        const float coverage=1;
+        for (int y=g->cy0;y<g->cy1;y++) for (int i=g->cx0;i<g->cx1;i++) {
+            const uint8_t *v=layer->pixels+4*((size_t)y*x->_w+i);
+            if (!v[3] && (g->blend==kCGBlendModeNormal ||
+                (g->blend>=kCGBlendModeMultiply && g->blend<=kCGBlendModeLuminosity))) continue;
+            Paint p={0};
+            for(int k=0;k<4;k++) p.solid[k]=v[k]/255.f;
+            blend_sink(x,y,i,i+1,&coverage,&p);
+        }
+    }
+    restore_state(x); /* state at Begin */
+    free(layer->pixels); free(layer);
 }
 static void solid(Paint *p, const float *col) {
     memset(p, 0, sizeof *p);
@@ -1145,6 +1311,7 @@ static void with_path(CGContextRef c, void (^build)(_MWCGPath *), CGPathDrawingM
 void CGContextFillRect(CGContextRef c, CGRect r) {
     if (!c) return;
     _MWCGContext *x = C(c);
+    if (x->_failedGroupDepth) return;
     if (x->_f.bpp == 4 && !G->mask && G->alpha == 1 && G->fill[3] == 1 &&
         G->blend == kCGBlendModeNormal && G->ctm.b == 0 && G->ctm.c == 0) {
         CGRect d = CGRectApplyAffineTransform(r, G->ctm);
@@ -1247,7 +1414,7 @@ BOOL mw_blit_surface(CGContextRef c, CGRect r, CGImageRef image) {
     _MWCGContext *target = C(c);
     _MWCGImage *source = I(image);
     uint32_t format = kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
-    if (!target || !source || target->_info != format || source->_info != format ||
+    if (!target || !source || target->_groups || target->_failedGroupDepth || target->_info != format || source->_info != format ||
         target->_bitsPP != 32 || source->_bpp != 32 || source->_mask ||
         target->_bpr < target->_w * 4 || source->_bpr < source->_w * 4) return NO;
     GState *g = target->_gs;
@@ -1293,6 +1460,7 @@ void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef img) {
     _MWCGImage *i = (id)img;
     if (!c || !i || !i->_f.ok || r.size.width == 0 || r.size.height == 0) return;
     _MWCGContext *x = C(c);
+    if (x->_failedGroupDepth) return;
     /* image pixel (u, v from the top) -> user space -> device -> pixel rows */
     CGAffineTransform m = CGAffineTransformMake(r.size.width / i->_w, 0, 0, -r.size.height / i->_h, r.origin.x, r.origin.y + r.size.height);
     m = CGAffineTransformConcat(CGAffineTransformConcat(m, G->ctm), to_pixels(x));

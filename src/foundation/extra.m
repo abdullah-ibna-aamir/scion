@@ -2,6 +2,7 @@
 #import "internal.h"
 #include "attributedsplice.h"
 #include "attributeenum.h"
+#include "attributerange.h"
 long lseek(int, long, int); int fsync(int);
 int getentropy(void *, size_t);
 char ***_NSGetArgv(void);
@@ -511,25 +512,53 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
     if (r) *r = NSMakeRange(start, _r[k].len);
     return _r[k].a;
 }
-- (NSDictionary *)attributesAtIndex:(NSUInteger)i longestEffectiveRange:(NSRangePointer)r inRange:(NSRange)in {
-    NSRange e; NSDictionary *a = [self attributesAtIndex:i effectiveRange:&e];
-    if (r) *r = NSIntersectionRange(e, in);
-    return a;
+/* An overridden attributesAtIndex:effectiveRange: may expose adjacent
+ * equal primitive runs.  Both longest-range selectors use only that primitive
+ * and public length, and do not walk beyond the caller's range unnecessarily. */
+typedef struct { NSAttributedString *text; NSString *key; id value; BOOL single; } MWAttrComparison;
+static bool mw_attr_matches(void *ctx, size_t index, MWAttrRange *span) {
+    MWAttrComparison *c=ctx;
+    NSRange r=NSMakeRange(0,0);
+    NSDictionary *attrs=[c->text attributesAtIndex:index effectiveRange:&r];
+    id candidate=c->single ? [attrs objectForKey:c->key] : attrs;
+    *span=(MWAttrRange){r.location,r.length};
+    return candidate==c->value || [candidate isEqual:c->value];
 }
-- (id)attribute:(NSString *)n atIndex:(NSUInteger)i effectiveRange:(NSRangePointer)r {
-    NSRange e; id v = [[self attributesAtIndex:i effectiveRange:&e] objectForKey:n];
-    if (r) {   /* the longest range with the same value, over runs that differ in other attributes */
-        NSUInteger lo = e.location, hi = NSMaxRange(e);
-        while (lo > 0) { NSRange p; id pv = [[self attributesAtIndex:lo - 1 effectiveRange:&p] objectForKey:n]; if (pv != v && ![pv isEqual:v]) break; lo = p.location; }
-        while (hi < [_s length]) { NSRange p; id pv = [[self attributesAtIndex:hi effectiveRange:&p] objectForKey:n]; if (pv != v && ![pv isEqual:v]) break; hi = NSMaxRange(p); }
-        *r = NSMakeRange(lo, hi - lo);
+static id mw_attr_value(NSAttributedString *text, NSString *key, BOOL single,
+                        NSUInteger i, NSRangePointer out, NSRange limit) {
+    NSUInteger length=[text length];
+    MWAttrRange clipped={limit.location,limit.length};
+    if (!mw_attr_range_valid(length,i,clipped)) {
+        [NSException raise:NSRangeException format:@"attribute query outside string"];
+        return nil;
+    }
+    if (single && !key) {
+        [NSException raise:NSInvalidArgumentException format:@"missing attribute name"];
+        return nil;
+    }
+    NSRange initial=NSMakeRange(0,0);
+    NSDictionary *a=[text attributesAtIndex:i effectiveRange:out?&initial:NULL];
+    id v=single?[a objectForKey:key]:a;
+    if (out) {
+        MWAttrComparison context={text,key,v,single};
+        MWAttrRange answer;
+        if (!mw_attr_bounded(length,i,clipped,(MWAttrRange){initial.location,initial.length},
+                             mw_attr_matches,&context,&answer)) {
+            [NSException raise:NSInternalInconsistencyException format:@"invalid attributed-string run"];
+            return nil;
+        }
+        *out=NSMakeRange(answer.location,answer.length);
     }
     return v;
 }
+- (NSDictionary *)attributesAtIndex:(NSUInteger)i longestEffectiveRange:(NSRangePointer)r inRange:(NSRange)in {
+    return mw_attr_value(self,nil,NO,i,r,in);
+}
+- (id)attribute:(NSString *)n atIndex:(NSUInteger)i effectiveRange:(NSRangePointer)r {
+    return mw_attr_value(self,n,YES,i,r,NSMakeRange(0,[self length]));
+}
 - (id)attribute:(NSString *)n atIndex:(NSUInteger)i longestEffectiveRange:(NSRangePointer)r inRange:(NSRange)in {
-    NSRange e; id v = [self attribute:n atIndex:i effectiveRange:&e];
-    if (r) *r = NSIntersectionRange(e, in);
-    return v;
+    return mw_attr_value(self,n,YES,i,r,in);
 }
 - (NSAttributedString *)attributedSubstringFromRange:(NSRange)r {
     if (NSMaxRange(r) > [_s length]) [NSException raise:NSRangeException format:@"range out of bounds"];

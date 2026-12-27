@@ -7,6 +7,7 @@
 #include "indexshift.h"
 #include "base64decode.h"
 #include "textbounds.h"
+#include "grapheme16.h"
 int pipe(int[2]);
 __attribute__((visibility("hidden"))) NSString *pct_encode(NSString *s, NSCharacterSet *allowed), *pct_decode(NSString *s);   /* url.m */
 
@@ -663,16 +664,18 @@ static id adopt(NSString *me, NSString *s) { if (!s) { [me release]; return nil;
 - (void)getLineStart:(NSUInteger *)s end:(NSUInteger *)e contentsEnd:(NSUInteger *)c forRange:(NSRange)r { line_bounds(self, r, s, e, c, NO); }
 - (void)getParagraphStart:(NSUInteger *)s end:(NSUInteger *)e contentsEnd:(NSUInteger *)c forRange:(NSRange)r { line_bounds(self, r, s, e, c, YES); }
 - (NSRange)rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)i {
-    NSUInteger n = [self length], a = i, e = i + 1;
-    while (a > 0 && ((is_mark([self characterAtIndex:a]) ) || ([self characterAtIndex:a] >= 0xdc00 && [self characterAtIndex:a] < 0xe000))) a--;
-    while (e < n && (is_mark([self characterAtIndex:e]) || ([self characterAtIndex:e] >= 0xdc00 && [self characterAtIndex:e] < 0xe000) || [self characterAtIndex:e - 1] == 0x200d)) e++;
-    return NSMakeRange(a, e - a);
+    NSUInteger n=[self length];
+    if(i>=n)mw_raise("NSRangeException","composed character index out of bounds");
+    MWGSpan span=mw_g_containing(self,text_unit_at,n,i);
+    return NSMakeRange(span.location,span.length);
 }
 - (NSRange)rangeOfComposedCharacterSequencesForRange:(NSRange)r {
-    if (![self length]) return r;
-    NSRange a = [self rangeOfComposedCharacterSequenceAtIndex:r.location];
-    NSRange b = r.length ? [self rangeOfComposedCharacterSequenceAtIndex:NSMaxRange(r) - 1] : a;
-    return NSMakeRange(a.location, NSMaxRange(b) - a.location);
+    NSUInteger n=[self length];
+    if(r.location>n||r.length>n-r.location)mw_raise("NSRangeException","composed character range out of bounds");
+    if(r.location==n)return r;
+    MWGSpan a=mw_g_containing(self,text_unit_at,n,r.location);
+    MWGSpan b=r.length?mw_g_containing(self,text_unit_at,n,NSMaxRange(r)-1):a;
+    return NSMakeRange(a.location,b.location+b.length-a.location);
 }
 - (void)enumerateSubstringsInRange:(NSRange)r options:(NSStringEnumerationOptions)o usingBlock:(void (^)(NSString *, NSRange, NSRange, BOOL *))block {
     NSUInteger kind = o & 0xff, end = NSMaxRange(r), i = r.location; BOOL stop = NO, want = !(o & NSStringEnumerationSubstringNotRequired);

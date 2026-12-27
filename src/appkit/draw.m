@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include "cgdashmodel.h"
 
 /* ======================================================================= NSGraphicsContext */
 /* NSCompositingOperation -> CGBlendMode (Clear..XOR are 0..10, the separable ones start at 14) */
@@ -75,7 +76,10 @@ CGContextRef mw_cg(void) { return [g_ctx CGContext]; }
 @end
 
 /* ======================================================================= NSBezierPath (a CGPath in user space) */
-@implementation NSBezierPath { CGMutablePathRef _p; NSWindingRule _rule; }
+__attribute__((visibility("hidden"))) size_t mw_appkit_path_count(CGPathRef p);
+__attribute__((visibility("hidden"))) bool mw_appkit_path_element(CGPathRef p,size_t i,int *kind,CGPoint *points);
+__attribute__((visibility("hidden"))) bool mw_appkit_path_set_element(CGMutablePathRef p,size_t i,const CGPoint *points);
+@implementation NSBezierPath { CGMutablePathRef _p; NSWindingRule _rule; NSData *_dashPattern; CGFloat _dashPhase; }
 static CGFloat g_default_width = 1;
 + (NSBezierPath *)bezierPath { return [[[self alloc] init] autorelease]; }
 + (NSBezierPath *)bezierPathWithRect:(NSRect)r { NSBezierPath *p = [self bezierPath]; [p appendBezierPathWithRect:r]; return p; }
@@ -88,21 +92,38 @@ static CGFloat g_default_width = 1;
 + (void)setDefaultLineWidth:(CGFloat)w { g_default_width = w; }
 + (CGFloat)defaultLineWidth { return g_default_width; }
 - (instancetype)init { if ((self = [super init])) { _p = CGPathCreateMutable(); _lineWidth = g_default_width; _miterLimit = 10; _flatness = 0.6; } return self; }
-- (void)dealloc { CGPathRelease(_p); [super dealloc]; }
+- (void)dealloc { CGPathRelease(_p); [_dashPattern release]; [super dealloc]; }
 - (id)copyWithZone:(NSZone *)z {
     NSBezierPath *c = [[NSBezierPath alloc] init];
     CGPathAddPath(c->_p, NULL, _p);
-    c.lineWidth = _lineWidth; c.miterLimit = _miterLimit; c.lineJoinStyle = _lineJoinStyle; c.lineCapStyle = _lineCapStyle; c->_rule = _rule;
+    c.lineWidth = _lineWidth; c.miterLimit = _miterLimit; c.flatness = _flatness;
+    c.lineJoinStyle = _lineJoinStyle; c.lineCapStyle = _lineCapStyle; c->_rule = _rule;
+    c->_dashPattern=[_dashPattern retain]; c->_dashPhase=_dashPhase;
     return c;
 }
 - (CGPathRef)CGPath { return _p; }
 - (NSWindingRule)windingRule { return _rule; }
 - (void)setWindingRule:(NSWindingRule)r { _rule = r; }
-- (NSRect)bounds { return CGPathIsEmpty(_p) ? NSZeroRect : CGPathGetBoundingBox(_p); }
-- (NSRect)controlPointBounds { return [self bounds]; }
+- (NSRect)bounds { return CGPathIsEmpty(_p) ? NSZeroRect : CGPathGetPathBoundingBox(_p); }
+- (NSRect)controlPointBounds { return CGPathIsEmpty(_p) ? NSZeroRect : CGPathGetBoundingBox(_p); }
 - (BOOL)isEmpty { return CGPathIsEmpty(_p); }
-static void count_el(void *info, const CGPathElement *e) { (*(NSInteger *)info)++; }
-- (NSInteger)elementCount { NSInteger n = 0; CGPathApply(_p, &n, count_el); return n; }
+- (NSInteger)elementCount { return (NSInteger)mw_appkit_path_count(_p); }
+- (NSBezierPathElement)elementAtIndex:(NSInteger)index associatedPoints:(NSPointArray)points {
+    int kind=0;
+    if(index<0||!mw_appkit_path_element(_p,(size_t)index,&kind,points))
+        [NSException raise:NSRangeException format:@"NSBezierPath element index out of bounds"];
+    return (NSBezierPathElement)kind;
+}
+- (NSBezierPathElement)elementAtIndex:(NSInteger)index {
+    return [self elementAtIndex:index associatedPoints:NULL];
+}
+- (void)setAssociatedPoints:(NSPointArray)points atIndex:(NSInteger)index {
+    if(index<0||(size_t)index>=mw_appkit_path_count(_p)) {
+        [NSException raise:NSRangeException format:@"NSBezierPath element index out of bounds"]; return;
+    }
+    if(!mw_appkit_path_set_element(_p,(size_t)index,points))
+        [NSException raise:NSInvalidArgumentException format:@"NSBezierPath requires finite associated points"];
+}
 - (NSPoint)currentPoint { return CGPathGetCurrentPoint(_p); }
 - (void)moveToPoint:(NSPoint)p { CGPathMoveToPoint(_p, NULL, p.x, p.y); }
 - (void)lineToPoint:(NSPoint)p { CGPathAddLineToPoint(_p, NULL, p.x, p.y); }
@@ -139,7 +160,18 @@ static void last_path_element(void *info, const CGPathElement *e) { *(CGPathElem
     }
     for (; i < n; ++i) [self lineToPoint:pts[i]];
 }
-- (void)setLineDash:(const CGFloat *)d count:(NSInteger)n phase:(CGFloat)p { } /* ponytail: solid, like CGContextSetLineDash */
+- (void)setLineDash:(const CGFloat *)d count:(NSInteger)n phase:(CGFloat)p {
+    if(n<0||(n>0&&((NSUInteger)n>SIZE_MAX/sizeof(CGFloat)||!isfinite(p)||!mw_dash_period(d,(size_t)n))))return;
+    NSData *next=n?[[NSData alloc] initWithBytes:d length:(NSUInteger)n*sizeof(CGFloat)]:nil;
+    if(n&&!next)return;
+    [_dashPattern release]; _dashPattern=next; _dashPhase=n?p:0;
+}
+- (void)getLineDash:(CGFloat *)d count:(NSInteger *)n phase:(CGFloat *)p {
+    NSUInteger bytes=[_dashPattern length];
+    if(d&&bytes)memcpy(d,[_dashPattern bytes],bytes);
+    if(n)*n=(NSInteger)(bytes/sizeof(CGFloat));
+    if(p)*p=_dashPhase;
+}
 - (void)fill {
     CGContextRef c = mw_cg();
     CGContextBeginPath(c); CGContextAddPath(c, _p);
@@ -150,6 +182,7 @@ static void last_path_element(void *info, const CGPathElement *e) { *(CGPathElem
     CGContextSaveGState(c);
     CGContextSetLineWidth(c, _lineWidth); CGContextSetLineCap(c, (CGLineCap)_lineCapStyle);
     CGContextSetLineJoin(c, (CGLineJoin)_lineJoinStyle); CGContextSetMiterLimit(c, _miterLimit);
+    CGContextSetLineDash(c,_dashPhase,[_dashPattern bytes],[_dashPattern length]/sizeof(CGFloat));
     CGContextBeginPath(c); CGContextAddPath(c, _p); CGContextStrokePath(c);
     CGContextRestoreGState(c);
 }

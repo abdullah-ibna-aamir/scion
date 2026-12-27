@@ -1,0 +1,3 @@
+# Outline visible tree selection
+
+Snapshot and remap visible selected object identity after tree expansion, collapse and reload. Apple [itemDidCollapseNotification](https://developer.apple.com/documentation/appkit/nsoutlineview/itemdidcollapsenotification) explicitly says collapsed items' children lose selection. Detached synthetic tree verifies surviving selected identity follows changed row indexes, hidden descendants are deselected rather than selecting unrelated row numbers, expansion doesn't resurrect a dropped selection, reload/removal and column selection are coherent, and lost selection sends outline notification. No interaction, window, animation, or application launching. Expected exit 0, OUTLINE VISIBLE SELECTION OK.

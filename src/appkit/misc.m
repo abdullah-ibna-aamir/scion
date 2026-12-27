@@ -4,6 +4,7 @@
  * pasteboard, workspace and binding constants. */
 #import "internal.h"
 #include <unistd.h>
+#include "nsgradient_geometry.h"
 
 /* Touch Bar identifiers are opaque to applications. Keep the model
  * usable without advertising a display or simulating touch input. */
@@ -269,58 +270,91 @@ void NSSetFocusRingStyle(NSFocusRingPlacement p) { }
 @end
 
 /* ======================================================================= NSGradient */
-@implementation NSGradient { NSArray *_colors; CGFloat *_locs; }
-- (instancetype)initWithStartingColor:(NSColor *)a endingColor:(NSColor *)b { CGFloat l[2] = {0, 1}; return [self initWithColors:@[a, b] atLocations:l colorSpace:nil]; }
+@implementation NSGradient { MWGradientStop *_stops; NSUInteger _count; CGGradientRef _gradient; NSColorSpace *_space; }
+- (instancetype)initWithStartingColor:(NSColor *)a endingColor:(NSColor *)b {
+    if (!a || !b) { [self release]; return nil; }
+    return [self initWithColors:@[a,b] atLocations:NULL colorSpace:nil];
+}
 - (instancetype)initWithColors:(NSArray *)c {
-    NSUInteger n = [c count]; CGFloat *l = malloc((n ? n : 1) * sizeof *l);
-    for (NSUInteger i = 0; i < n; i++) l[i] = n > 1 ? (CGFloat)i / (n - 1) : 0;
-    self = [self initWithColors:c atLocations:l colorSpace:nil]; free(l); return self;
+    return [self initWithColors:c atLocations:NULL colorSpace:nil];
 }
 - (instancetype)initWithColors:(NSArray *)c atLocations:(const CGFloat *)l colorSpace:(NSColorSpace *)s {
-    if (![c count]) { [self release]; return nil; }
-    _colors = [c copy]; _locs = malloc([c count] * sizeof *_locs); memcpy(_locs, l, [c count] * sizeof *_locs);
-    return self;
+    if (!(self=[super init])) return nil;
+    NSUInteger n=[c count];
+    if(n<2 || n>SIZE_MAX/sizeof(MWGradientStop)) { [self release]; return nil; }
+    _space=[(s ?: [NSColorSpace sRGBColorSpace]) retain];
+    CGColorSpaceRef cs=_space.CGColorSpace; size_t nc=CGColorSpaceGetNumberOfComponents(cs);
+    if(nc!=1 && nc!=3) { [self release]; return nil; }
+    _stops=malloc(n*sizeof *_stops);
+    CGFloat *v=malloc(n*(nc+1)*sizeof *v);
+    if(!_stops || !v) { free(v); [self release]; return nil; }
+    for(NSUInteger i=0;i<n;i++) {
+        if(![c[i] isKindOfClass:[NSColor class]]) { free(v); [self release]; return nil; }
+        NSColor *k=[c[i] colorUsingColorSpace:_space];
+        if(!k) { free(v); [self release]; return nil; }
+        if(nc==1) v[i*2]=k.whiteComponent;
+        else { v[i*4]=k.redComponent; v[i*4+1]=k.greenComponent; v[i*4+2]=k.blueComponent; }
+        v[i*(nc+1)+nc]=k.alphaComponent;
+    }
+    if(mw_gradient_stops(_stops,v,l,n,nc)) _gradient=CGGradientCreateWithColorComponents(cs,v,l,n);
+    free(v);
+    if(!_gradient) { [self release]; return nil; }
+    _count=n; return self;
 }
 - (instancetype)initWithColorsAndLocations:(NSColor *)first, ... {
-    NSMutableArray *c = [NSMutableArray array]; CGFloat l[64]; va_list ap; va_start(ap, first);
-    for (NSColor *k = first; k && [c count] < 64; k = va_arg(ap, NSColor *)) { l[[c count]] = va_arg(ap, double); [c addObject:k]; }
-    va_end(ap);
-    return [self initWithColors:c atLocations:l colorSpace:nil];
+    NSMutableArray *c=[NSMutableArray array]; NSMutableData *locations=[NSMutableData data];
+    va_list ap; va_start(ap,first);
+    for(NSColor *k=first;k;k=va_arg(ap,NSColor *)) {
+        CGFloat t=va_arg(ap,double); [c addObject:k]; [locations appendBytes:&t length:sizeof t];
+    }
+    va_end(ap); return [self initWithColors:c atLocations:[locations bytes] colorSpace:nil];
 }
-- (void)dealloc { [_colors release]; free(_locs); [super dealloc]; }
-- (NSInteger)numberOfColorStops { return (NSInteger)[_colors count]; }
-- (void)getColor:(NSColor **)c location:(CGFloat *)l atIndex:(NSInteger)i { if (c) *c = _colors[(NSUInteger)i]; if (l) *l = _locs[i]; }
+- (void)dealloc { free(_stops); CGGradientRelease(_gradient); [_space release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)zone { return [self retain]; }
+- (NSInteger)numberOfColorStops { return (NSInteger)_count; }
+- (NSColorSpace *)colorSpace { return _space; }
+- (NSColor *)mw_colorWithComponents:(const double *)k {
+    if(CGColorSpaceGetNumberOfComponents(_space.CGColorSpace)==1)return [NSColor colorWithWhite:k[0] alpha:k[3]];
+    return [NSColor colorWithSRGBRed:k[0] green:k[1] blue:k[2] alpha:k[3]];
+}
+- (void)getColor:(NSColor **)c location:(CGFloat *)l atIndex:(NSInteger)i {
+    if(i<0 || (NSUInteger)i>=_count) { [NSException raise:NSRangeException format:@"NSGradient color stop outside range"]; return; }
+    if(c)*c=[self mw_colorWithComponents:_stops[i].rgba];
+    if(l)*l=_stops[i].t;
+}
 - (NSColor *)interpolatedColorAtLocation:(CGFloat)t {
-    NSUInteger n = [_colors count];
-    if (n == 1 || t <= _locs[0]) return _colors[0];
-    for (NSUInteger i = 1; i < n; i++) if (t <= _locs[i]) {
-        CGFloat f = _locs[i] > _locs[i - 1] ? (t - _locs[i - 1]) / (_locs[i] - _locs[i - 1]) : 1;
-        NSColor *a = [_colors[i - 1] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]], *b = [_colors[i] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
-        return [NSColor colorWithSRGBRed:a.redComponent + (b.redComponent - a.redComponent) * f green:a.greenComponent + (b.greenComponent - a.greenComponent) * f
-                                    blue:a.blueComponent + (b.blueComponent - a.blueComponent) * f alpha:a.alphaComponent + (b.alphaComponent - a.alphaComponent) * f];
-    }
-    return [_colors lastObject];
-}
-/* ponytail: bands of solid color (32 steps) instead of a smooth shading */
-- (void)drawInRect:(NSRect)r angle:(CGFloat)deg {
-    BOOL vert = fmod(fabs(deg), 180) > 45 && fmod(fabs(deg), 180) < 135, rev = vert ? sin(deg * M_PI / 180) < 0 : cos(deg * M_PI / 180) < 0;
-    int n = 32;
-    for (int i = 0; i < n; i++) {
-        CGFloat t0 = (CGFloat)i / n, t = (i + 0.5) / n;
-        [[self interpolatedColorAtLocation:rev ? 1 - t : t] set];
-        NSRectFill(vert ? NSMakeRect(r.origin.x, r.origin.y + r.size.height * t0, r.size.width, ceil(r.size.height / n) + 1)
-                        : NSMakeRect(r.origin.x + r.size.width * t0, r.origin.y, ceil(r.size.width / n) + 1, r.size.height));
-    }
-}
-- (void)drawInBezierPath:(NSBezierPath *)p angle:(CGFloat)a {
-    [NSGraphicsContext saveGraphicsState]; [p addClip]; [self drawInRect:[p bounds] angle:a]; [NSGraphicsContext restoreGraphicsState];
+    double rgba[4]={0}; if(_count)mw_gradient_components(_stops,_count,t,rgba);
+    return [self mw_colorWithComponents:rgba];
 }
 - (void)drawFromPoint:(NSPoint)a toPoint:(NSPoint)b options:(NSGradientDrawingOptions)o {
-    CGContextRef c = mw_cg(); CGRect clip = CGContextGetClipBoundingBox(c);
-    [self drawInRect:clip angle:atan2(b.y - a.y, b.x - a.x) * 180 / M_PI];
+    CGContextDrawLinearGradient(mw_cg(),_gradient,a,b,(CGGradientDrawingOptions)o);
 }
-- (void)drawInRect:(NSRect)r relativeCenterPosition:(NSPoint)p { [self drawInRect:r angle:90]; }
-- (void)drawInBezierPath:(NSBezierPath *)p relativeCenterPosition:(NSPoint)c { [self drawInBezierPath:p angle:90]; }
+- (void)drawFromCenter:(NSPoint)a radius:(CGFloat)ra toCenter:(NSPoint)b radius:(CGFloat)rb options:(NSGradientDrawingOptions)o {
+    CGContextDrawRadialGradient(mw_cg(),_gradient,a,ra,b,rb,(CGGradientDrawingOptions)o);
+}
+/* Clip exactly once. A second fractional bounds clip would multiply
+ * an already antialiased path edge. */
+- (void)mw_drawInRect:(NSRect)r path:(NSBezierPath *)path angle:(CGFloat)angle {
+    CGContextRef c=mw_cg(); MWGradientPoint a,b;
+    if(!c||!mw_nsgradient_axial(r.origin.x,r.origin.y,r.size.width,r.size.height,angle,&a,&b))return;
+    CGContextSaveGState(c); if(path)[path addClip];else CGContextClipToRect(c,r);
+    [self drawFromPoint:NSMakePoint(a.x,a.y) toPoint:NSMakePoint(b.x,b.y) options:NSGradientDrawsBeforeStartingLocation|NSGradientDrawsAfterEndingLocation];
+    CGContextRestoreGState(c);
+}
+- (void)drawInRect:(NSRect)r angle:(CGFloat)angle { [self mw_drawInRect:r path:nil angle:angle]; }
+- (void)drawInBezierPath:(NSBezierPath *)p angle:(CGFloat)a { if(p)[self mw_drawInRect:[p bounds] path:p angle:a]; }
+- (void)mw_drawInRect:(NSRect)r path:(NSBezierPath *)path relativeCenterPosition:(NSPoint)p {
+    CGContextRef c=mw_cg(); MWGradientPoint center; double radius;
+    if(!c||!mw_nsgradient_radial(r.origin.x,r.origin.y,r.size.width,r.size.height,p.x,p.y,&center,&radius))return;
+    NSPoint o=NSMakePoint(center.x,center.y);
+    CGContextSaveGState(c); if(path)[path addClip];else CGContextClipToRect(c,r);
+    [self drawFromCenter:o radius:0 toCenter:o radius:radius options:NSGradientDrawsAfterEndingLocation];
+    CGContextRestoreGState(c);
+}
+- (void)drawInRect:(NSRect)r relativeCenterPosition:(NSPoint)p { [self mw_drawInRect:r path:nil relativeCenterPosition:p]; }
+- (void)drawInBezierPath:(NSBezierPath *)p relativeCenterPosition:(NSPoint)c {
+    if(p)[self mw_drawInRect:[p bounds] path:p relativeCenterPosition:c];
+}
 @end
 
 /* ======================================================================= NSPopover: its content in a small borderless window */
@@ -491,24 +525,70 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
     NSTextStorageDidProcessEditingNotification = @"NSTextStorageDidProcessEditingNotification";
 @interface NSTextView (MWLayout) - (void)_mwLayout; @end
 /* an edit (outside beginEditing/endEditing) is announced, and the text views showing the storage lay it out again */
-@implementation NSTextStorage { int _editing; BOOL _edited; }
+#include "textkit_model.h"
+@implementation NSTextStorage { int _editing; BOOL _edited; MWTKEdit _editState; NSMutableArray *_layoutManagers; }
+- (NSTextStorageEditActions)editedMask {return (NSTextStorageEditActions)_editState.mask;}
+- (NSRange)editedRange {return _editState.mask?NSMakeRange(_editState.start,_editState.end-_editState.start):NSMakeRange(NSNotFound,0);}
+- (NSInteger)changeInLength {return _editState.delta;}
 - (void)_mwEdited {
     if (_editing) { _edited = YES; return; }
     _edited = NO;
-    [[NSNotificationCenter defaultCenter] postNotificationName:NSTextStorageWillProcessEditingNotification object:self];
-    [[NSNotificationCenter defaultCenter] postNotificationName:NSTextStorageDidProcessEditingNotification object:self];
-    for (NSLayoutManager *m in _layoutManagers) for (NSTextContainer *c in m.textContainers) [c.textView _mwLayout];
+    @try {
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSTextStorageWillProcessEditingNotification object:self];
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSTextStorageDidProcessEditingNotification object:self];
+        for (NSLayoutManager *m in _layoutManagers) for (NSTextContainer *c in m.textContainers) [c.textView _mwLayout];
+    } @finally { _editState=(MWTKEdit){0}; }
+}
+- (void)edited:(NSTextStorageEditActions)mask range:(NSRange)r changeInLength:(NSInteger)delta {
+    mask &= NSTextStorageEditedAttributes|NSTextStorageEditedCharacters;
+    if(!mask)return;
+    if(!(mask&NSTextStorageEditedCharacters))delta=0;
+    if(r.length>PTRDIFF_MAX || (delta<0 && delta<-(NSInteger)r.length) ||
+        (delta>0 && delta>PTRDIFF_MAX-(NSInteger)r.length) ||
+        !mw_tk_record_edit(&_editState,(unsigned)mask,(MWTKRange){r.location,r.length},
+            (NSUInteger)((NSInteger)r.length+delta),self.length)) {
+        [NSException raise:NSRangeException format:@"Invalid text storage edit range or length"];return;
+    }
+    [self _mwEdited];
 }
 - (void)beginEditing { _editing++; }
 - (void)endEditing { if (_editing > 0 && !--_editing && _edited) [self _mwEdited]; }
-- (void)replaceCharactersInRange:(NSRange)r withString:(NSString *)s { _editing++; [super replaceCharactersInRange:r withString:s]; _editing--; _edited = YES; [self _mwEdited]; }
-- (void)replaceCharactersInRange:(NSRange)r withAttributedString:(NSAttributedString *)s { _editing++; [super replaceCharactersInRange:r withAttributedString:s]; _editing--; _edited = YES; [self _mwEdited]; }
-- (void)setAttributes:(NSDictionary *)a range:(NSRange)r { _editing++; [super setAttributes:a range:r]; _editing--; _edited = YES; [self _mwEdited]; }
-- (void)addAttributes:(NSDictionary *)a range:(NSRange)r { _editing++; [super addAttributes:a range:r]; _editing--; _edited = YES; [self _mwEdited]; }
-- (void)removeAttribute:(NSString *)n range:(NSRange)r { _editing++; [super removeAttribute:n range:r]; _editing--; _edited = YES; [self _mwEdited]; }
-- (void)addLayoutManager:(NSLayoutManager *)m { if (!_layoutManagers) _layoutManagers = [[NSMutableArray alloc] init]; [(NSMutableArray *)_layoutManagers addObject:m]; m.textStorage = self; }
-- (void)removeLayoutManager:(NSLayoutManager *)m { [(NSMutableArray *)_layoutManagers removeObjectIdenticalTo:m]; }
-- (void)dealloc { [_layoutManagers release]; [super dealloc]; }
+- (void)replaceCharactersInRange:(NSRange)r withString:(NSString *)s {
+    NSUInteger count=[s length];[super replaceCharactersInRange:r withString:s];
+    if(r.length||count)[self edited:NSTextStorageEditedCharacters range:r changeInLength:(NSInteger)count-(NSInteger)r.length];
+}
+- (void)replaceCharactersInRange:(NSRange)r withAttributedString:(NSAttributedString *)s {
+    NSUInteger count=[s length];[super replaceCharactersInRange:r withAttributedString:s];
+    if(r.length||count)[self edited:NSTextStorageEditedCharacters|NSTextStorageEditedAttributes range:r changeInLength:(NSInteger)count-(NSInteger)r.length];
+}
+- (void)setAttributes:(NSDictionary *)a range:(NSRange)r {
+    [super setAttributes:a range:r];if(r.length)[self edited:NSTextStorageEditedAttributes range:r changeInLength:0];
+}
+- (void)addAttributes:(NSDictionary *)a range:(NSRange)r {
+    [super addAttributes:a range:r];if(r.length)[self edited:NSTextStorageEditedAttributes range:r changeInLength:0];
+}
+- (void)removeAttribute:(NSString *)n range:(NSRange)r {
+    [super removeAttribute:n range:r];if(r.length)[self edited:NSTextStorageEditedAttributes range:r changeInLength:0];
+}
+- (NSArray *)layoutManagers {return _layoutManagers?[[_layoutManagers copy] autorelease]:@[];}
+- (void)addLayoutManager:(NSLayoutManager *)m {
+    if(!m)return;
+    if(_layoutManagers&&[_layoutManagers indexOfObjectIdenticalTo:m]!=NSNotFound)return;
+    if(m.textStorage&&m.textStorage!=self){[NSException raise:NSInvalidArgumentException format:@"Layout manager belongs to another text storage"];return;}
+    [m retain];
+    if(!_layoutManagers)_layoutManagers=[[NSMutableArray alloc]init];
+    [(NSMutableArray *)_layoutManagers addObject:m];m.textStorage=self;
+    [m release];
+}
+- (void)removeLayoutManager:(NSLayoutManager *)m {
+    if(!_layoutManagers||[_layoutManagers indexOfObjectIdenticalTo:m]==NSNotFound)return;
+    if(m.textStorage==self)m.textStorage=nil;
+    [(NSMutableArray *)_layoutManagers removeObjectIdenticalTo:m];
+}
+- (void)dealloc {
+    for(NSLayoutManager *m in _layoutManagers)if(m.textStorage==self)m.textStorage=nil;
+    [_layoutManagers release];[super dealloc];
+}
 @end
 @implementation NSTextContainer
 - (instancetype)initWithSize:(NSSize)s { if ((self = [super init])) { _size = s; _lineFragmentPadding = 5; } return self; }
@@ -518,10 +598,24 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
 @end
 @implementation NSLayoutManager { NSMutableArray *_containers; }
 - (instancetype)init { if ((self = [super init])) _containers = [[NSMutableArray alloc] init]; return self; }
-- (void)dealloc { [_containers release]; [super dealloc]; }
+- (void)dealloc {
+    for(NSTextContainer *c in _containers)if(c.layoutManager==self)c.layoutManager=nil;
+    [_containers release];[super dealloc];
+}
 - (NSArray *)textContainers { return [[_containers copy] autorelease]; }
-- (void)addTextContainer:(NSTextContainer *)c { [_containers addObject:c]; c.layoutManager = self; }
-- (void)removeTextContainerAtIndex:(NSUInteger)i { [_containers removeObjectAtIndex:i]; }
+- (void)addTextContainer:(NSTextContainer *)c { [self insertTextContainer:c atIndex:_containers.count]; }
+- (void)insertTextContainer:(NSTextContainer *)c atIndex:(NSUInteger)i {
+    if(!c)return;
+    if(i>_containers.count){[NSException raise:NSRangeException format:@"Text container index out of range"];return;}
+    if([_containers indexOfObjectIdenticalTo:c]!=NSNotFound)return;
+    if(c.layoutManager&&c.layoutManager!=self){[NSException raise:NSInvalidArgumentException format:@"Text container belongs to another layout manager"];return;}
+    [_containers insertObject:c atIndex:i];c.layoutManager=self;
+}
+- (void)removeTextContainerAtIndex:(NSUInteger)i {
+    NSTextContainer *c=[_containers objectAtIndex:i];
+    if(c.layoutManager==self)c.layoutManager=nil;
+    [_containers removeObjectAtIndex:i];
+}
 - (CGFloat)defaultLineHeightForFont:(NSFont *)f { CGFloat a, d; mw_font_metrics(f, &a, &d); return ceil(a + d); }
 - (CGFloat)defaultBaselineOffsetForFont:(NSFont *)f { CGFloat a, d; mw_font_metrics(f, &a, &d); return ceil(a); }
 - (NSRange)glyphRangeForTextContainer:(NSTextContainer *)c { return NSMakeRange(0, [_textStorage length]); }
@@ -531,13 +625,92 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
 }
 - (void)ensureLayoutForTextContainer:(NSTextContainer *)c {}
 - (NSUInteger)numberOfGlyphs { return [_textStorage length]; }
-- (NSRect)boundingRectForGlyphRange:(NSRange)r inTextContainer:(NSTextContainer *)c { return [self usedRectForTextContainer:c]; }
-- (void)drawGlyphsForGlyphRange:(NSRange)r atPoint:(NSPoint)p {
-    NSTextContainer *c = [_containers firstObject];
-    CGFloat w = c && c.size.width < 1e6 ? c.size.width - 2 * c.lineFragmentPadding : 0;
-    mw_attr_draw(_textStorage, NSMakeRect(p.x + (c ? c.lineFragmentPadding : 0), p.y, w, 0), w > 0);
+- (NSRect)boundingRectForGlyphRange:(NSRange)r inTextContainer:(NSTextContainer *)c {
+    /* Detached single-container TextKit, like our existing layout manager.
+     * Compute current layout on demand; no new input or notification hooks. */
+    if(!c || ![_containers containsObject:c] || ![_textStorage length] || !r.length)return NSZeroRect;
+    CGFloat pad=fmax(0,c.lineFragmentPadding);
+    CGFloat w=c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
+    _MWTextLayout *t=mw_text_layout(_textStorage,w);
+    return mw_text_glyph_range_bounds(t,r,pad);
 }
-- (void)drawBackgroundForGlyphRange:(NSRange)r atPoint:(NSPoint)p {}
+- (NSUInteger)glyphIndexForPoint:(NSPoint)p inTextContainer:(NSTextContainer *)c {
+    return [self glyphIndexForPoint:p inTextContainer:c fractionOfDistanceThroughGlyph:NULL];
+}
+- (NSUInteger)glyphIndexForPoint:(NSPoint)p inTextContainer:(NSTextContainer *)c fractionOfDistanceThroughGlyph:(CGFloat *)fraction {
+    if(fraction)*fraction=0;
+    if(!c||![_containers containsObject:c]||![_textStorage length])return 0;
+    CGFloat pad=fmax(0,c.lineFragmentPadding);
+    CGFloat w=c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
+    return mw_text_glyph_at(mw_text_layout(_textStorage,w),NSMakePoint(p.x-pad,p.y),fraction);
+}
+static BOOL mw_tk_pair_inside(NSString *s,NSUInteger p) {
+    if(!p||p>=s.length)return NO;
+    unichar a=[s characterAtIndex:p-1],b=[s characterAtIndex:p];
+    return a>=0xd800&&a<=0xdbff&&b>=0xdc00&&b<=0xdfff;
+}
+static NSRange mw_tk_slot_range(NSTextStorage *storage,NSRange r,NSRange *actual) {
+    NSString *s=storage.string;MWTKRange q=mw_tk_clip((MWTKRange){r.location,r.length},s.length);
+    q=mw_tk_expand_pair(q,s.length,mw_tk_pair_inside(s,q.location),mw_tk_pair_inside(s,q.location+q.length));
+    NSRange out=NSMakeRange(q.location,q.length);if(actual)*actual=out;return out;
+}
+- (NSRange)glyphRangeForCharacterRange:(NSRange)r actualCharacterRange:(NSRange *)actual {
+    return mw_tk_slot_range(_textStorage,r,actual);
+}
+- (NSRange)characterRangeForGlyphRange:(NSRange)r actualGlyphRange:(NSRange *)actual {
+    return mw_tk_slot_range(_textStorage,r,actual);
+}
+- (_MWTextLayout *)_mwTextLayoutForContainer:(NSTextContainer *)c padding:(CGFloat *)padOut {
+    if(!c||![_textStorage length])return nil;
+    CGFloat pad=fmax(0,c.lineFragmentPadding),w=c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
+    if(padOut)*padOut=pad;
+    return mw_text_layout(_textStorage,w);
+}
+- (NSRect)lineFragmentRectForGlyphAtIndex:(NSUInteger)i effectiveRange:(NSRange *)range {
+    NSTextContainer *c=_containers.firstObject;CGFloat pad=0;
+    NSRect rect=NSZeroRect;if(range)*range=NSMakeRange(NSNotFound,0);
+    _MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:&pad];
+    if(t)mw_text_line_fragment(t,i,c.size.width,pad,range,&rect,NULL,NULL);
+    return rect;
+}
+- (NSRect)lineFragmentUsedRectForGlyphAtIndex:(NSUInteger)i effectiveRange:(NSRange *)range {
+    NSTextContainer *c=_containers.firstObject;CGFloat pad=0;
+    NSRect rect=NSZeroRect;if(range)*range=NSMakeRange(NSNotFound,0);
+    _MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:&pad];
+    if(t)mw_text_line_fragment(t,i,c.size.width,pad,range,NULL,&rect,NULL);
+    return rect;
+}
+- (NSPoint)locationForGlyphAtIndex:(NSUInteger)i {
+    NSTextContainer *c=_containers.firstObject;CGFloat pad=0;
+    NSPoint point=NSZeroPoint;_MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:&pad];
+    if(t)mw_text_line_fragment(t,i,c.size.width,pad,NULL,NULL,NULL,&point);
+    return point;
+}
+- (void)enumerateLineFragmentsForGlyphRange:(NSRange)range usingBlock:(void (^)(NSRect,NSRect,NSTextContainer *,NSRange,BOOL *))block {
+    if(!block)return;
+    NSTextContainer *c=[_containers.firstObject retain];CGFloat pad=0;
+    _MWTextLayout *t=[[self _mwTextLayoutForContainer:c padding:&pad] retain];
+    if(!t){[c release];return;}
+    MWTKRange q=mw_tk_clip((MWTKRange){range.location,range.length},t->length);
+    CGFloat width=c.size.width;BOOL stop=NO;[self retain];
+    @try {
+        /* Progress by the original immutable layout's full line ranges. */
+        for(NSUInteger i=q.location;i<q.location+q.length&&!stop;){
+            NSRect rect,used;NSRange line;
+            if(!mw_text_line_fragment(t,i,width,pad,&line,&rect,&used,NULL))break;
+            block(rect,used,c,line,&stop);
+            NSUInteger next=NSMaxRange(line);if(next<=i)break;i=next;
+        }
+    } @finally {[t release];[c release];[self release];}
+}
+- (void)drawGlyphsForGlyphRange:(NSRange)r atPoint:(NSPoint)p {
+    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:_containers.firstObject padding:&pad];
+    if(t)mw_text_layout_draw_range(t,r,NSMakePoint(p.x+pad,p.y),NO);
+}
+- (void)drawBackgroundForGlyphRange:(NSRange)r atPoint:(NSPoint)p {
+    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:_containers.firstObject padding:&pad];
+    if(t)mw_text_layout_draw_range(t,r,NSMakePoint(p.x+pad,p.y),YES);
+}
 @end
 
 /* ======================================================================= controllers for bindings */
@@ -1096,12 +1269,36 @@ static NSData *wav_decode(NSData *d, int *rate, int *channels) {
 - (BOOL)setName:(NSString *)n { [_name release]; _name = [n copy]; return YES; }
 @end
 
-/* NSToolbar: kept as data; windows show no toolbar strip (ponytail: draw the items under the title bar) */
-@implementation NSToolbarItem
-- (instancetype)initWithItemIdentifier:(NSString *)i { if ((self = [super init])) { _itemIdentifier = [i copy]; _enabled = YES; } return self; }
+/* Detached toolbar model; window toolbar presentation remains out of scope. */
+NSToolbarItemIdentifier const NSToolbarSpaceItemIdentifier=@"NSToolbarSpaceItem";
+NSToolbarItemIdentifier const NSToolbarSeparatorItemIdentifier=@"NSToolbarSeparatorItem";
+NSNotificationName const NSToolbarWillAddItemNotification=@"NSToolbarWillAddItemNotification";
+NSNotificationName const NSToolbarDidRemoveItemNotification=@"NSToolbarDidRemoveItemNotification";
+static BOOL mw_toolbar_builtin(NSString *identifier) {
+    return [identifier isEqual:NSToolbarSpaceItemIdentifier]||[identifier isEqual:NSToolbarFlexibleSpaceItemIdentifier]||
+           [identifier isEqual:NSToolbarSeparatorItemIdentifier];
+}
+@interface NSToolbarItem (MWToolbarOwnership)
+- (void)_mwSetToolbar:(NSToolbar *)toolbar;
+@end
+@implementation NSToolbarItem { NSToolbar *_toolbar; }
+- (instancetype)initWithItemIdentifier:(NSString *)i { if ((self = [super init])) { _itemIdentifier = [i copy]; _enabled = YES; _autovalidates=YES; } return self; }
 - (void)dealloc { [_itemIdentifier release]; [_label release]; [_paletteLabel release]; [_toolTip release]; [_image release]; [_view release]; [super dealloc]; }
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
-- (void)validate {}
+- (NSToolbar *)toolbar { return _toolbar; }
+- (void)_mwSetToolbar:(NSToolbar *)toolbar { _toolbar=toolbar; }
+- (BOOL)allowsDuplicatesInToolbar {return mw_toolbar_builtin(_itemIdentifier);}
+- (void)validate {
+    if(self.view || mw_toolbar_builtin(self.itemIdentifier))return;
+    SEL a=self.action;id target=self.target;
+    if(!a){self.enabled=NO;return;}
+    if(target && ![target respondsToSelector:a])target=nil;
+    else if(!target && a)target=[NSApp targetForAction:a to:nil from:self];
+    if(!a||!target){self.enabled=NO;return;}
+    if([target respondsToSelector:@selector(validateToolbarItem:)])self.enabled=[target validateToolbarItem:self];
+    else if([target respondsToSelector:@selector(validateUserInterfaceItem:)])self.enabled=[target validateUserInterfaceItem:self];
+    else self.enabled=YES;
+}
 @end
 /* Selection is ordinary model state, separate from any native toolbar presentation. */
 static NSInteger mw_toolbar_group_remap(NSArray *old, NSArray *next, NSInteger index) {
@@ -1191,26 +1388,87 @@ static NSInteger mw_toolbar_group_remap(NSArray *old, NSArray *next, NSInteger i
         [_selectedIndexes containsObject:@(index)];
 }
 @end
-@interface NSToolbar : NSObject
-@property(readonly, copy) NSString *identifier; @property(assign) id delegate; @property(getter=isVisible) BOOL visible;
-@property BOOL allowsUserCustomization, autosavesConfiguration, showsBaselineSeparator; @property NSInteger displayMode, sizeMode;
-@property(copy) NSString *selectedItemIdentifier;
-@end
-@implementation NSToolbar { NSMutableArray *_items; }
+@implementation NSToolbar { NSMutableArray *_items; BOOL _mwChangingItems; }
 - (instancetype)initWithIdentifier:(NSString *)i { if ((self = [super init])) { _identifier = [i copy]; _visible = YES; _items = [[NSMutableArray alloc] init]; } return self; }
 - (instancetype)init { return [self initWithIdentifier:@""]; }
-- (void)dealloc { [_identifier release]; [_items release]; [_selectedItemIdentifier release]; [super dealloc]; }
-- (void)setDelegate:(id)d {
-    _delegate = d;
-    [_items removeAllObjects];
-    if ([d respondsToSelector:@selector(toolbarDefaultItemIdentifiers:)] && [d respondsToSelector:@selector(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:)])
-        for (NSString *i in [d toolbarDefaultItemIdentifiers:self]) { id it = [d toolbar:self itemForItemIdentifier:i willBeInsertedIntoToolbar:YES]; if (it) [_items addObject:it]; }
+- (void)dealloc {
+    if(_delegate) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_delegate name:NSToolbarWillAddItemNotification object:self];
+        [[NSNotificationCenter defaultCenter] removeObserver:_delegate name:NSToolbarDidRemoveItemNotification object:self];
+    }
+    for(NSToolbarItem *item in _items)if(item.toolbar==self)[item _mwSetToolbar:nil];
+    [_identifier release]; [_items release]; [_selectedItemIdentifier release]; [super dealloc];
+}
+- (NSToolbarItem *)_mwItemWithIdentifier:(NSString *)identifier {
+    for(NSToolbarItem *item in _items)if([item.itemIdentifier isEqual:identifier])return item;
+    return nil;
+}
+- (void)setDelegate:(id<NSToolbarDelegate>)d {
+    if(d==_delegate || _mwChangingItems)return;
+    NSNotificationCenter *nc=[NSNotificationCenter defaultCenter];
+    if(_delegate) {
+        [nc removeObserver:_delegate name:NSToolbarWillAddItemNotification object:self];
+        [nc removeObserver:_delegate name:NSToolbarDidRemoveItemNotification object:self];
+    }
+    for(NSToolbarItem *item in _items)if(item.toolbar==self)[item _mwSetToolbar:nil];
+    [_items removeAllObjects];[_selectedItemIdentifier release];_selectedItemIdentifier=nil;
+    _delegate=d;
+    if([d respondsToSelector:@selector(toolbarWillAddItem:)])
+        [nc addObserver:d selector:@selector(toolbarWillAddItem:) name:NSToolbarWillAddItemNotification object:self];
+    if([d respondsToSelector:@selector(toolbarDidRemoveItem:)])
+        [nc addObserver:d selector:@selector(toolbarDidRemoveItem:) name:NSToolbarDidRemoveItemNotification object:self];
+    if([d respondsToSelector:@selector(toolbarDefaultItemIdentifiers:)])
+        for(NSString *identifier in [[[d toolbarDefaultItemIdentifiers:self] copy] autorelease])
+            [self insertItemWithItemIdentifier:identifier atIndex:(NSInteger)_items.count];
 }
 - (NSArray *)items { return [[_items copy] autorelease]; }
-- (NSArray *)visibleItems { return [self items]; }
-- (void)insertItemWithItemIdentifier:(NSString *)i atIndex:(NSInteger)n {}
-- (void)removeItemAtIndex:(NSInteger)n { if (n >= 0 && n < (NSInteger)_items.count) [_items removeObjectAtIndex:(NSUInteger)n]; }
-- (void)validateVisibleItems {}
+- (NSArray *)visibleItems { return self.visible?[self items]:@[]; }
+- (void)setSelectedItemIdentifier:(NSToolbarItemIdentifier)identifier {
+    if(identifier&&![self _mwItemWithIdentifier:identifier])return;
+    if(identifier&&[_delegate respondsToSelector:@selector(toolbarSelectableItemIdentifiers:)]&&
+        ![[_delegate toolbarSelectableItemIdentifiers:self] containsObject:identifier])return;
+    if(_selectedItemIdentifier==identifier||[_selectedItemIdentifier isEqual:identifier])return;
+    NSString *next=[identifier copy];[_selectedItemIdentifier release];_selectedItemIdentifier=next;
+}
+- (void)insertItemWithItemIdentifier:(NSString *)identifier atIndex:(NSInteger)index {
+    if(_mwChangingItems)return;
+    if(!identifier||index<0||(NSUInteger)index>_items.count) {
+        [NSException raise:NSInvalidArgumentException format:@"Invalid toolbar item or index"];return;
+    }
+    NSToolbarItem *existing=[self _mwItemWithIdentifier:identifier];
+    if(existing&&!existing.allowsDuplicatesInToolbar) {
+        [NSException raise:NSInvalidArgumentException format:@"Duplicate toolbar item"];return;
+    }
+    [self retain];_mwChangingItems=YES;
+    @try {
+        NSToolbarItem *item=nil;
+        if(mw_toolbar_builtin(identifier))item=[[[NSToolbarItem alloc]initWithItemIdentifier:identifier]autorelease];
+        else if([_delegate respondsToSelector:@selector(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:)])
+            item=[_delegate toolbar:self itemForItemIdentifier:identifier willBeInsertedIntoToolbar:YES];
+        if(!item)return;
+        if(![item.itemIdentifier isEqual:identifier]||item.toolbar) {
+            [NSException raise:NSInvalidArgumentException format:@"Toolbar item identifier/ownership mismatch"];return;
+        }
+        [item retain];
+        @try {
+            [[NSNotificationCenter defaultCenter] postNotificationName:NSToolbarWillAddItemNotification object:self userInfo:@{@"item":item}];
+            [_items insertObject:item atIndex:(NSUInteger)index];[item _mwSetToolbar:self];
+        } @finally { [item release]; }
+    } @finally { _mwChangingItems=NO;[self release]; }
+}
+- (void)removeItemAtIndex:(NSInteger)index {
+    if(_mwChangingItems || index<0 || (NSUInteger)index>=_items.count)return;
+    NSToolbarItem *item=[_items[(NSUInteger)index] retain];[self retain];_mwChangingItems=YES;
+    @try {
+        [_items removeObjectAtIndex:(NSUInteger)index];[item _mwSetToolbar:nil];
+        if([_selectedItemIdentifier isEqual:item.itemIdentifier]&&![self _mwItemWithIdentifier:_selectedItemIdentifier])
+            self.selectedItemIdentifier=nil;
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSToolbarDidRemoveItemNotification object:self userInfo:@{@"item":item}];
+    } @finally { _mwChangingItems=NO;[item release];[self release]; }
+}
+- (void)validateVisibleItems {
+    for(NSToolbarItem *item in self.visibleItems)if(item.toolbar==self && item.autovalidates)[item validate];
+}
 @end
 
 /* NSDatePicker: shows the date as text (ponytail: no stepper or calendar to pick with) */

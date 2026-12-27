@@ -4,6 +4,8 @@
  * Timer and selector requests honor their registered modes. When AppKit is
  * loaded the loop polls window events every millisecond. */
 #import "internal.h"
+#include "fieldnumber.h"
+
 
 typedef struct dqueue *dq_t; typedef struct dgroup *dg_t;
 extern struct dqueue _dispatch_main_q; extern int _dispatch_queue_attr_concurrent;
@@ -883,61 +885,138 @@ static id mt_get(id *b, NSUInteger opt) { return (opt & 0xFF) == PF_WEAK ? [objc
 }
 @end
 
-/* ================================================================ NSNumberFormatter (en_US conventions) */
-@implementation NSNumberFormatter { NSUInteger _style, _minFrac, _maxFrac; BOOL _grouping, _groupingSet; NSString *_gsep, *_dsep; }
-- (instancetype)init { _maxFrac = 3; _gsep = @","; _dsep = @"."; return self; }
-- (NSUInteger)numberStyle { return _style; }
-- (void)setNumberStyle:(NSUInteger)s { _style = s; if (!_groupingSet) _grouping = s == 1 || s == 2 || s == 3; if (s == 0) _maxFrac = 0; if (s == 3) _maxFrac = 0; if (s == 2) { _minFrac = 2; _maxFrac = 2; } }
-- (BOOL)usesGroupingSeparator { return _grouping; }
-- (void)setUsesGroupingSeparator:(BOOL)g { _grouping = g; _groupingSet = YES; }
-- (NSString *)groupingSeparator { return _gsep; }
-- (void)setGroupingSeparator:(NSString *)s { [_gsep release]; _gsep = [s copy]; }
-- (NSString *)decimalSeparator { return _dsep; }
-- (void)setDecimalSeparator:(NSString *)s { [_dsep release]; _dsep = [s copy]; }
-- (NSUInteger)minimumFractionDigits { return _minFrac; }
-- (void)setMinimumFractionDigits:(NSUInteger)n { _minFrac = n; if (_maxFrac < n) _maxFrac = n; }
-- (NSUInteger)maximumFractionDigits { return _maxFrac; }
-- (void)setMaximumFractionDigits:(NSUInteger)n { _maxFrac = n; if (_minFrac > n) _minFrac = n; }
-- (void)setLocale:(id)l { }
+/* Public ordinary decimal/currency/percent formats used by numeric fields.
+ * Locale defaults are the existing Foundation locale model; no full ICU or
+ * localized non-Latin digit repertoire is implied. */
+static BOOL mw_field_integer(NSNumber *n,BOOL *neg,uint64_t *mag){
+    const char *t=[n objCType];if(!t||!*t||!strchr("cCsSiIlLqQB",*t))return NO;
+    if(strchr("CSILQB",*t)){*neg=NO;*mag=[n unsignedLongLongValue];}
+    else {long long v=[n longLongValue];*neg=v<0;*mag=*neg?0ull-(uint64_t)v:(uint64_t)v;}
+    return YES;
+}
+static NSComparisonResult mw_field_compare(NSNumber *a,NSNumber *b){
+    BOOL na,nb;uint64_t ma,mb;
+    if(mw_field_integer(a,&na,&ma)&&mw_field_integer(b,&nb,&mb)){
+        if(na!=nb)return na?NSOrderedAscending:NSOrderedDescending;
+        if(ma==mb)return NSOrderedSame;
+        return ((ma<mb)!=na)?NSOrderedAscending:NSOrderedDescending;
+    }
+    double x=[a doubleValue],y=[b doubleValue];return x<y?NSOrderedAscending:x>y?NSOrderedDescending:NSOrderedSame;
+}
+@implementation NSNumberFormatter {
+    NSUInteger _style,_minFrac,_maxFrac,_minInt,_maxInt,_groupSize;
+    BOOL _grouping,_groupingSet,_allowsFloats,_minFracSet,_maxFracSet;
+    NSLocale *_locale; NSString *_gsep,*_dsep,*_currency; NSNumber *_minimum,*_maximum;
+}
+- (instancetype)init {if((self=[super init])){_minInt=1;_maxInt=42;_groupSize=3;_allowsFloats=YES;}return self;}
+- (void)dealloc {[_locale release];[_gsep release];[_dsep release];[_currency release];[_minimum release];[_maximum release];[super dealloc];}
+- (id)copyWithZone:(NSZone *)z {
+    NSNumberFormatter *f=[[NSNumberFormatter allocWithZone:z]init];
+    f->_style=_style;f->_minFrac=_minFrac;f->_maxFrac=_maxFrac;f->_minInt=_minInt;f->_maxInt=_maxInt;f->_groupSize=_groupSize;
+    f->_grouping=_grouping;f->_groupingSet=_groupingSet;f->_allowsFloats=_allowsFloats;f->_minFracSet=_minFracSet;f->_maxFracSet=_maxFracSet;
+    f->_locale=[_locale copy];f->_gsep=[_gsep copy];f->_dsep=[_dsep copy];f->_currency=[_currency copy];
+    f->_minimum=[_minimum copy];f->_maximum=[_maximum copy];return f;
+}
+- (NSLocale *)locale {return _locale?:[NSLocale currentLocale];}
+- (void)setLocale:(NSLocale *)l {NSLocale *v=[l copy];[_locale release];_locale=v;}
+- (NSUInteger)numberStyle {return _style;}
+- (NSUInteger)_mwCurrencyDigits {return [[[self locale] currencyCode]isEqual:@"JPY"]?0:2;}
+- (void)setNumberStyle:(NSUInteger)s {_style=s;if(!_groupingSet)_grouping=s==1||s==2||s==3;}
+- (BOOL)usesGroupingSeparator {return _grouping;}
+- (void)setUsesGroupingSeparator:(BOOL)v {_grouping=v;_groupingSet=YES;}
+- (BOOL)allowsFloats {return _allowsFloats;}
+- (void)setAllowsFloats:(BOOL)v {_allowsFloats=v;}
+- (NSString *)groupingSeparator {return _gsep?:[[self locale] groupingSeparator];}
+- (void)setGroupingSeparator:(NSString *)s {NSString *v=[s copy];[_gsep release];_gsep=v;}
+- (NSString *)decimalSeparator {return _dsep?:[[self locale] decimalSeparator];}
+- (void)setDecimalSeparator:(NSString *)s {NSString *v=[s copy];[_dsep release];_dsep=v;}
+- (NSString *)currencySymbol {return _currency?:[[self locale] currencySymbol];}
+- (void)setCurrencySymbol:(NSString *)s {NSString *v=[s copy];[_currency release];_currency=v;}
+- (NSUInteger)groupingSize {return _groupSize;}
+- (void)setGroupingSize:(NSUInteger)n {_groupSize=n;}
+- (NSUInteger)minimumIntegerDigits {return _minInt;}
+- (void)setMinimumIntegerDigits:(NSUInteger)n {_minInt=MIN(n,400);if(_maxInt<_minInt)_maxInt=_minInt;}
+- (NSUInteger)maximumIntegerDigits {return _maxInt;}
+- (void)setMaximumIntegerDigits:(NSUInteger)n {_maxInt=MIN(n,400);if(_minInt>_maxInt)_minInt=_maxInt;}
+- (NSUInteger)minimumFractionDigits {return _minFracSet?_minFrac:(_style==2?[self _mwCurrencyDigits]:0);}
+- (NSUInteger)maximumFractionDigits {return _maxFracSet?_maxFrac:(_style==2?[self _mwCurrencyDigits]:_style==1?3:0);}
+- (void)setMinimumFractionDigits:(NSUInteger)n {_minFrac=MIN(n,100);_minFracSet=YES;if([self maximumFractionDigits]<_minFrac){_maxFrac=_minFrac;_maxFracSet=YES;}}
+- (void)setMaximumFractionDigits:(NSUInteger)n {_maxFrac=MIN(n,100);_maxFracSet=YES;if([self minimumFractionDigits]>_maxFrac){_minFrac=_maxFrac;_minFracSet=YES;}}
+- (NSNumber *)minimum {return _minimum;}
+- (void)setMinimum:(NSNumber *)n {NSNumber *v=[n copy];[_minimum release];_minimum=v;}
+- (NSNumber *)maximum {return _maximum;}
+- (void)setMaximum:(NSNumber *)n {NSNumber *v=[n copy];[_maximum release];_maximum=v;}
+- (BOOL)_mwSuffixCurrency {return [[[self locale] languageCode]isEqual:@"de"];}
 - (NSString *)stringFromNumber:(NSNumber *)num {
-    if (!num) return nil;
-    double v = [num doubleValue]; if (_style == 3) v *= 100;
-    char buf[64]; snprintf(buf, sizeof buf, "%.*f", (int)_maxFrac, v < 0 ? -v : v);
-    char *dot = strchr(buf, '.');
-    size_t ilen = dot ? (size_t)(dot - buf) : strlen(buf);
-    NSMutableString *s = [NSMutableString string];
-    if (v < 0 && strspn(buf, "0.") != strlen(buf)) [s appendString:@"-"];
-    if (_style == 2) [s appendString:@"$"];
-    for (size_t i = 0; i < ilen; i++) {
-        [s appendFormat:@"%c", buf[i]];
-        if (_grouping && (ilen - i - 1) % 3 == 0 && i + 1 < ilen) [s appendString:_gsep];
+    if(![num isKindOfClass:[NSNumber class]]||_style>3)return nil;
+    double v=[num doubleValue];if(!__builtin_isfinite(v))return __builtin_isnan(v)?@"NaN":v<0?@"−∞":@"+∞";
+    char buf[512];BOOL neg=v<0;NSUInteger maxf=[self maximumFractionDigits],minf=MIN([self minimumFractionDigits],maxf);
+    const char *type=[num objCType];BOOL exact=type&&strchr("cCsSiIlLqQB",type[0])&&_style!=3;
+    int wrote;
+    if(exact){
+        if(type[0]=='C'||type[0]=='S'||type[0]=='I'||type[0]=='L'||type[0]=='Q'||type[0]=='B'){
+            wrote=snprintf(buf,sizeof buf,"%llu",[num unsignedLongLongValue]);neg=NO;
+        }else{
+            long long k=[num longLongValue];neg=k<0;
+            unsigned long long mag=neg?0ull-(unsigned long long)k:(unsigned long long)k;
+            wrote=snprintf(buf,sizeof buf,"%llu",mag);
+        }
+    }else{
+        if(_style==3)v*=100;if(!__builtin_isfinite(v))return nil;
+        wrote=snprintf(buf,sizeof buf,"%.*f",(int)maxf,__builtin_fabs(v));
     }
-    if (dot) {
-        size_t f = strlen(dot + 1);
-        while (f > _minFrac && dot[f] == '0') f--;
-        if (f) { [s appendString:_dsep]; for (size_t i = 1; i <= f; i++) [s appendFormat:@"%c", dot[i]]; }
+    if(wrote<0||(NSUInteger)wrote>=sizeof buf)return nil;
+    char *dot=strchr(buf,'.');NSUInteger len=dot?(NSUInteger)(dot-buf):strlen(buf),fr=dot?strlen(dot+1):0;
+    while(fr>minf&&dot[fr]=='0')fr--;
+    NSUInteger start=len>_maxInt?len-_maxInt:0,keep=len-start,pad=_minInt>keep?_minInt-keep:0;
+    NSMutableString *s=[NSMutableString string];
+    if(neg&&strspn(buf,"0.")!=strlen(buf))[s appendString:@"-"];
+    BOOL curr=_style==2,suffix=curr&&[self _mwSuffixCurrency];
+    if(curr&&!suffix)[s appendString:[self currencySymbol]];
+    for(NSUInteger i=0;i<pad+keep;i++){
+        [s appendFormat:@"%c",i<pad?'0':buf[start+i-pad]];
+        NSUInteger remaining=pad+keep-i-1;
+        if(_grouping&&_groupSize&&remaining&&remaining%_groupSize==0)[s appendString:[self groupingSeparator]];
     }
-    if (_style == 3) [s appendString:@"%"];
-    return s;
+    NSUInteger shown=MAX(fr,minf);
+    if(shown){[s appendString:[self decimalSeparator]];for(NSUInteger i=0;i<shown;i++)[s appendFormat:@"%c",i<fr?dot[i+1]:'0'];}
+    if(suffix)[s appendFormat:@" %@",[self currencySymbol]];
+    if(_style==3)[s appendString:[[[self locale] languageCode]isEqual:@"de"]?@" %":@"%"];
+    return [NSString stringWithString:s];
 }
 - (NSNumber *)numberFromString:(NSString *)str {
-    NSString *t = [[str stringByReplacingOccurrencesOfString:_gsep withString:@""] stringByReplacingOccurrencesOfString:_dsep withString:@"."];
-    t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    if ([t hasPrefix:@"$"]) t = [t substringFromIndex:1];
-    BOOL pct = [t hasSuffix:@"%"]; if (pct) t = [t substringToIndex:[t length] - 1];
-    const char *c = [t UTF8String]; char *end; double v = strtod(c, &end);
-    if (end == c || *end) return nil;
-    if (pct) v /= 100;
-    return v == (double)(long long)v && !strchr(c, '.') ? [NSNumber numberWithLongLong:(long long)v] : [NSNumber numberWithDouble:v];
+    if(!str||_style>3)return nil;
+    NSCharacterSet *spaces=[NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *t=[str stringByTrimmingCharactersInSet:spaces];BOOL neg=[t hasPrefix:@"-"]||[t hasPrefix:@"−"];
+    if(neg||[t hasPrefix:@"+"])t=[t substringFromIndex:1];
+    if(_style==2){
+        NSString *sym=[self currencySymbol];
+        if([sym length]&&[t hasPrefix:sym])t=[t substringFromIndex:[sym length]];
+        else if([sym length]&&[t hasSuffix:sym])t=[t substringToIndex:[t length]-[sym length]];
+        t=[t stringByTrimmingCharactersInSet:spaces];
+    }
+    BOOL pct=_style==3&&[t hasSuffix:@"%"];
+    if(pct)t=[[t substringToIndex:[t length]-1]stringByTrimmingCharactersInSet:spaces];
+    const char *c=[t UTF8String];if(!c)return nil;size_t len=strlen(c);char clean[512];bool frac=false;
+    if(len!=[t lengthOfBytesUsingEncoding:NSUTF8StringEncoding]||!mw_nf_normalize(c,len,[[self decimalSeparator]UTF8String],[[self groupingSeparator]UTF8String],_allowsFloats,_grouping,_groupSize,clean,sizeof clean,&frac))return nil;
+    NSNumber *value=nil;uint64_t mag;
+    if(!frac&&!pct&&mw_nf_u64(clean,&mag)){
+        if(neg&&mag>0x8000000000000000ull)return nil;
+        if(neg)value=[NSNumber numberWithLongLong:mag==0x8000000000000000ull?(-9223372036854775807LL-1):-(long long)mag];
+        else value=mag<=0x7fffffffffffffffull?[NSNumber numberWithLongLong:(long long)mag]:[NSNumber numberWithUnsignedLongLong:mag];
+    }else{
+        char *end;double d=strtod(clean,&end);if(*end||!__builtin_isfinite(d))return nil;
+        if(pct)d/=100;
+        value=[NSNumber numberWithDouble:neg?-d:d];
+    }
+    if((_minimum&&mw_field_compare(value,_minimum)==NSOrderedAscending)||(_maximum&&mw_field_compare(value,_maximum)==NSOrderedDescending))return nil;
+    return value;
 }
-+ (NSString *)localizedStringFromNumber:(NSNumber *)n numberStyle:(NSUInteger)s { NSNumberFormatter *f = [[[NSNumberFormatter alloc] init] autorelease]; [f setNumberStyle:s]; return [f stringFromNumber:n]; }
-- (NSString *)stringForObjectValue:(id)o { return [o isKindOfClass:[NSNumber class]] ? [self stringFromNumber:o] : nil; }
-- (BOOL)getObjectValue:(id *)obj forString:(NSString *)s errorDescription:(NSString **)e {   /* nothing typed: no value */
-    id v = [s length] ? [self numberFromString:s] : nil;
-    if (obj) *obj = v;
-    if (v || ![s length]) return YES;
-    if (e) *e = @"Formatting error.";
-    return NO;
++ (NSString *)localizedStringFromNumber:(NSNumber *)n numberStyle:(NSUInteger)s {NSNumberFormatter *f=[[[NSNumberFormatter alloc]init]autorelease];[f setNumberStyle:s];return [f stringFromNumber:n];}
+- (NSString *)stringForObjectValue:(id)o {return [o isKindOfClass:[NSNumber class]]?[self stringFromNumber:o]:nil;}
+- (BOOL)getObjectValue:(id *)obj forString:(NSString *)s errorDescription:(NSString **)e {
+    id v=[s length]?[self numberFromString:s]:nil;if(obj)*obj=v;
+    if(v||![s length])return YES;if(e)*e=@"Formatting error.";return NO;
 }
 @end
 

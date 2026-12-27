@@ -729,15 +729,7 @@ enum { NSHashTableStrongMemory = 0, NSHashTableWeakMemory = 5, NSHashTableCopyIn
 - (void)removeAllObjects; @property (readonly) NSUInteger count;
 - (NSEnumerator *)keyEnumerator; - (NSEnumerator *)objectEnumerator; - (NSDictionary *)dictionaryRepresentation;
 @end
-typedef NSUInteger NSNumberFormatterStyle;
-enum { NSNumberFormatterNoStyle = 0, NSNumberFormatterDecimalStyle = 1, NSNumberFormatterCurrencyStyle = 2, NSNumberFormatterPercentStyle = 3 };
-NS_SWIFT_NAME(NumberFormatter)
-@interface NSNumberFormatter : NSObject
-@property NSNumberFormatterStyle numberStyle; @property BOOL usesGroupingSeparator;
-@property (copy) NSString *groupingSeparator, *decimalSeparator; @property NSUInteger minimumFractionDigits, maximumFractionDigits;
-- (nullable NSString *)stringFromNumber:(NSNumber *)n; - (nullable NSNumber *)numberFromString:(NSString *)s;
-+ (NSString *)localizedStringFromNumber:(NSNumber *)n numberStyle:(NSNumberFormatterStyle)s;
-@end
+@class NSNumberFormatter;
 
 @interface NSMutableCharacterSet : NSCharacterSet <NSCopying>
 - (void)formUnionWithCharacterSet:(NSCharacterSet *)o; - (void)addCharactersInString:(NSString *)s;
@@ -1479,6 +1471,27 @@ NS_SWIFT_NAME(Formatter)
 - (nullable NSString *)editingStringForObjectValue:(id)obj;
 - (BOOL)getObjectValue:(out id *)obj forString:(NSString *)string errorDescription:(out NSString * _Nullable * _Nullable)error;
 @end
+typedef NSUInteger NSNumberFormatterStyle;
+enum { NSNumberFormatterNoStyle=0, NSNumberFormatterDecimalStyle=1, NSNumberFormatterCurrencyStyle=2, NSNumberFormatterPercentStyle=3 };
+NS_SWIFT_NAME(NumberFormatter)
+@interface NSNumberFormatter : NSFormatter
+@property NSNumberFormatterStyle numberStyle; @property BOOL usesGroupingSeparator, allowsFloats;
+@property (null_resettable, copy) NSLocale *locale;
+@property (copy) NSString *groupingSeparator, *decimalSeparator, *currencySymbol;
+@property NSUInteger groupingSize, minimumIntegerDigits, maximumIntegerDigits, minimumFractionDigits, maximumFractionDigits;
+@property (nullable, copy) NSNumber *minimum, *maximum;
+- (nullable NSString *)stringFromNumber:(NSNumber *)n; - (nullable NSNumber *)numberFromString:(NSString *)s;
++ (NSString *)localizedStringFromNumber:(NSNumber *)n numberStyle:(NSNumberFormatterStyle)s;
+@end
+/* Human-readable conjunction list formatting. */
+NS_SWIFT_NAME(ListFormatter)
+@interface NSListFormatter : NSFormatter
+@property (null_resettable, copy) NSLocale *locale;
+@property (nullable, copy) NSFormatter *itemFormatter;
++ (NSString *)localizedStringByJoiningStrings:(NSArray<NSString *> *)strings;
+- (nullable NSString *)stringForObjectValue:(nullable id)obj;
+- (nullable NSString *)stringFromItems:(NSArray *)items;
+@end
 typedef NS_ENUM(NSUInteger, NSDateFormatterStyle) {
     NSDateFormatterNoStyle NS_SWIFT_NAME(none) = 0, NSDateFormatterShortStyle NS_SWIFT_NAME(short) = 1,
     NSDateFormatterMediumStyle NS_SWIFT_NAME(medium) = 2, NSDateFormatterLongStyle NS_SWIFT_NAME(long) = 3,
@@ -1498,6 +1511,27 @@ NS_SWIFT_NAME(DateFormatter)
 + (NSString *)localizedStringFromDate:(NSDate *)date dateStyle:(NSDateFormatterStyle)dstyle timeStyle:(NSDateFormatterStyle)tstyle;
 + (nullable NSString *)dateFormatFromTemplate:(NSString *)tmplate options:(NSUInteger)opts locale:(nullable NSLocale *)locale;
 - (void)setLocalizedDateFormatFromTemplate:(NSString *)dateFormatTemplate;
+@end
+typedef NS_ENUM(NSInteger, NSFormattingContext) {
+    NSFormattingContextUnknown=0, NSFormattingContextDynamic=1, NSFormattingContextStandalone=2,
+    NSFormattingContextListItem=3, NSFormattingContextBeginningOfSentence=4, NSFormattingContextMiddleOfSentence=5
+};
+typedef NS_ENUM(NSInteger, NSRelativeDateTimeFormatterUnitsStyle) {
+    NSRelativeDateTimeFormatterUnitsStyleFull=0, NSRelativeDateTimeFormatterUnitsStyleSpellOut=1,
+    NSRelativeDateTimeFormatterUnitsStyleShort=2, NSRelativeDateTimeFormatterUnitsStyleAbbreviated=3
+};
+typedef NS_ENUM(NSInteger, NSRelativeDateTimeFormatterDateTimeStyle) {
+    NSRelativeDateTimeFormatterDateTimeStyleNumeric=0, NSRelativeDateTimeFormatterDateTimeStyleNamed=1
+};
+@interface NSRelativeDateTimeFormatter : NSFormatter
+@property (null_resettable, copy) NSLocale *locale;
+@property (null_resettable, copy) NSCalendar *calendar;
+@property NSRelativeDateTimeFormatterUnitsStyle unitsStyle;
+@property NSRelativeDateTimeFormatterDateTimeStyle dateTimeStyle;
+@property NSFormattingContext formattingContext;
+- (NSString *)localizedStringForDate:(NSDate *)date relativeToDate:(NSDate *)referenceDate;
+- (NSString *)localizedStringFromTimeInterval:(NSTimeInterval)interval;
+- (NSString *)localizedStringFromDateComponents:(NSDateComponents *)components;
 @end
 typedef NS_OPTIONS(NSUInteger, NSISO8601DateFormatOptions) {
     NSISO8601DateFormatWithYear = 1, NSISO8601DateFormatWithMonth = 2, NSISO8601DateFormatWithWeekOfYear = 4,

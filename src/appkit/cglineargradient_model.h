@@ -24,16 +24,19 @@ static inline bool mw_gradient_stops(MWGradientStop*out,const double*v,const dou
 /* Interpolate ordinary represented components, then premultiply.
  * Duplicate locations define a discontinuity; nearest endpoints extend
  * to 0 or 1 when not explicitly supplied. */
-static inline void mw_gradient_sample(const MWGradientStop*s,size_t n,double t,float out[4]){
+static inline void mw_gradient_components(const MWGradientStop*s,size_t n,double t,double out[4]){
     t=mw_gradient_clamp(t);
     size_t lo=0,hi=n;
     while(lo<hi){size_t mid=lo+(hi-lo)/2;if(s[mid].t<=t)lo=mid+1;else hi=mid;}
     size_t a=lo?lo-1:0,b=lo<n?lo:n-1;
     double u=a==b||t<s[a].t?0:(t-s[a].t)/(s[b].t-s[a].t);
     u=mw_gradient_clamp(u);
-    double alpha=s[a].rgba[3]+u*(s[b].rgba[3]-s[a].rgba[3]);
-    for(int k=0;k<3;k++)out[k]=(float)((s[a].rgba[k]+u*(s[b].rgba[k]-s[a].rgba[k]))*alpha);
-    out[3]=(float)alpha;
+    for(int k=0;k<4;k++)out[k]=s[a].rgba[k]+u*(s[b].rgba[k]-s[a].rgba[k]);
+}
+static inline void mw_gradient_sample(const MWGradientStop*s,size_t n,double t,float out[4]){
+    double c[4]; mw_gradient_components(s,n,t,c);
+    for(int k=0;k<3;k++)out[k]=(float)(c[k]*c[3]);
+    out[3]=(float)c[3];
 }
 /* Apply inverse pixel-to-user map before projecting onto the gradient. */
 static inline bool mw_gradient_project(double sx,double sy,double ex,double ey,

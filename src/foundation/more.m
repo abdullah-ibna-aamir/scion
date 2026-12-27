@@ -391,7 +391,7 @@ NSString *const NSUndoManagerCheckpointNotification = @"NSUndoManagerCheckpointN
 - (void)dealloc { [actions release]; [name release]; [super dealloc]; }
 @end
 /* one undo action: an invocation, a block, or target + selector + object */
-@interface _MWUndoAction : NSObject { @public id target; SEL sel; id obj; NSInvocation *inv; void (^block)(id); } @end
+@interface _MWUndoAction : NSObject { @public id target; SEL sel; id obj; NSInvocation *inv; void (^block)(id); BOOL discardable; } @end
 @implementation _MWUndoAction
 - (void)dealloc { [obj release]; [inv release]; if (block) _Block_release(block); [super dealloc]; }
 - (void)perform {
@@ -413,14 +413,14 @@ NSString *const NSUndoManagerCheckpointNotification = @"NSUndoManagerCheckpointN
 @end
 @implementation NSUndoManager {
     NSMutableArray *_undo, *_redo; _MWUndoGroup *_open; NSInteger _disabled; BOOL _undoing, _redoing, _groupsByEvent, _autoGroup;
-    NSUInteger _levels; NSString *_pendingName; _MWUndoProxy *_proxy; NSArray *_modes;
+    NSUInteger _levels; BOOL _replayingDiscardable; NSString *_pendingName; _MWUndoProxy *_proxy; NSArray *_modes;
 }
 - (instancetype)init {
     _undo = [[NSMutableArray alloc] init]; _redo = [[NSMutableArray alloc] init]; _groupsByEvent = YES;
     _proxy = [_MWUndoProxy alloc]; _proxy->mgr = self;
     return self;
 }
-- (void)dealloc { [_undo release]; [_redo release]; [_open release]; [_pendingName release]; [_proxy release]; [_modes release]; [super dealloc]; }
+- (void)dealloc { [_undo release]; [_redo release]; while(_open){_MWUndoGroup *g=_open;_open=g->parent;g->parent=nil;[g release];} [_pendingName release]; [_proxy release]; [_modes release]; [super dealloc]; }
 - (void)_post:(NSString *)n { [[NSNotificationCenter defaultCenter] postNotificationName:n object:self]; }
 - (void)beginUndoGrouping {
     _MWUndoGroup *g = [[_MWUndoGroup alloc] init];
@@ -435,9 +435,10 @@ NSString *const NSUndoManagerCheckpointNotification = @"NSUndoManagerCheckpointN
     else if ([g->actions count]) {
         NSMutableArray *stack = _undoing ? _redo : _undo;
         [stack addObject:g];
-        if (_levels && [stack count] > _levels) [stack removeObjectAtIndex:0];
+        if(_levels)while([stack count]>_levels)[stack removeObjectAtIndex:0];
     }
     [g release];
+    if(!_open){[_pendingName release];_pendingName=nil;}
     [self _post:NSUndoManagerDidCloseUndoGroupNotification];
 }
 - (NSInteger)groupingLevel { NSInteger n = 0; for (_MWUndoGroup *g = _open; g; g = g->parent) n++; return n; }
@@ -451,6 +452,7 @@ NSString *const NSUndoManagerCheckpointNotification = @"NSUndoManagerCheckpointN
         [self performSelector:@selector(_mwCloseAutoGroup) withObject:nil afterDelay:0];
     }
     if (_pendingName && !_open->name) { _open->name = [_pendingName copy]; }
+    if(_undoing||_redoing)a->discardable=_replayingDiscardable;
     [_open->actions addObject:a];
     if (!_undoing && !_redoing) [_redo removeAllObjects];
 }
@@ -465,12 +467,19 @@ NSString *const NSUndoManagerCheckpointNotification = @"NSUndoManagerCheckpointN
     [self _mwAdd:a];
 }
 - (id)prepareWithInvocationTarget:(id)t { _proxy->target = t; return _proxy; }
-static void run_group(_MWUndoGroup *g) {
-    for (id a in [g->actions reverseObjectEnumerator]) { if ([a isKindOfClass:[_MWUndoGroup class]]) run_group(a); else [a perform]; }
+/* Preserve the source action's discardability for ordinary inverse
+ * registrations while replaying the existing grouped action model. */
+- (void)_mwRunGroup:(_MWUndoGroup *)g {
+    for(id action in [g->actions reverseObjectEnumerator]){
+        if([action isKindOfClass:[_MWUndoGroup class]])[self _mwRunGroup:action];
+        else{_replayingDiscardable=((_MWUndoAction *)action)->discardable;[action perform];}
+    }
+    _replayingDiscardable=NO;
 }
 - (void)undo {
     [self _mwCloseAutoGroup];
-    if (_open) [NSException raise:NSInternalInconsistencyException format:@"undo was called with too many nested undo groups"];
+    if ([self groupingLevel]>1) [NSException raise:NSInternalInconsistencyException format:@"undo was called with too many nested undo groups"];
+    if(_open)[self endUndoGrouping];
     [self undoNestedGroup];
 }
 - (void)undoNestedGroup {
@@ -480,8 +489,7 @@ static void run_group(_MWUndoGroup *g) {
     [_undo removeLastObject];
     _undoing = YES;
     [self beginUndoGrouping]; [self setActionName:g->name ?: @""];
-    _open->name = [g->name copy];
-    run_group(g);
+    [self _mwRunGroup:g];
     [self endUndoGrouping];
     _undoing = NO;
     [g release];
@@ -496,41 +504,88 @@ static void run_group(_MWUndoGroup *g) {
     _redoing = YES;
     [self beginUndoGrouping];
     _open->name = [g->name copy];
-    run_group(g);
+    [self _mwRunGroup:g];
     [self endUndoGrouping];
     _redoing = NO;
     [g release];
     [self _post:NSUndoManagerDidRedoChangeNotification];
 }
-- (BOOL)canUndo { return [_undo count] > 0 || (_open && [_open->actions count] && _autoGroup); }
+- (BOOL)canUndo {
+    if([_undo count])return YES;
+    if(!_undoing&&!_redoing)for(_MWUndoGroup *g=_open;g;g=g->parent)if([g->actions count])return YES;
+    return NO;
+}
 - (BOOL)canRedo { return [_redo count] > 0; }
 - (BOOL)isUndoing { return _undoing; }
 - (BOOL)isRedoing { return _redoing; }
 - (void)disableUndoRegistration { _disabled++; }
-- (void)enableUndoRegistration { _disabled--; }
+- (void)enableUndoRegistration { if(!_disabled){[NSException raise:NSInternalInconsistencyException format:@"enableUndoRegistration without a matching disable"];return;} _disabled--; }
 - (BOOL)isUndoRegistrationEnabled { return _disabled <= 0; }
 - (BOOL)groupsByEvent { return _groupsByEvent; }
 - (void)setGroupsByEvent:(BOOL)b { _groupsByEvent = b; }
 - (NSUInteger)levelsOfUndo { return _levels; }
-- (void)setLevelsOfUndo:(NSUInteger)n { _levels = n; }
+- (void)setLevelsOfUndo:(NSUInteger)n {
+    _levels=n;if(!n)return;
+    while([_undo count]>n)[_undo removeObjectAtIndex:0];
+    while([_redo count]>n)[_redo removeObjectAtIndex:0];
+}
 - (NSArray *)runLoopModes { return _modes ?: @[NSDefaultRunLoopMode]; }
 - (void)setRunLoopModes:(NSArray *)m { [_modes release]; _modes = [m copy]; }
-- (void)removeAllActions { [_undo removeAllObjects]; [_redo removeAllObjects]; [_open release]; _open = nil; _autoGroup = NO; }
-static void strip_target(NSMutableArray *stack, id t) {
-    for (_MWUndoGroup *g in stack)
-        for (NSInteger i = (NSInteger)[g->actions count] - 1; i >= 0; i--) { _MWUndoAction *a = g->actions[(NSUInteger)i]; if ([a isKindOfClass:[_MWUndoAction class]] && a->target == t) [g->actions removeObjectAtIndex:(NSUInteger)i]; }
+- (void)removeAllActions {
+    [_undo removeAllObjects];[_redo removeAllObjects];
+    while(_open){_MWUndoGroup *g=_open;_open=g->parent;g->parent=nil;[g release];}
+    _autoGroup=NO;_disabled=0;[_pendingName release];_pendingName=nil;
 }
-- (void)removeAllActionsWithTarget:(id)t { strip_target(_undo, t); strip_target(_redo, t); }
+/* Recurse through nested groups, preserving relative order and dropping
+ * empty completed groups, so no phantom Undo/Redo menu item survives. */
+static void mw_strip_target(NSMutableArray *actions,id target){
+    for(NSUInteger i=[actions count];i;){
+        id item=[actions objectAtIndex:--i];
+        if([item isKindOfClass:[_MWUndoGroup class]]){
+            _MWUndoGroup *g=item;mw_strip_target(g->actions,target);
+            if(![g->actions count])[actions removeObjectAtIndex:i];
+        }else if([item isKindOfClass:[_MWUndoAction class]]&&((_MWUndoAction *)item)->target==target)
+            [actions removeObjectAtIndex:i];
+    }
+}
+- (void)removeAllActionsWithTarget:(id)t {
+    mw_strip_target(_undo,t);mw_strip_target(_redo,t);
+    for(_MWUndoGroup *g=_open;g;g=g->parent)mw_strip_target(g->actions,t);
+}
 - (void)setActionName:(NSString *)n { [_pendingName release]; _pendingName = [n copy]; if (_open) { [_open->name release]; _open->name = [n copy]; } }
-- (NSString *)undoActionName { _MWUndoGroup *g = _open && _autoGroup ? _open : [_undo lastObject]; return g ? g->name ?: @"" : @""; }   /* nothing to undo: "" */
+static _MWUndoGroup *mw_latest_open(_MWUndoGroup *g){for(;g;g=g->parent)if([g->actions count])return g;return nil;}
+- (NSString *)undoActionName { _MWUndoGroup *g = (!_undoing&&!_redoing?mw_latest_open(_open):nil) ?: [_undo lastObject]; return g ? g->name ?: @"" : @""; }
 - (NSString *)redoActionName { _MWUndoGroup *g = [_redo lastObject]; return g ? g->name ?: @"" : @""; }
 - (NSString *)undoMenuTitleForUndoActionName:(NSString *)n { return [n length] ? [@"Undo " stringByAppendingString:n] : @"Undo"; }
 - (NSString *)redoMenuTitleForUndoActionName:(NSString *)n { return [n length] ? [@"Redo " stringByAppendingString:n] : @"Redo"; }
 - (NSString *)undoMenuItemTitle { return [self undoMenuTitleForUndoActionName:[self undoActionName]]; }
 - (NSString *)redoMenuItemTitle { return [self redoMenuTitleForUndoActionName:[self redoActionName]]; }
-- (void)setActionIsDiscardable:(BOOL)d {}
-- (BOOL)undoActionIsDiscardable { return NO; }
-- (BOOL)redoActionIsDiscardable { return NO; }
+static BOOL mw_group_discardable(_MWUndoGroup *g){
+    if(!g||![g->actions count])return NO;
+    for(id item in g->actions){
+        if([item isKindOfClass:[_MWUndoGroup class]]){if(!mw_group_discardable(item))return NO;}
+        else if(!((_MWUndoAction *)item)->discardable)return NO;
+    }
+    return YES;
+}
+static _MWUndoAction *mw_last_action(_MWUndoGroup *g){
+    while(g&&[g->actions count]){
+        id item=[g->actions lastObject];
+        if([item isKindOfClass:[_MWUndoGroup class]])g=item;
+        else return item;
+    }
+    return nil;
+}
+- (void)setActionIsDiscardable:(BOOL)d {
+    if(_disabled)return;
+    _MWUndoGroup *g=mw_latest_open(_open) ?: [(_undoing?_redo:_undo) lastObject];
+    _MWUndoAction *a=mw_last_action(g);if(a)a->discardable=d;
+}
+- (BOOL)undoActionIsDiscardable {
+    _MWUndoGroup *g=(!_undoing&&!_redoing?mw_latest_open(_open):nil) ?: [_undo lastObject];
+    return mw_group_discardable(g);
+}
+- (BOOL)redoActionIsDiscardable { return mw_group_discardable([_redo lastObject]); }
 @end
 
 /* ======================================================================= NSSortDescriptor */

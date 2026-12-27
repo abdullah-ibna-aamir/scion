@@ -1,0 +1,3 @@
+# Nested menu model validation
+
+Ordinary explicit-target validation via menu update, validation method precedence, checked state and title, delegate-added item updates, manual autoenable-off state, removal during validation, rejected shared/cyclic submenu ownership and valid detach/reattach. Apple's [Enabling Menu Items](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/MenuList/Articles/EnablingMenuItems.html) describes validation and dynamic state/title; [submenu](https://developer.apple.com/documentation/appkit/nsmenuitem/submenu) requires rejecting an existing supermenu. No application, event dispatch, keyboard, popup rendering or target actions executed. Expected exit 0, MENU NESTED MODEL UPDATE OK.
