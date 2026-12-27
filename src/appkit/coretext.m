@@ -36,6 +36,10 @@ K(kCTFontVariationAxisMinimumValueKey, "CTFontVariationAxisMinimumValue")
 K(kCTFontCopyrightNameKey, "CTFontCopyrightName") K(kCTFontFamilyNameKey, "CTFontFamilyName") K(kCTFontSubFamilyNameKey, "CTFontSubFamilyName")
 K(kCTFontStyleNameKey, "CTFontStyleName") K(kCTFontUniqueNameKey, "CTFontUniqueName") K(kCTFontFullNameKey, "CTFontFullName")
 K(kCTFontVersionNameKey, "CTFontVersionName") K(kCTFontPostScriptNameKey, "CTFontPostScriptName")
+K(kCTFontTrademarkNameKey, "CTFontTrademarkName") K(kCTFontManufacturerNameKey, "CTFontManufacturerName")
+K(kCTFontDesignerNameKey, "CTFontDesignerName") K(kCTFontDescriptionNameKey, "CTFontDescriptionName")
+K(kCTFontVendorURLNameKey, "CTFontVendorURLName") K(kCTFontDesignerURLNameKey, "CTFontDesignerURLName")
+K(kCTFontLicenseNameKey, "CTFontLicenseName") K(kCTFontLicenseURLNameKey, "CTFontLicenseURLName")
 K(kCTFrameProgressionAttributeName, "CTFrameProgression") K(kCTFramePathFillRuleAttributeName, "CTFramePathFillRule")
 K(kCTFramePathWidthAttributeName, "CTFramePathWidth")
 #undef K
@@ -56,12 +60,36 @@ static inline BOOL CFStringIsSurrogateHighCharacter(unichar c) { return c >= 0xD
 static inline BOOL CFStringIsSurrogateLowCharacter(unichar c) { return c >= 0xDC00 && c <= 0xDFFF; }
 
 /* ======================================================================= runs and lines */
+#include "coretext_line_extent.h"
+#include "coretext_typesetter_model.h"
+#include "coretext_tab_model.h"
+#include "coretext_font_query.h"
+#include "coretext_run_slice.h"
+#include "coretext_ink_extent.h"
+#include "coretext_justification.h"
+#include "coretext_paragraph_spacing.h"
+#include "coretext_frame_measure.h"
+#include "coretext_name_table.h"
+#include "coretext_font_copy_model.h"
+#include "coretext_post_table.h"
+#include "coretext_cgfont_model.h"
+@interface NSParagraphStyle (MWCoreTextSpacing)
+- (CGFloat)_mwMinimumLineSpacing;
+- (CGFloat)_mwMaximumLineSpacing;
+- (CGFloat)_mwLineSpacingAdjustment;
+@end
+@interface NSMutableParagraphStyle (MWCoreTextSpacing)
+- (void)_mwSetMinimumLineSpacing:(CGFloat)v;
+- (void)_mwSetMaximumLineSpacing:(CGFloat)v;
+- (void)_mwSetLineSpacingAdjustment:(CGFloat)v;
+@end
 @interface _MWCTRun : NSObject { @public
     NSDictionary *attrs; NSFont *font; NSString *text;   /* text: what is drawn (line breaks and tabs left out) */
     CGColorRef color;                                    /* NULL: the context's fill color */
     CFRange range; CFIndex n;
     CGGlyph *glyphs; unichar *chars; CGPoint *pos; CGSize *adv; CFIndex *idx;
     CGFloat x, width, ascent, descent, baseline;
+    BOOL positioned; /* explicit inter-word gaps; draw at stored positions */
 }
 @end
 @implementation _MWCTRun
@@ -101,6 +129,19 @@ static NSParagraphStyle *para_at(NSAttributedString *s, NSUInteger i) {
     return p ? p : [NSParagraphStyle defaultParagraphStyle];
 }
 static CGFloat tab_interval(NSParagraphStyle *p) { return p.defaultTabInterval > 0 ? p.defaultTabInterval : 28; }
+static CGFloat tab_advance(NSParagraphStyle *p, CGFloat position) {
+    double chosen = INFINITY;
+    BOOL left = NO;
+    for (NSTextTab *tab in p.tabStops) {
+        if (![tab isKindOfClass:[NSTextTab class]]) continue;
+        double next = mw_ct_tab_candidate(position, chosen, tab.location);
+        if (next < chosen) {
+            chosen = next;
+            left = tab.alignment == NSTextAlignmentLeft;
+        }
+    }
+    return mw_ct_tab_advance_for_stop(position, chosen, left, tab_interval(p));
+}
 
 /* the advance of each character: one host measurement per character and font, kept in lazy 1 KB sparse pages
  * (256 pages of 256 atomic float-bit slots across BMP) per font, plus kerning.
@@ -150,7 +191,7 @@ static _MWAdvanceTable *advance_table(NSFont *f) {
 static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, CGFloat pen, NSParagraphStyle *p, _MWAdvanceTable *table) {
     unichar c = [s characterAtIndex:i];
     if (is_newline(c)) return 0;
-    if (c == '\t') { CGFloat t = tab_interval(p); return (floor(pen / t) + 1) * t - pen; }
+    if (c == '\t') return tab_advance(p, pen);
     if (CFStringIsSurrogateLowCharacter(c) && i > 0 && CFStringIsSurrogateHighCharacter([s characterAtIndex:i - 1])) return 0;
     if (CFStringIsSurrogateHighCharacter(c) && i + 1 < [s length] &&
         CFStringIsSurrogateLowCharacter([s characterAtIndex:i + 1]))
@@ -191,7 +232,7 @@ static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, 
 }
 
 /* a run of characters [r] with attributes a, starting at pen x within its line */
-static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CGFloat x) {
+static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CGFloat x, CGFloat offset) {
     _MWCTRun *run = [[[_MWCTRun alloc] init] autorelease];
     NSString *s = as.string;
     run->attrs = [a retain]; run->font = [attr_font(a) retain]; run->color = attr_color(a);
@@ -207,7 +248,7 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
     for (NSUInteger k = 0; k < r.length; k++) {
         NSUInteger i = r.location + k;
         unichar c = [s characterAtIndex:i];
-        CGFloat w = char_advance(s, i, run->font, kern, x + pen, p, table);
+        CGFloat w = char_advance(s, i, run->font, kern, offset + x + pen, p, table);
         run->chars[k] = is_newline(c) || c == '\t' ? 0xFFFF : c;
         /* Preserve the UTF-16 slots used by selection geometry, but map a complete scalar
          * to the same bundled glyph ID as CTFontGetGlyphsForCharacters. */
@@ -241,11 +282,17 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
     run->baseline = [a[(id)kCTBaselineOffsetAttributeName] doubleValue] + [a[kBaselineNS] doubleValue]
                   + [a[(id)kCTSuperscriptAttributeName] intValue] * run->font.pointSize * 0.33;
     run->ascent = ascent; run->descent = descent;
+    /* Public run positions are relative to the containing line. Finish the
+     * geometry once, after local advance rescaling and baseline calculation. */
+    for (CFIndex j = 0; j < run->n; j++) {
+        run->pos[j].x += x;
+        run->pos[j].y = run->baseline;
+    }
     return run;
 }
 
 /* a line of the characters in r: one run per attribute run */
-static _MWCTLine *make_line(NSAttributedString *as, NSRange r) {
+static _MWCTLine *make_line_at_offset(NSAttributedString *as, NSRange r, CGFloat offset) {
     _MWCTLine *line = [[[_MWCTLine alloc] init] autorelease];
     NSMutableArray *runs = [NSMutableArray array];
     __block CGFloat x = 0;
@@ -258,15 +305,15 @@ static _MWCTLine *make_line(NSAttributedString *as, NSRange r) {
         if (lo > r.location && inside_scalar(string, lo)) lo++;
         if (hi < NSMaxRange(r) && inside_scalar(string, hi)) hi++;
         if (lo >= hi) return;
-        _MWCTRun *run = make_run(as, NSMakeRange(lo, hi - lo), a, x);
+        _MWCTRun *run = make_run(as, NSMakeRange(lo, hi - lo), a, x, offset);
         x += run->width;
         [runs addObject:run];
     }];
     line->runs = [runs retain]; line->range = CFRangeMake((CFIndex)r.location, (CFIndex)r.length); line->width = x;
-    for (_MWCTRun *run in runs) {
-        line->ascent = fmax(line->ascent, run->ascent + run->baseline);
-        line->descent = fmax(line->descent, run->descent - run->baseline);
-    }
+    MWCTVerticalExtent extent = {0, 0};
+    for (_MWCTRun *run in runs)
+        extent = mw_ct_extent_add(extent, run->ascent, run->descent, run->baseline);
+    line->ascent = extent.ascent; line->descent = extent.descent;
     if (![runs count] || line->ascent + line->descent <= 0) {   /* an empty line has the height of its font */
         CGFloat a, d; mw_font_metrics(attr_font([as length] ? [as attributesAtIndex:MIN(r.location, [as length] - 1) effectiveRange:NULL] : @{}), &a, &d);
         line->ascent = a; line->descent = d;
@@ -281,13 +328,14 @@ static _MWCTLine *make_line(NSAttributedString *as, NSRange r) {
     }
     return line;
 }
+static _MWCTLine *make_line(NSAttributedString *as, NSRange r) { return make_line_at_offset(as, r, 0); }
 
 /* ======================================================================= breaking lines */
 static BOOL break_after(unichar c) { return c == ' ' || c == '\t' || c == '-' || c == 0x2010 || c == 0x2013 || c == 0x200B || c == 0x3000; }
 static BOOL cjk(unichar c) { return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF); }
 /* how many characters from start fit in width: up to a line break, else to the last place a line may break (cluster:
  * any character) that fits; at least one character. White space at the end of a line does not count. */
-static CFIndex suggest_break(NSAttributedString *as, CFIndex start, double width, BOOL cluster) {
+static CFIndex suggest_break_at_offset(NSAttributedString *as, CFIndex start, double width, BOOL cluster, CGFloat offset) {
     NSString *s = as.string;
     CFIndex n = (CFIndex)[s length], last = -1;
     CGFloat pen = 0;
@@ -297,7 +345,7 @@ static CFIndex suggest_break(NSAttributedString *as, CFIndex start, double width
         unichar c = [s characterAtIndex:(NSUInteger)i];
         if (is_newline(c)) return i + 1 - start + (c == '\r' && i + 1 < n && [s characterAtIndex:(NSUInteger)i + 1] == '\n');
         if (!NSLocationInRange((NSUInteger)i, ar)) { a = [as attributesAtIndex:(NSUInteger)i effectiveRange:&ar]; f = attr_font(a); kern = [a[NSKernAttributeName] doubleValue]; table = advance_table(f); }
-        CGFloat w = char_advance(s, (NSUInteger)i, f, kern, pen, p, table);
+        CGFloat w = char_advance(s, (NSUInteger)i, f, kern, offset + pen, p, table);
         BOOL space = c == ' ' || c == '\t' || c == 0x3000;
         BOOL continuation = i > start && CFStringIsSurrogateLowCharacter(c) &&
                             CFStringIsSurrogateHighCharacter([s characterAtIndex:(NSUInteger)i-1]);
@@ -311,6 +359,9 @@ static CFIndex suggest_break(NSAttributedString *as, CFIndex start, double width
         if (break_after(c) || cjk(c) || (i + 1 < n && cjk([s characterAtIndex:(NSUInteger)i + 1]))) last = i + 1;
     }
     return n - start;
+}
+static CFIndex suggest_break(NSAttributedString *as, CFIndex start, double width, BOOL cluster) {
+    return suggest_break_at_offset(as, start, width, cluster, 0);
 }
 
 /* ======================================================================= typesetters, framesetters, frames */
@@ -331,18 +382,18 @@ static CGFloat flush_factor(NSTextAlignment a) { return a == NSTextAlignmentRigh
 
 static _MWCTLine *truncated_line(_MWCTLine *l, double width, CTLineTruncationType type, _MWCTLine *token, NSAttributedString *src);
 /* lines of s[r] in a box width wide and (height > 0) that high, top first; origins: baselines from the box's bottom */
-static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat height, CGPoint **origins_out, NSUInteger *end_out) {
+static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat height, CGPoint **origins_out, NSUInteger *end_out, MWCTFrameMeasure *measurement, BOOL exactFit) {
     NSMutableArray *lines = [NSMutableArray array];
     NSMutableData *origins = [NSMutableData data];
     NSString *str = s.string;
-    CGFloat top = height > 0 ? height : 0, y = top;
+    CGFloat top = !measurement && height > 0 ? height : 0, y = top;
     NSUInteger i = r.location, end = NSMaxRange(r);
     BOOL first = YES;
     while (i < end || (first && !r.length)) {
         NSParagraphStyle *p = para_at(s, i);
         BOOL starts = i == 0 || is_newline([str characterAtIndex:i - 1]);
         CGFloat indent = starts ? p.firstLineHeadIndent : p.headIndent;
-        CGFloat right = p.tailIndent > 0 ? p.tailIndent : width + p.tailIndent, avail = fmax(1, right - indent);
+        CGFloat right = p.tailIndent > 0 ? p.tailIndent : width + p.tailIndent, avail = fmax(exactFit?0:1, right - indent);
         NSLineBreakMode mode = p.lineBreakMode;
         BOOL one_line = mode == NSLineBreakByClipping || mode == NSLineBreakByTruncatingHead || mode == NSLineBreakByTruncatingTail || mode == NSLineBreakByTruncatingMiddle;
         CFIndex n = r.length ? suggest_break(s, (CFIndex)i, one_line ? 1e18 : avail, mode == NSLineBreakByCharWrapping) : 0;
@@ -359,18 +410,33 @@ static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat
         if (p.maximumLineHeight > 0 && h > p.maximumLineHeight) { asc -= h - p.maximumLineHeight; h = p.maximumLineHeight; }
         CGFloat before = first ? 0 : (starts ? p.paragraphSpacingBefore : 0);
         CGFloat base = y - before - asc;
-        if (height > 0 && base - desc < -0.5 && !first) break;   /* the box is full */
-        if (height > 0 && base - desc < -0.5 && first && h > height + 0.5) break;
+        if(exactFit) {
+            /* Both public frame creation and suggested-size measurement use
+             * the same ordinary rectangular fit criterion. Measurement uses
+             * a natural top of zero; drawing uses the real public frame top.
+             * The internal editable layout keeps its historical progress and
+             * tolerance rules. */
+            CGFloat visible=fmax(0,line->width-line->trailing);
+            CGFloat usedHeight=top-base+desc+line->leading;
+            if(height>0&&usedHeight>height+0.000001)break;
+            if(!one_line && visible>avail+0.000001)break;
+            if(measurement)mw_ct_frame_measure_add(measurement,indent,p.tailIndent,
+                one_line?fmin(visible,avail):visible,usedHeight);
+        } else {
+            if (height > 0 && base - desc < -0.5 && !first) break;
+            if (height > 0 && base - desc < -0.5 && first && h > height + 0.5) break;
+        }
         [lines addObject:line];
-        CGPoint o = CGPointMake(indent + flush_offset(line, flush_factor(p.alignment), avail), base);
+        CGPoint o = CGPointMake(indent + (measurement ? 0 : flush_offset(line, flush_factor(p.alignment), avail)), base);
         [origins appendBytes:&o length:sizeof o];
         i += (NSUInteger)n;
         BOOL ends = n > 0 && is_newline([str characterAtIndex:i - 1]);
-        y = base - desc - line->leading - p.lineSpacing - (ends ? p.paragraphSpacing : 0);
+        y = base - desc - mw_ct_paragraph_gap(line->leading,p.lineSpacing,[p _mwLineSpacingAdjustment],
+            [p _mwMinimumLineSpacing],[p _mwMaximumLineSpacing],ends,p.paragraphSpacing);
         first = NO;
         if (!n) break;
     }
-    if (height <= 0 && lines.count) {   /* unbounded: baselines were placed down from 0; the box's bottom is the last line's */
+    if (!measurement && height <= 0 && lines.count) {   /* unbounded: baselines were placed down from 0; the box's bottom is the last line's */
         CGPoint *o = (CGPoint *)[origins mutableBytes];
         _MWCTLine *last = [lines lastObject];
         CGFloat shift = -(o[lines.count - 1].y - last->descent - last->leading);
@@ -382,66 +448,80 @@ static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat
 }
 
 /* ======================================================================= drawing */
-/* a line with its baseline's left end at the origin of `place` (text space -> user space) */
-static void draw_line_runs(CGContextRef c, _MWCTLine *l, CGAffineTransform place, CFRange only) {
-    for (_MWCTRun *run in l->runs) {
-        if (only.length && (run->range.location + run->n <= only.location || run->range.location >= only.location + only.length)) continue;
-        CGColorRef bg = any_color(run->attrs, (id)kCTBackgroundColorAttributeName, kBackgroundNS);
-        if (bg) {
-            CGRect r = CGRectApplyAffineTransform(CGRectMake(run->x, -run->descent + run->baseline, run->width, run->ascent + run->descent), place);
-            CGContextSaveGState(c); CGContextSetFillColorWithColor(c, bg); CGContextFillRect(c, r); CGContextRestoreGState(c);
+/* Draw an ordinary glyph-slot slice at the original line-relative positions.
+ * The full-line path retains existing whole-string shaping when possible. */
+static void draw_run_slice(CGContextRef c, _MWCTRun *run, CGAffineTransform place,
+                           CFIndex from, CFIndex end, CGFloat trailing) {
+    if (from >= end) return;
+    BOOL whole = from == 0 && end == run->n;
+    CGFloat x = whole ? run->x : run->pos[from].x;
+    CGFloat right = end < run->n ? run->pos[end].x : run->x + run->width;
+    CGFloat width = whole ? run->width : mw_ct_run_slice_width(x, right);
+    CGColorRef bg = any_color(run->attrs, (id)kCTBackgroundColorAttributeName, kBackgroundNS);
+    if (bg && width > 0) {
+        CGRect r = CGRectApplyAffineTransform(CGRectMake(x, -run->descent + run->baseline, width, run->ascent + run->descent), place);
+        CGContextSaveGState(c); CGContextSetFillColorWithColor(c, bg); CGContextFillRect(c, r); CGContextRestoreGState(c);
+    }
+    CGPoint p = CGPointApplyAffineTransform(CGPointMake(x, run->baseline), place);
+    if (mw_bfont_enabled() && (!whole || run->positioned || [run->attrs[NSKernAttributeName] doubleValue] != 0)) {
+        /* Partial runs use existing glyph positions instead of reshaping a
+         * substring. The backend maps one scalar to one drawable glyph. */
+        NSMutableData *glyphData = [NSMutableData dataWithLength:(NSUInteger)(end-from) * sizeof(CGGlyph)];
+        NSMutableData *posData = [NSMutableData dataWithLength:(NSUInteger)(end-from) * sizeof(CGPoint)];
+        CGGlyph *glyphs = [glyphData mutableBytes];
+        CGPoint *positions = [posData mutableBytes];
+        size_t count = 0;
+        for (CFIndex k = from; k < end; k++) {
+            if (!mw_ct_run_drawable_slot(run->chars[k], k ? run->chars[k-1] : 0, k > 0)) continue;
+            glyphs[count] = run->glyphs[k];
+            positions[count++] = CGPointApplyAffineTransform(run->pos[k], place);
         }
-        CGPoint p = CGPointApplyAffineTransform(CGPointMake(run->x, run->baseline), place);
-        if (mw_bfont_enabled() && [run->attrs[NSKernAttributeName] doubleValue] != 0) {
-            /* The bundled backend maps one scalar to one glyph. Draw at the
-             * advances already exposed to hit-testing instead of using the
-             * backend's unspaced whole-string drawing path. */
-            NSMutableData *glyphData = [NSMutableData dataWithLength:(NSUInteger)run->n * sizeof(CGGlyph)];
-            NSMutableData *posData = [NSMutableData dataWithLength:(NSUInteger)run->n * sizeof(CGPoint)];
-            CGGlyph *glyphs = [glyphData mutableBytes];
-            CGPoint *positions = [posData mutableBytes];
-            size_t count = 0;
-            for (CFIndex k = 0; k < run->n; k++) {
-                if (run->chars[k] == 0xFFFF ||
-                    (k && CFStringIsSurrogateLowCharacter(run->chars[k]) &&
-                          CFStringIsSurrogateHighCharacter(run->chars[k-1]))) continue;
-                glyphs[count] = run->glyphs[k];
-                positions[count++] = CGPointApplyAffineTransform(CGPointMake(run->x + run->pos[k].x, run->baseline), place);
-            }
+        if (count) {
             CGContextSaveGState(c);
             CGContextSetTextMatrix(c, CGAffineTransformIdentity);
             if (run->color) CGContextSetFillColorWithColor(c, run->color);
             mw_bfont_draw(run->font, c, glyphs, positions, count);
             CGContextRestoreGState(c);
-        } else if (run->text) mw_draw_text_line(c, run->text, run->font, run->color, p);
-        else {   /* tabs: piece by piece */
-            for (CFIndex k = 0, from = 0; k <= run->n; k++) {
-                if (k < run->n && run->chars[k] != 0xFFFF) continue;
-                if (k > from) {
-                    unichar *u = malloc((size_t)(k - from) * sizeof *u);
-                    for (CFIndex j = from; j < k; j++) u[j - from] = run->chars[j];
-                    NSString *piece = [NSString stringWithCharacters:u length:(NSUInteger)(k - from)];
-                    free(u);
-                    mw_draw_text_line(c, piece, run->font, run->color, CGPointApplyAffineTransform(CGPointMake(run->x + run->pos[from].x, run->baseline), place));
-                }
-                from = k + 1;
+        }
+    } else if (whole && run->text && !run->positioned) mw_draw_text_line(c, run->text, run->font, run->color, p);
+    else {
+        /* Existing nonbundled whole-string renderer: preserve tab boundaries
+         * and use the original positions for each selected contiguous piece.
+         * A scalar's leading slot owns its full surrogate pair. */
+        CFIndex start = from, textEnd = end;
+        if (start > 0 && !mw_ct_run_drawable_slot(run->chars[start], run->chars[start-1], true) &&
+            run->chars[start] != 0xFFFF) start++;
+        if (textEnd < run->n && CFStringIsSurrogateHighCharacter(run->chars[textEnd-1]) &&
+            CFStringIsSurrogateLowCharacter(run->chars[textEnd])) textEnd++;
+        for (CFIndex k = start, piece = start; k <= textEnd; k++) {
+            if (k < textEnd && run->chars[k] != 0xFFFF && !(run->positioned && run->chars[k] == ' ')) continue;
+            if (k > piece) {
+                NSString *text = [NSString stringWithCharacters:run->chars + piece length:(NSUInteger)(k-piece)];
+                mw_draw_text_line(c, text, run->font, run->color, CGPointApplyAffineTransform(run->pos[piece], place));
             }
+            piece = k + 1;
         }
-        int ul = [run->attrs[NSUnderlineStyleAttributeName] intValue], st = [run->attrs[kStrikeNS] intValue];
-        CGFloat trail = 0;
-        if (run == [l->runs lastObject]) trail = fmin(l->trailing, run->width);
-        for (int k = 0; k < 2; k++) {
-            int style = k ? st : ul;
-            if (!(style & 0xff)) continue;
-            CGFloat th = (style & 0xff) == kCTUnderlineStyleThick ? 2 : 1, y = k ? run->ascent * 0.3 : -fmax(1, run->descent * 0.4);
-            CGColorRef uc = k ? NULL : any_color(run->attrs, (id)kCTUnderlineColorAttributeName, kUnderlineColorNS);
-            CGRect r = CGRectApplyAffineTransform(CGRectMake(run->x, run->baseline + y - th / 2, run->width - trail, th), place);
-            CGContextSaveGState(c);
-            if (uc || run->color) CGContextSetFillColorWithColor(c, uc ? uc : run->color);
-            CGContextFillRect(c, r);
-            if ((style & 0xff) == kCTUnderlineStyleDouble) CGContextFillRect(c, CGRectApplyAffineTransform(CGRectMake(run->x, run->baseline + y - th / 2 - 2, run->width - trail, th), place));
-            CGContextRestoreGState(c);
-        }
+    }
+    int ul = [run->attrs[NSUnderlineStyleAttributeName] intValue], st = [run->attrs[kStrikeNS] intValue];
+    CGFloat visible = fmax(0, width - (end == run->n ? fmin(trailing,width) : 0));
+    for (int k = 0; k < 2 && visible > 0; k++) {
+        int style = k ? st : ul;
+        if (!(style & 0xff)) continue;
+        CGFloat th = (style & 0xff) == kCTUnderlineStyleThick ? 2 : 1, y = k ? run->ascent * 0.3 : -fmax(1, run->descent * 0.4);
+        CGColorRef uc = k ? NULL : any_color(run->attrs, (id)kCTUnderlineColorAttributeName, kUnderlineColorNS);
+        CGRect r = CGRectApplyAffineTransform(CGRectMake(x, run->baseline + y - th / 2, visible, th), place);
+        CGContextSaveGState(c);
+        if (uc || run->color) CGContextSetFillColorWithColor(c, uc ? uc : run->color);
+        CGContextFillRect(c, r);
+        if ((style & 0xff) == kCTUnderlineStyleDouble) CGContextFillRect(c, CGRectApplyAffineTransform(CGRectMake(x, run->baseline + y - th / 2 - 2, visible, th), place));
+        CGContextRestoreGState(c);
+    }
+}
+/* A line with its baseline's left end at the origin of place. */
+static void draw_line_runs(CGContextRef c, _MWCTLine *l, CGAffineTransform place, CFRange only) {
+    for (_MWCTRun *run in l->runs) {
+        if (only.length && (run->range.location + run->n <= only.location || run->range.location >= only.location + only.length)) continue;
+        draw_run_slice(c, run, place, 0, run->n, run == [l->runs lastObject] ? l->trailing : 0);
     }
 }
 static CGAffineTransform text_place(CGContextRef c, CGFloat dx, CGFloat dy) {
@@ -465,25 +545,68 @@ CFArrayRef CTLineGetGlyphRuns(CTLineRef l) { return (CFArrayRef)LINE(l)->runs; }
 CFRange CTLineGetStringRange(CTLineRef l) { return LINE(l)->range; }
 double CTLineGetPenOffsetForFlush(CTLineRef l, CGFloat f, double w) { return flush_offset(LINE(l), f, w); }
 double CTLineGetTypographicBounds(CTLineRef l, CGFloat *a, CGFloat *d, CGFloat *lead) {
+    if (!l) { if (a) *a=0; if (d) *d=0; if (lead) *lead=0; return 0; }
     if (a) *a = LINE(l)->ascent;
     if (d) *d = LINE(l)->descent;
     if (lead) *lead = LINE(l)->leading;
     return LINE(l)->width;
 }
 double CTLineGetTrailingWhitespaceWidth(CTLineRef l) { return LINE(l)->trailing; }
+/* Exact outline geometry is available from the existing bundled font
+ * backend. Whitespace/continuation slots and empty outlines have no ink.
+ * Apply the glyph's stored line-relative position, then requested text
+ * space transform, before measuring the actual curve path. */
+static void add_run_ink(MWCTInkExtent *extent, _MWCTRun *run, CFIndex first, CFIndex last,
+                        CGAffineTransform place, BOOL omitShift) {
+    for (CFIndex k=first; k<last; k++) {
+        if (!mw_ct_run_drawable_slot(run->chars[k], k ? run->chars[k-1] : 0, k>0)) continue;
+        CGPoint p=run->pos[k];
+        CGAffineTransform glyph=CGAffineTransformTranslate(place,p.x,omitShift?0:p.y);
+        CGPathRef path=mw_bfont_path(run->font,run->glyphs[k],&glyph);
+        if (!path) continue;
+        if (!CGPathIsEmpty(path)) {
+            CGRect box=CGPathGetPathBoundingBox(path);
+            if (!CGRectIsNull(box)) mw_ct_ink_add(extent,box.origin.x,box.origin.y,box.size.width,box.size.height);
+        }
+        CGPathRelease(path);
+    }
+}
+static CGRect ink_rect(MWCTInkExtent extent) {
+    return extent.hasInk ? CGRectMake(extent.minX,extent.minY,extent.maxX-extent.minX,extent.maxY-extent.minY) : CGRectNull;
+}
+static CGRect line_ink(_MWCTLine *line,CGAffineTransform place,BOOL omitShift) {
+    MWCTInkExtent extent={0};
+    for (_MWCTRun *run in line->runs) add_run_ink(&extent,run,0,run->n,place,omitShift);
+    return ink_rect(extent);
+}
 CGRect CTLineGetBoundsWithOptions(CTLineRef l, CTLineBoundsOptions o) {
+    if (!l) return CGRectNull;
     _MWCTLine *x = LINE(l);
-    return CGRectMake(0, -x->descent, x->width, x->ascent + x->descent + ((o & kCTLineBoundsExcludeTypographicLeading) ? 0 : x->leading));
+    if ((o & kCTLineBoundsUseGlyphPathBounds) && mw_bfont_enabled())
+        return line_ink(x,CGAffineTransformIdentity,(o & kCTLineBoundsExcludeTypographicShifts)!=0);
+    MWCTVerticalExtent extent = {x->ascent, x->descent};
+    if ((o & kCTLineBoundsExcludeTypographicShifts) && [x->runs count]) {
+        /* Measure at the common baseline without the stored per-run offsets.
+         * Width and the original empty-line font metrics are unchanged. */
+        extent = (MWCTVerticalExtent){0, 0};
+        for (_MWCTRun *r in x->runs) extent = mw_ct_extent_add(extent, r->ascent, r->descent, 0);
+    }
+    MWCTTypographicRect rect = mw_ct_typographic_rect(extent, x->width, x->leading,
+        (o & kCTLineBoundsExcludeTypographicLeading) != 0);
+    return CGRectMake(rect.x, rect.y, rect.w, rect.h);
 }
 CGRect CTLineGetImageBounds(CTLineRef l, CGContextRef c) {
+    if (!l) return CGRectNull;
     _MWCTLine *x = LINE(l);
+    if (mw_bfont_enabled()) return line_ink(x,c?CGContextGetTextMatrix(c):CGAffineTransformIdentity,NO);
+    /* The nonbundled text renderer does not supply individual outlines. */
     CGPoint p = c ? CGContextGetTextPosition(c) : CGPointZero;
     return x->width - x->trailing > 0 ? CGRectMake(p.x, p.y - x->descent, x->width - x->trailing, x->ascent + x->descent) : CGRectNull;
 }
 CGFloat CTLineGetOffsetForStringIndex(CTLineRef l, CFIndex i, CGFloat *secondary) {
     CGFloat off = LINE(l)->width;
     for (_MWCTRun *r in LINE(l)->runs) {
-        if (i >= r->range.location && i < r->range.location + r->n) { off = r->x + r->pos[i - r->range.location].x; break; }
+        if (i >= r->range.location && i < r->range.location + r->n) { off = r->pos[i - r->range.location].x; break; }
         if (i < r->range.location) { off = r->x; break; }
     }
     if (secondary) *secondary = off;
@@ -496,7 +619,7 @@ CFIndex CTLineGetStringIndexForPosition(CTLineRef l, CGPoint p) {
     for (_MWCTRun *r in x->runs)
         for (CFIndex k = 0; k < r->n; k++) {
             if (run_pair_continuation(r,k)) continue;
-            CGFloat a = r->x + r->pos[k].x, w = r->adv[k].width;
+            CGFloat a = r->pos[k].x, w = r->adv[k].width;
             if (p.x < a + w / 2) return r->idx[k];
         }
     return x->range.location + x->range.length;
@@ -506,12 +629,72 @@ void CTLineEnumerateCaretOffsets(CTLineRef l, void (^b)(double, CFIndex, bool, b
     for (_MWCTRun *r in LINE(l)->runs)
         for (CFIndex k = 0; k < r->n && !stop; k++) {
             if (run_pair_continuation(r,k)) continue;
-            b(r->x + r->pos[k].x, r->idx[k], true, &stop);
-            if (!stop) b(r->x + r->pos[k].x + r->adv[k].width, r->idx[k], false, &stop);
+            b(r->pos[k].x, r->idx[k], true, &stop);
+            if (!stop) b(r->pos[k].x + r->adv[k].width, r->idx[k], false, &stop);
         }
 }
 void CTLineDraw(CTLineRef l, CGContextRef c) { if (c && l) draw_line_runs(c, LINE(l), text_place(c, 0, 0), CFRangeMake(0, 0)); }
-CTLineRef CTLineCreateJustifiedLine(CTLineRef l, CGFloat factor, double width) { return (CTLineRef)[(id)l retain]; }   /* ponytail: not stretched */
+/* Copy the existing shaped slots and immutable attributes. No source string,
+ * glyph identity, UTF-16 index, baseline or trailing whitespace is changed. */
+static _MWCTRun *justification_run_copy(_MWCTRun *src) {
+    _MWCTRun *v=[[[_MWCTRun alloc] init] autorelease];
+    v->attrs=[src->attrs retain]; v->font=[src->font retain]; v->text=[src->text retain];
+    v->color=CGColorRetain(src->color); v->range=src->range; v->n=src->n;
+    v->x=src->x; v->width=src->width; v->baseline=src->baseline;
+    v->ascent=src->ascent; v->descent=src->descent; v->positioned=YES;
+#define SLOT_COPY(member) do { \
+    size_t n=(size_t)src->n*sizeof *src->member; \
+    v->member=malloc(n?n:1); if (!v->member) return nil; \
+    if(n) memcpy(v->member,src->member,n); \
+} while(0)
+    SLOT_COPY(glyphs); SLOT_COPY(chars); SLOT_COPY(pos); SLOT_COPY(adv); SLOT_COPY(idx);
+#undef SLOT_COPY
+    return v;
+}
+CTLineRef CTLineCreateJustifiedLine(CTLineRef l, CGFloat factor, double width) {
+    if (!l) return NULL;
+    _MWCTLine *original=LINE(l);
+    /* Ordinary horizontal text; only the space between visible words is
+     * adjustable. Do not move explicit tab stops or invent script shaping. */
+    CFIndex first=-1,last=-1,i=0;
+    for (_MWCTRun *r in original->runs) for(CFIndex k=0;k<r->n;k++,i++)
+        if(r->chars[k]!=' '&&r->chars[k]!=0xFFFF&&r->chars[k]!=0x3000) {
+            if(first<0)first=i; last=i;
+        }
+    i=0; size_t gaps=0; double available=0; BOOL internalTab=NO;
+    for (_MWCTRun *r in original->runs) for(CFIndex k=0;k<r->n;k++,i++) {
+        if(i<=first||i>=last)continue;
+        if(r->chars[k]==0xFFFF)internalTab=YES;
+        if(r->chars[k]==' '&&r->adv[k].width>=0) { gaps++; available+=r->adv[k].width; }
+    }
+    MWCTJustification j;
+    if(!mw_ct_justification(original->width-original->trailing,factor,width,gaps,available,&j))return NULL;
+    if(j.delta==0)return (CTLineRef)[original retain];
+    if(internalTab)return NULL;
+    _MWCTLine *out=[[_MWCTLine alloc] init];
+    NSMutableArray *runs=[NSMutableArray arrayWithCapacity:original->runs.count];
+    out->range=original->range; out->ascent=original->ascent; out->descent=original->descent;
+    out->leading=original->leading; out->trailing=original->trailing;
+    i=0; double shift=0;
+    for(_MWCTRun *src in original->runs) {
+        _MWCTRun *v=justification_run_copy(src);
+        if(!v){[out release];return NULL;}
+        double startShift=shift;
+        v->x+=shift;
+        for(CFIndex k=0;k<v->n;k++,i++) {
+            v->pos[k].x+=shift;
+            if(i>first&&i<last&&v->chars[k]==' '&&v->adv[k].width>=0) {
+                double old=v->adv[k].width;
+                v->adv[k].width=mw_ct_justified_gap(j,old);
+                shift+=v->adv[k].width-old;
+            }
+        }
+        v->width+=shift-startShift;
+        [runs addObject:v];
+    }
+    out->runs=[runs retain]; out->width=original->width+shift;
+    return (CTLineRef)out;
+}
 
 /* the characters of the line that fit with the token ("…" in the line's last attributes) at the end, start or middle */
 static NSAttributedString *line_string(_MWCTLine *l, NSAttributedString *src) {
@@ -577,21 +760,27 @@ CFDictionaryRef CTRunGetAttributes(CTRunRef r) { return (CFDictionaryRef)RUN(r)-
 CTRunStatus CTRunGetStatus(CTRunRef r) { return kCTRunStatusNoStatus; }
 CFRange CTRunGetStringRange(CTRunRef r) { return RUN(r)->range; }
 CGAffineTransform CTRunGetTextMatrix(CTRunRef r) { return CGAffineTransformIdentity; }
-static CFRange sub_range(_MWCTRun *r, CFRange q) { return q.length ? q : CFRangeMake(q.location, r->n - q.location); }
+static BOOL run_sub_range(_MWCTRun *r, CFRange *q) {
+    long last;
+    if (!r || !mw_ct_run_slice(r->n, q->location, q->length, &last)) return NO;
+    q->length = last - q->location;
+    return YES;
+}
 const CGGlyph *CTRunGetGlyphsPtr(CTRunRef r) { return RUN(r)->glyphs; }
 const CGPoint *CTRunGetPositionsPtr(CTRunRef r) { return RUN(r)->pos; }
 const CGSize *CTRunGetAdvancesPtr(CTRunRef r) { return RUN(r)->adv; }
 const CFIndex *CTRunGetStringIndicesPtr(CTRunRef r) { return RUN(r)->idx; }
-void CTRunGetGlyphs(CTRunRef r, CFRange q, CGGlyph b[]) { q = sub_range(RUN(r), q); memcpy(b, RUN(r)->glyphs + q.location, (size_t)q.length * sizeof *b); }
+void CTRunGetGlyphs(CTRunRef r, CFRange q, CGGlyph b[]) { if (!b || !run_sub_range(RUN(r), &q) || !q.length) return; memcpy(b, RUN(r)->glyphs + q.location, (size_t)q.length * sizeof *b); }
 /* positions are in line space (from the line's start), as CoreText gives them */
 void CTRunGetPositions(CTRunRef r, CFRange q, CGPoint b[]) {
-    q = sub_range(RUN(r), q);
-    for (CFIndex k = 0; k < q.length; k++) b[k] = CGPointMake(RUN(r)->x + RUN(r)->pos[q.location + k].x, RUN(r)->baseline);
+    if (!b || !run_sub_range(RUN(r), &q) || !q.length) return;
+    memcpy(b, RUN(r)->pos + q.location, (size_t)q.length * sizeof *b);
 }
-void CTRunGetAdvances(CTRunRef r, CFRange q, CGSize b[]) { q = sub_range(RUN(r), q); memcpy(b, RUN(r)->adv + q.location, (size_t)q.length * sizeof *b); }
-void CTRunGetStringIndices(CTRunRef r, CFRange q, CFIndex b[]) { q = sub_range(RUN(r), q); memcpy(b, RUN(r)->idx + q.location, (size_t)q.length * sizeof *b); }
+void CTRunGetAdvances(CTRunRef r, CFRange q, CGSize b[]) { if (!b || !run_sub_range(RUN(r), &q) || !q.length) return; memcpy(b, RUN(r)->adv + q.location, (size_t)q.length * sizeof *b); }
+void CTRunGetStringIndices(CTRunRef r, CFRange q, CFIndex b[]) { if (!b || !run_sub_range(RUN(r), &q) || !q.length) return; memcpy(b, RUN(r)->idx + q.location, (size_t)q.length * sizeof *b); }
 double CTRunGetTypographicBounds(CTRunRef r, CFRange q, CGFloat *a, CGFloat *d, CGFloat *lead) {
-    _MWCTRun *x = RUN(r); q = sub_range(x, q);
+    _MWCTRun *x = RUN(r);
+    if (!run_sub_range(x, &q)) { if (a) *a = 0; if (d) *d = 0; if (lead) *lead = 0; return 0; }
     if (a) *a = x->ascent;
     if (d) *d = x->descent;
     if (lead) *lead = 0;
@@ -599,16 +788,20 @@ double CTRunGetTypographicBounds(CTRunRef r, CFRange q, CGFloat *a, CGFloat *d, 
     return w;
 }
 CGRect CTRunGetImageBounds(CTRunRef r, CGContextRef c, CFRange q) {
-    _MWCTRun *x = RUN(r); q = sub_range(x, q);
+    _MWCTRun *x = RUN(r);
+    if (!run_sub_range(x, &q) || !q.length) return CGRectNull;
+    if (mw_bfont_enabled()) {
+        MWCTInkExtent extent={0};
+        add_run_ink(&extent,x,q.location,q.location+q.length,c?CGContextGetTextMatrix(c):CGAffineTransformIdentity,NO);
+        return ink_rect(extent);
+    }
     CGFloat w = 0; for (CFIndex k = 0; k < q.length; k++) w += x->adv[q.location + k].width;
     CGPoint p = c ? CGContextGetTextPosition(c) : CGPointZero;
-    return CGRectMake(p.x + x->x + (q.length ? x->pos[q.location].x : 0), p.y + x->baseline - x->descent, w, x->ascent + x->descent);
+    return CGRectMake(p.x + (q.length ? x->pos[q.location].x : x->x), p.y + x->baseline - x->descent, w, x->ascent + x->descent);
 }
 void CTRunDraw(CTRunRef r, CGContextRef c, CFRange q) {
-    if (!c) return;
-    _MWCTLine *l = [[[_MWCTLine alloc] init] autorelease];
-    l->runs = [@[(id)r] retain]; l->width = RUN(r)->x + RUN(r)->width;
-    draw_line_runs(c, l, text_place(c, 0, 0), CFRangeMake(0, 0));   /* ponytail: the whole run */
+    if (!c || !run_sub_range(RUN(r), &q) || !q.length) return;
+    draw_run_slice(c, RUN(r), text_place(c, 0, 0), q.location, q.location+q.length, 0);
 }
 
 /* ======================================================================= CTTypesetter */
@@ -618,12 +811,25 @@ CTTypesetterRef CTTypesetterCreateWithAttributedString(CFAttributedStringRef s) 
     return (CTTypesetterRef)t;
 }
 CTTypesetterRef CTTypesetterCreateWithAttributedStringAndOptions(CFAttributedStringRef s, CFDictionaryRef o) { return CTTypesetterCreateWithAttributedString(s); }
-CTLineRef CTTypesetterCreateLine(CTTypesetterRef t, CFRange r) { return (CTLineRef)[make_line(TS(t)->s, full(r, [TS(t)->s length])) retain]; }
-CTLineRef CTTypesetterCreateLineWithOffset(CTTypesetterRef t, CFRange r, double off) { return CTTypesetterCreateLine(t, r); }
-CFIndex CTTypesetterSuggestLineBreak(CTTypesetterRef t, CFIndex start, double w) { return start < (CFIndex)[TS(t)->s length] ? suggest_break(TS(t)->s, start, w, NO) : 0; }
-CFIndex CTTypesetterSuggestLineBreakWithOffset(CTTypesetterRef t, CFIndex start, double w, double off) { return CTTypesetterSuggestLineBreak(t, start, w - off); }
-CFIndex CTTypesetterSuggestClusterBreak(CTTypesetterRef t, CFIndex start, double w) { return start < (CFIndex)[TS(t)->s length] ? suggest_break(TS(t)->s, start, w, YES) : 0; }
-CFIndex CTTypesetterSuggestClusterBreakWithOffset(CTTypesetterRef t, CFIndex start, double w, double off) { return CTTypesetterSuggestClusterBreak(t, start, w - off); }
+CTLineRef CTTypesetterCreateLineWithOffset(CTTypesetterRef t, CFRange r, double off) {
+    if (!t) return NULL;
+    CFIndex count = (CFIndex)[TS(t)->s length], length;
+    /* The public typesetter contract is strict; do not clamp unlike the
+     * existing internal framesetter convenience range. Zero means remainder. */
+    if (!mw_ct_typesetter_slice(count, r.location, r.length, &length)) return NULL;
+    return (CTLineRef)[make_line_at_offset(TS(t)->s, NSMakeRange((NSUInteger)r.location, (NSUInteger)length), off) retain];
+}
+CTLineRef CTTypesetterCreateLine(CTTypesetterRef t, CFRange r) { return CTTypesetterCreateLineWithOffset(t, r, 0); }
+static CFIndex typesetter_break(CTTypesetterRef t, CFIndex start, double w, double off, BOOL cluster) {
+    if (!t || start < 0 || start >= (CFIndex)[TS(t)->s length]) return 0;
+    /* Preserve the existing width-minus-offset convention, but measure tab
+     * stops using the same line position as CTTypesetterCreateLineWithOffset. */
+    return suggest_break_at_offset(TS(t)->s, start, w - off, cluster, off);
+}
+CFIndex CTTypesetterSuggestLineBreak(CTTypesetterRef t, CFIndex start, double w) { return typesetter_break(t, start, w, 0, NO); }
+CFIndex CTTypesetterSuggestLineBreakWithOffset(CTTypesetterRef t, CFIndex start, double w, double off) { return typesetter_break(t, start, w, off, NO); }
+CFIndex CTTypesetterSuggestClusterBreak(CTTypesetterRef t, CFIndex start, double w) { return typesetter_break(t, start, w, 0, YES); }
+CFIndex CTTypesetterSuggestClusterBreakWithOffset(CTTypesetterRef t, CFIndex start, double w, double off) { return typesetter_break(t, start, w, off, YES); }
 
 /* ======================================================================= CTFramesetter, CTFrame */
 CTFramesetterRef CTFramesetterCreateWithTypesetter(CTTypesetterRef t) {
@@ -645,29 +851,31 @@ CTFrameRef CTFramesetterCreateFrame(CTFramesetterRef fs, CFRange r, CGPathRef pa
     _MWCTFrame *f = [[_MWCTFrame alloc] init];
     NSRange nr = full(r, [s length]);
     NSUInteger end = nr.location;
-    f->lines = [lay_out(s, nr, box.size.width, box.size.height > 0 ? box.size.height : 0.001, &f->origins, &end) retain];
+    f->lines = nr.length && mw_ct_has_frame_space(box.size.width,box.size.height)
+        ? [lay_out(s,nr,box.size.width,box.size.height,&f->origins,&end,NULL,YES) retain] : [[NSArray alloc] init];
     f->range = CFRangeMake((CFIndex)nr.location, (CFIndex)nr.length);
     f->visible = CFRangeMake((CFIndex)nr.location, (CFIndex)(end - nr.location));
     f->path = CGPathRetain(path); f->attrs = [(NSDictionary *)attrs copy];
     return (CTFrameRef)f;
 }
 CGSize CTFramesetterSuggestFrameSizeWithConstraints(CTFramesetterRef fs, CFRange r, CFDictionaryRef attrs, CGSize cons, CFRange *fit) {
-    NSAttributedString *s = ((_MWCTFramesetter *)fs)->ts->s;
-    NSRange nr = full(r, [s length]);
-    CGFloat w = cons.width > 0 && cons.width < 1e7 ? cons.width : 1e7, h = cons.height > 0 && cons.height < 1e7 ? cons.height : 0;
-    CGPoint *o = NULL; NSUInteger end = nr.location;
-    NSArray *lines = lay_out(s, nr, w, h, &o, &end);
-    CGFloat maxw = 0, top = 0, bottom = 0;
-    for (NSUInteger k = 0; k < lines.count; k++) {
-        _MWCTLine *l = lines[k];
-        maxw = fmax(maxw, o[k].x + l->width - l->trailing);
-        if (!k) top = o[k].y + l->ascent;
-        bottom = o[k].y - l->descent - l->leading;
-    }
-    if (h > 0) top = h;
-    free(o);
-    if (fit) *fit = CFRangeMake((CFIndex)nr.location, (CFIndex)(end - nr.location));
-    return CGSizeMake(ceil(maxw), ceil(lines.count ? top - bottom : 0));
+    if(fit)*fit=CFRangeMake(0,0);
+    if(!fs)return CGSizeZero;
+    NSAttributedString *s=((_MWCTFramesetter *)fs)->ts->s;
+    CFIndex length;
+    if(!mw_ct_typesetter_slice((CFIndex)[s length],r.location,r.length,&length))return CGSizeZero;
+    if(fit)*fit=CFRangeMake(r.location,0);
+    if(!length||!mw_ct_has_frame_space(cons.width,cons.height))return CGSizeZero;
+    NSRange nr=NSMakeRange((NSUInteger)r.location,(NSUInteger)length);
+    /* CGFLOAT_MAX (and positive infinity) has no bound. A finite
+     * constraint, even zero or a small fraction, is not unbounded. */
+    CGFloat w=cons.width>=CGFLOAT_MAX ? CGFLOAT_MAX : cons.width;
+    CGFloat h=cons.height>=CGFLOAT_MAX ? 0 : cons.height;
+    NSUInteger end=nr.location; MWCTFrameMeasure measured={0};
+    lay_out(s,nr,w,h,NULL,&end,&measured,YES);
+    if(fit)*fit=CFRangeMake(r.location,(CFIndex)(end-nr.location));
+    return CGSizeMake(mw_ct_measured_dimension(measured.width,cons.width),
+                       mw_ct_measured_dimension(measured.height,cons.height));
 }
 #define FRAME(f) ((_MWCTFrame *)(f))
 CFRange CTFrameGetStringRange(CTFrameRef f) { return FRAME(f)->range; }
@@ -676,8 +884,9 @@ CGPathRef CTFrameGetPath(CTFrameRef f) { return FRAME(f)->path; }
 CFDictionaryRef CTFrameGetFrameAttributes(CTFrameRef f) { return (CFDictionaryRef)FRAME(f)->attrs; }
 CFArrayRef CTFrameGetLines(CTFrameRef f) { return (CFArrayRef)FRAME(f)->lines; }
 void CTFrameGetLineOrigins(CTFrameRef f, CFRange r, CGPoint o[]) {
-    NSRange q = full(r, [FRAME(f)->lines count]);
-    memcpy(o, FRAME(f)->origins + q.location, q.length * sizeof *o);
+    CFIndex length;
+    if(!f||!o||!mw_ct_typesetter_slice((CFIndex)[FRAME(f)->lines count],r.location,r.length,&length)||!length)return;
+    memcpy(o,FRAME(f)->origins+r.location,(NSUInteger)length*sizeof *o);
 }
 void CTFrameDraw(CTFrameRef f, CGContextRef c) {
     if (!c) return;
@@ -698,7 +907,7 @@ void CTFrameDraw(CTFrameRef f, CGContextRef c) {
 _MWTextLayout *mw_text_layout(NSAttributedString *s, CGFloat width) {
     _MWTextLayout *t = [[[_MWTextLayout alloc] init] autorelease];
     CGPoint *o = NULL;
-    NSArray *lines = lay_out(s, NSMakeRange(0, [s length]), width > 0 ? width : 1e7, 0, &o, NULL);
+    NSArray *lines = lay_out(s, NSMakeRange(0, [s length]), width > 0 ? width : 1e7, 0, &o, NULL, NULL, NO);
     t->lines = [lines retain]; t->length = [s length];
     t->base = malloc((lines.count + 1) * sizeof *t->base); t->x = malloc((lines.count + 1) * sizeof *t->x);
     CGFloat top = lines.count ? o[0].y + ((_MWCTLine *)lines[0])->ascent : 0;
@@ -798,19 +1007,54 @@ void mw_attr_draw(NSAttributedString *s, NSRect r, BOOL wrap) {
 
 /* ======================================================================= more of CTFont, descriptors, collections */
 CTFontRef CTFontCreateWithNameAndOptions(CFStringRef n, CGFloat size, const CGAffineTransform *m, CFOptionFlags o) { return CTFontCreateWithName(n, size, m); }
+static NSString *font_family(NSString *name);
+static NSFont *logical_font_with_traits(NSString *family, NSFont *original, CGFloat size, CTFontSymbolicTraits traits) {
+    if (![family length]) return nil;
+    NSArray *names = (NSArray *)CTFontManagerCopyAvailablePostScriptNames();
+    NSMutableArray *candidates = [NSMutableArray array];
+    /* Only actual advertised logical faces or the established standard UI
+     * font factories can satisfy an exact logical trait request. */
+    for (NSString *name in names) {
+        NSString *fam = font_family(name);
+        if (fam && [fam caseInsensitiveCompare:family] == NSOrderedSame) {
+            NSFont *font = [NSFont fontWithName:name size:size];
+            if ([font.fontName isEqualToString:name]) [candidates addObject:font];
+        }
+    }
+    [names release];
+    if ([family caseInsensitiveCompare:@".AppleSystemUIFont"] == NSOrderedSame) {
+        [candidates addObjectsFromArray:@[[NSFont systemFontOfSize:size],
+            [NSFont boldSystemFontOfSize:size],
+            [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightRegular],
+            [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightBold]]];
+        /* The system factory accepts logical weights beyond the named
+         * regular/bold faces. Preserve a same-family weighted source if
+         * its exact trait mask is requested. */
+        if (CTFontGetSymbolicTraits((CTFontRef)original) == traits) {
+            if ([original.fontName isEqualToString:@".AppleSystemUIFont"])
+                [candidates insertObject:[NSFont systemFontOfSize:size weight:original.weight] atIndex:0];
+            if ([original.fontName isEqualToString:@".AppleSystemUIFontMonospaced"])
+                [candidates insertObject:[NSFont monospacedSystemFontOfSize:size weight:original.weight] atIndex:0];
+        }
+    }
+    NSFont *preferred = nil;
+    for (NSFont *font in candidates) {
+        if (!mw_ct_font_symbolic_match(CTFontGetSymbolicTraits((CTFontRef)font), traits, true)) continue;
+        if ([font.fontName isEqualToString:original.fontName]) return font;
+        if (!preferred) preferred = font;
+    }
+    return preferred;
+}
 CTFontRef CTFontCreateCopyWithSymbolicTraits(CTFontRef f, CGFloat size, const CGAffineTransform *m, CTFontSymbolicTraits v, CTFontSymbolicTraits mask) {
+    if (!f) return NULL;
     NSFont *nf = (NSFont *)f;
-    uint32_t t = (CTFontGetSymbolicTraits(f) & ~mask) | (v & mask);
-    NSString *family = [nf.fontName hasPrefix:@"."] ? nil : [[nf.fontName componentsSeparatedByString:@"-"] firstObject];
-    NSDictionary *a = family ? @{NSFontFamilyAttribute: family} : @{};
-    NSFontDescriptor *d = [[NSFontDescriptor fontDescriptorWithFontAttributes:a] fontDescriptorWithSymbolicTraits:t];
-    CGFloat s = size > 0 ? size : nf.pointSize;
-    NSFont *out = family ? [NSFont fontWithDescriptor:d size:s] : (t & kCTFontTraitBold) ? [NSFont boldSystemFontOfSize:s] : [NSFont systemFontOfSize:s];
-    return (CTFontRef)[out retain];
+    CTFontSymbolicTraits t = mw_ct_font_requested_traits(CTFontGetSymbolicTraits(f), v, mask);
+    return (CTFontRef)[logical_font_with_traits(font_family(nf.fontName), nf, size > 0 ? size : nf.pointSize, t) retain];
 }
 CTFontRef CTFontCreateCopyWithFamily(CTFontRef f, CGFloat size, const CGAffineTransform *m, CFStringRef family) {
-    NSFontDescriptor *d = [[NSFontDescriptor fontDescriptorWithFontAttributes:@{NSFontFamilyAttribute: (NSString *)family}] fontDescriptorWithSymbolicTraits:CTFontGetSymbolicTraits(f)];
-    return (CTFontRef)[[NSFont fontWithDescriptor:d size:size > 0 ? size : ((NSFont *)f).pointSize] retain];
+    if (!f || !family) return NULL;
+    NSFont *nf = (NSFont *)f;
+    return (CTFontRef)[logical_font_with_traits((NSString *)family, nf, size > 0 ? size : nf.pointSize, CTFontGetSymbolicTraits(f)) retain];
 }
 CTFontDescriptorRef CTFontCopyFontDescriptor(CTFontRef f) { return (CTFontDescriptorRef)[[(NSFont *)f fontDescriptor] retain]; }
 CTFontRef CTFontCreateForStringWithLanguage(CTFontRef f, CFStringRef s, CFRange range, CFStringRef language) {
@@ -821,7 +1065,8 @@ CTFontRef CTFontCreateForStringWithLanguage(CTFontRef f, CFStringRef s, CFRange 
     return CTFontCreateForString(f, s, range);
 }
 static NSString *font_family(NSString *name) {
-    /* Same family/face convention as the host registration list. */
+    /* Standard UI variants belong to the same logical family. */
+    if ([name hasPrefix:@".AppleSystemUIFont"]) return @".AppleSystemUIFont";
     return [[name componentsSeparatedByString:@"-"] firstObject];
 }
 static NSString *font_face(NSString *name) {
@@ -853,32 +1098,131 @@ CFTypeRef CTFontCopyAttribute(CTFontRef f, CFStringRef k) {
          : [key isEqualToString:(id)kCTFontTraitsAttribute] ? [(id)CTFontCopyTraits(f) autorelease] : [nf.fontDescriptor objectForKey:key];
     return [v retain];
 }
+/* Keep guest logical family/face identity for existing name queries. The
+ * backing immutable bundled face supplies its own license and metadata, not
+ * guessed metadata for the macOS face whose name is being mapped. */
+static int font_metadata_id(CFStringRef key) {
+    const CFStringRef names[]={kCTFontCopyrightNameKey,kCTFontVersionNameKey,kCTFontTrademarkNameKey,
+        kCTFontManufacturerNameKey,kCTFontDesignerNameKey,kCTFontDescriptionNameKey,kCTFontVendorURLNameKey,
+        kCTFontDesignerURLNameKey,kCTFontLicenseNameKey,kCTFontLicenseURLNameKey};
+    const int ids[]={0,5,7,8,9,10,11,12,13,14};
+    for(size_t i=0;i<sizeof ids/sizeof ids[0];i++)if(CFEqual(key,names[i]))return ids[i];
+    return -1;
+}
+static CFStringRef font_backing_metadata(NSFont *f,int nameID,BOOL localized,CFStringRef *language) {
+    if(!mw_bfont_enabled())return NULL;
+    CFDataRef table=mw_bfont_table(f,0x6e616d65u);
+    if(!table)return NULL;
+    NSData *data=(NSData *)table;
+    const unsigned char *bytes=data.bytes;
+    MWCTNameSlice slice;CFStringRef name=NULL;
+    if(mw_ct_name_slice(bytes,data.length,(uint16_t)nameID,localized,&slice)) {
+        name=CFStringCreateWithBytes(kCFAllocatorDefault,bytes+slice.offset,
+            (CFIndex)slice.length,kCFStringEncodingUTF16BE,false);
+        if(name&&language&&slice.englishUS)*language=(CFStringRef)CFRetain(CFSTR("en-US"));
+    }
+    CFRelease(table);return name;
+}
 CFStringRef CTFontCopyName(CTFontRef f, CFStringRef k) {
     if (!f || !k) return NULL;
     NSFont *nf = (NSFont *)f; NSString *key = (NSString *)k;
+    int metadata=font_metadata_id(k);
+    if(metadata>=0)return font_backing_metadata(nf,metadata,NO,NULL);
     id v = [key isEqualToString:(id)kCTFontPostScriptNameKey] || [key isEqualToString:(id)kCTFontUniqueNameKey] ? nf.fontName
          : [key isEqualToString:(id)kCTFontFamilyNameKey] ? font_family(nf.fontName) : [key isEqualToString:(id)kCTFontFullNameKey] ? nf.displayName
          : [key isEqualToString:(id)kCTFontStyleNameKey] || [key isEqualToString:(id)kCTFontSubFamilyNameKey] ? font_face(nf.fontName) : nil;
     return (CFStringRef)[v copy];
 }
 CFStringRef CTFontCopyLocalizedName(CTFontRef f, CFStringRef key, CFStringRef *language) {
-    if (language) *language = NULL; /* no language-specific name table */
-    return CTFontCopyName(f, key);
+    if(language)*language=NULL;
+    if(!f||!key)return NULL;
+    int metadata=font_metadata_id(key);
+    if(metadata>=0)return font_backing_metadata((NSFont *)f,metadata,YES,language);
+    /* Logical alias identity has no localization table. */
+    return CTFontCopyName(f,key);
 }
 unsigned CTFontGetUnitsPerEm(CTFontRef f) { return mw_bfont_enabled()?mw_bfont_upem((NSFont*)f):2048; }
 CFIndex CTFontGetGlyphCount(CTFontRef f) { return mw_bfont_enabled()?mw_bfont_glyph_count((NSFont*)f):65535; }
 CGRect CTFontGetBoundingBox(CTFontRef f) { if(mw_bfont_enabled())return mw_bfont_font_bounds((NSFont*)f); NSFont *nf = (NSFont *)f; return CGRectMake(-nf.pointSize * 0.2, -CTFontGetDescent(f), nf.pointSize * 1.4, CTFontGetAscent(f) + CTFontGetDescent(f)); }
 CGFloat CTFontGetSlantAngle(CTFontRef f) { return (CTFontGetSymbolicTraits(f) & kCTFontTraitItalic) ? -12 : 0; }
-CGGlyph CTFontGetGlyphWithName(CTFontRef f, CFStringRef n) { NSString *s = (NSString *)n; if(mw_bfont_enabled())return mw_bfont_glyph((NSFont*)f,[s length]==1?[s characterAtIndex:0]:[s isEqualToString:@"space"]?32:0);return [s length] == 1 ? [s characterAtIndex:0] : [s isEqualToString:@"space"] ? ' ' : 0; }
+static NSData *font_post_table(NSFont *f,MWCTPostTable *post) {
+    NSData *data=(NSData *)mw_bfont_table(f,0x706f7374u);
+    if(!data)return nil;
+    if(!mw_ct_post_open(data.bytes,data.length,(unsigned)mw_bfont_glyph_count(f),post)) {
+        [data release]; return nil;
+    }
+    return data; /* retained while view into its immutable bytes is used */
+}
+/* AppKit distinguishes a missing name (NSGlyph -1) from an encoded
+ * glyph zero. CTFont and CGFont instead report zero for both. */
+__attribute__((visibility("hidden")))
+BOOL mw_ct_font_lookup_glyph_name(NSFont *f,NSString *s,CGGlyph *glyph) {
+    *glyph=0;
+    if(!f||!s)return NO;
+    if(mw_bfont_enabled()) {
+        MWCTPostTable post;NSData *data=font_post_table(f,&post);
+        if(!data)return NO;
+        NSData *name=[s dataUsingEncoding:NSUTF8StringEncoding];
+        unsigned foundGlyph=0;
+        BOOL found=mw_ct_post_lookup_found(&post,name.bytes,name.length,&foundGlyph);
+        *glyph=(CGGlyph)foundGlyph;
+        [data release];return found;
+    }
+    /* Keep the unbundled renderer's previous scalar aliases. */
+    if(s.length==1){*glyph=[s characterAtIndex:0];return YES;}
+    if([s isEqualToString:@"space"]){*glyph=' ';return YES;}
+    return NO;
+}
+CGGlyph CTFontGetGlyphWithName(CTFontRef f, CFStringRef n) {
+    CGGlyph glyph=0;
+    mw_ct_font_lookup_glyph_name((NSFont *)f,(NSString *)n,&glyph);
+    return glyph;
+}
 CGPathRef CTFontCreatePathForGlyph(CTFontRef f, CGGlyph g, const CGAffineTransform *m) { return mw_bfont_enabled()?mw_bfont_path((NSFont*)f,g,m):NULL; }
 
-CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(CFStringRef n, CGFloat s) { return (CTFontDescriptorRef)[[NSFontDescriptor fontDescriptorWithName:(NSString *)n size:s] retain]; }
+CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(CFStringRef n, CGFloat s) {
+    if (s == 0) return (CTFontDescriptorRef)[[NSFontDescriptor fontDescriptorWithFontAttributes:@{NSFontNameAttribute:(NSString *)n ?: @"Helvetica"}] retain];
+    return (CTFontDescriptorRef)[[NSFontDescriptor fontDescriptorWithName:(NSString *)n size:s] retain];
+}
 CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef a) { return (CTFontDescriptorRef)[[NSFontDescriptor fontDescriptorWithFontAttributes:(NSDictionary *)a] retain]; }
 CTFontDescriptorRef CTFontDescriptorCreateCopyWithAttributes(CTFontDescriptorRef d, CFDictionaryRef a) { return (CTFontDescriptorRef)[[(NSFontDescriptor *)d fontDescriptorByAddingAttributes:(NSDictionary *)a] retain]; }
-CTFontDescriptorRef CTFontDescriptorCreateCopyWithFamily(CTFontDescriptorRef d, CFStringRef f) { return (CTFontDescriptorRef)[[(NSFontDescriptor *)d fontDescriptorWithFamily:(NSString *)f] retain]; }
+/* CoreText copy-with-family/traits returns an actual normalized matching
+ * descriptor, unlike AppKit's general descriptor attribute constructors. */
+static CTFontDescriptorRef copy_matching_descriptor(CTFontDescriptorRef d, NSString *family,
+                                                     CTFontSymbolicTraits value, CTFontSymbolicTraits mask) {
+    if (!d) return NULL;
+    NSFontDescriptor *source=(NSFontDescriptor *)CTFontDescriptorCreateMatchingFontDescriptor(d,NULL);
+    if (!source) return NULL;
+    NSDictionary *meta=source.fontAttributes;
+    NSDictionary *oldTraits=[meta objectForKey:NSFontTraitsAttribute];
+    CTFontSymbolicTraits traits=mw_ct_font_requested_traits([[oldTraits objectForKey:NSFontSymbolicTrait] unsignedIntValue],value,mask);
+    NSString *targetFamily=family ?: [meta objectForKey:NSFontFamilyAttribute];
+    NSNumber *size=[meta objectForKey:NSFontSizeAttribute];
+    NSFont *original=[NSFont fontWithName:source.postscriptName size:[size doubleValue]];
+    NSFont *chosen=logical_font_with_traits(targetFamily,original,original.pointSize,traits);
+    if (!chosen) { [source release]; return NULL; }
+    NSDictionary *actualTraits=(NSDictionary *)CTFontCopyTraits((CTFontRef)chosen);
+    NSMutableDictionary *result=[@{NSFontNameAttribute:chosen.fontName,
+        NSFontFamilyAttribute:font_family(chosen.fontName),NSFontFaceAttribute:font_face(chosen.fontName),
+        NSFontTraitsAttribute:actualTraits,(id)kCTFontEnabledAttribute:@YES} mutableCopy];
+    /* Keep the original descriptor's optional size attribute (including
+     * absence); the temporary matching font's default size is not a new
+     * requested size. */
+    if (size) result[NSFontSizeAttribute]=size;
+    NSFontDescriptor *candidate=[NSFontDescriptor fontDescriptorWithFontAttributes:result];
+    /* Do not return a descriptor whose existing font constructor cannot
+     * recreate the chosen logical face and its exact symbolic traits. */
+    NSFont *roundTrip=[NSFont fontWithDescriptor:candidate size:chosen.pointSize];
+    CTFontDescriptorRef copy=[roundTrip.fontName isEqualToString:chosen.fontName] &&
+        CTFontGetSymbolicTraits((CTFontRef)roundTrip)==traits ? (CTFontDescriptorRef)[candidate retain] : NULL;
+    [result release]; [actualTraits release]; [source release];
+    return copy;
+}
+CTFontDescriptorRef CTFontDescriptorCreateCopyWithFamily(CTFontDescriptorRef d, CFStringRef f) {
+    return f ? copy_matching_descriptor(d,(NSString *)f,0,0) : NULL;
+}
 CTFontDescriptorRef CTFontDescriptorCreateCopyWithSymbolicTraits(CTFontDescriptorRef d, CTFontSymbolicTraits v, CTFontSymbolicTraits m) {
-    NSFontDescriptor *fd = (NSFontDescriptor *)d;
-    return (CTFontDescriptorRef)[[fd fontDescriptorWithSymbolicTraits:(fd.symbolicTraits & ~m) | (v & m)] retain];
+    return copy_matching_descriptor(d,nil,v,m);
 }
 CFTypeID CTFontDescriptorGetTypeID(void) {
     /* Match the type assigned to bridged descriptors by guest Foundation. */
@@ -909,8 +1253,7 @@ CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef d, CFString
     return CTFontDescriptorCopyAttribute(d, k);
 }
 CFDictionaryRef CTFontDescriptorCopyAttributes(CTFontDescriptorRef d) { return (CFDictionaryRef)[[(NSFontDescriptor *)d fontAttributes] copy]; }
-CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef d, CFSetRef m) { return (CFArrayRef)[@[(id)d] retain]; }
-CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(CTFontDescriptorRef d, CFSetRef m) { return (CTFontDescriptorRef)[(id)d retain]; }
+/* Implemented below, alongside the shared advertised-face query. */
 
 /* the fonts NSFontManager knows of, and those registered here */
 static NSMutableArray *g_registered;   /* PostScript names */
@@ -956,8 +1299,10 @@ CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CTFontCollecti
  * representation a collection holds PostScript names. Never synthesize
  * the four styles of a family merely because a family was requested. */
 /* Do not silently broaden a query with an unimplemented selector (e.g. a
- * numeric weight, a URL or variation). A point size is not a face selector.
- * The guest has an advertised-name inventory, not a full SFNT match engine. */
+ * URL or variation). A point size is not a face selector. Numeric traits
+ * can only match the existing logical metadata exactly, not a fuzzy font
+ * weight lookup. The guest has an advertised-name inventory, not a full
+ * SFNT match engine. */
 static BOOL font_collection_query_supported(NSFontDescriptor *query) {
     for (id key in query.fontAttributes) {
         if (![key isEqual:(id)kCTFontNameAttribute] && ![key isEqual:(id)kCTFontFamilyNameAttribute] &&
@@ -966,9 +1311,11 @@ static BOOL font_collection_query_supported(NSFontDescriptor *query) {
     }
     id traits = [query objectForKey:(id)kCTFontTraitsAttribute];
     if (traits && ![traits isKindOfClass:[NSDictionary class]]) return NO;
-    for (id key in (NSDictionary *)traits) if (![key isEqual:(id)kCTFontSymbolicTrait]) return NO;
-    id bits = [traits objectForKey:(id)kCTFontSymbolicTrait];
-    if (bits && ![bits isKindOfClass:[NSNumber class]]) return NO;
+    for (id key in (NSDictionary *)traits) {
+        if (![key isEqual:(id)kCTFontSymbolicTrait] && ![key isEqual:(id)kCTFontWeightTrait] &&
+            ![key isEqual:(id)kCTFontWidthTrait] && ![key isEqual:(id)kCTFontSlantTrait]) return NO;
+        if (![[traits objectForKey:key] isKindOfClass:[NSNumber class]]) return NO;
+    }
     return YES;
 }
 static BOOL font_collection_query_matches(NSFontDescriptor *query, NSString *name) {
@@ -988,19 +1335,177 @@ static BOOL font_collection_query_matches(NSFontDescriptor *query, NSString *nam
     }
     id traits = [query objectForKey:(id)kCTFontTraitsAttribute];
     if (traits && ![traits isKindOfClass:[NSDictionary class]]) return NO;
-    id bits = [traits objectForKey:(id)kCTFontSymbolicTrait];
-    if (bits) {
-        if (![bits isKindOfClass:[NSNumber class]]) return NO;
-        CTFontSymbolicTraits required = [bits unsignedIntValue];
-        if (required) {
-            NSFont *actual = [NSFont fontWithName:name size:13];
-            if (!actual || (CTFontGetSymbolicTraits((CTFontRef)actual) & required) != required) return NO;
+    if ([traits count]) {
+        NSFont *actual = [NSFont fontWithName:name size:13];
+        if (!actual) return NO;
+        NSDictionary *available = [(NSDictionary *)CTFontCopyTraits((CTFontRef)actual) autorelease];
+        for (id key in traits) {
+            id wanted = [traits objectForKey:key], got = [available objectForKey:key];
+            if (!got || ![wanted isKindOfClass:[NSNumber class]]) return NO;
+            if ([key isEqual:(id)kCTFontSymbolicTrait]) {
+                CTFontSymbolicTraits required = [wanted unsignedIntValue];
+                if (!mw_ct_font_symbolic_match([got unsignedIntValue], required, false)) return NO;
+            } else if (![got isEqual:wanted]) return NO;
         }
     }
     id enabled = [query objectForKey:(id)kCTFontEnabledAttribute];
     /* Our enumeration contains available faces, not a disabled-font registry. */
     if (enabled && (![enabled respondsToSelector:@selector(boolValue)] || ![enabled boolValue])) return NO;
     return YES;
+}
+/* Normalize the supported face selection against the guest's logical catalog.
+ * Reject unknown selectors rather than fabricate a font. Required keys must
+ * exist in the query and exactly match the canonical candidate values. */
+CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef d, CFSetRef m) {
+    NSFontDescriptor *query = (NSFontDescriptor *)d;
+    if (!query || !font_collection_query_supported(query)) return NULL;
+    NSDictionary *requested = query.fontAttributes;
+    NSSet *mandatory = (NSSet *)m;
+    for (id key in mandatory) if (![requested objectForKey:key]) return NULL;
+    id size = [requested objectForKey:NSFontSizeAttribute];
+    if (size && (![size isKindOfClass:[NSNumber class]] ||
+                 !isfinite([size doubleValue]) || [size doubleValue] < 0)) return NULL;
+    NSMutableArray *names = (NSMutableArray *)CTFontManagerCopyAvailablePostScriptNames();
+    /* System UI faces are created by the standard font factories even
+     * though they are not in the user-selectable availableFonts list. */
+    NSString *wanted = [requested objectForKey:NSFontNameAttribute];
+    if ([wanted isKindOfClass:[NSString class]] && [wanted hasPrefix:@"."]) {
+        NSArray *uiNames = @[[NSFont systemFontOfSize:13].fontName,
+                             [NSFont boldSystemFontOfSize:13].fontName,
+                             [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular].fontName];
+        for (NSString *name in uiNames)
+            if ([name caseInsensitiveCompare:wanted] == NSOrderedSame && ![names containsObject:name])
+                [names addObject:name];
+    }
+    NSMutableArray *matches = [[NSMutableArray alloc] init];
+    for (NSString *name in names) {
+        if (![name isKindOfClass:[NSString class]] || !name.length ||
+            !font_collection_query_matches(query, name)) continue;
+        NSFont *font = [NSFont fontWithName:name size:[size doubleValue]];
+        if (![font.fontName isEqualToString:name]) continue;
+        NSDictionary *actualTraits = [(NSDictionary *)CTFontCopyTraits((CTFontRef)font) autorelease];
+        NSMutableDictionary *attrs = [@{NSFontNameAttribute:name, NSFontFamilyAttribute:font_family(name),
+                                        NSFontFaceAttribute:font_face(name), NSFontTraitsAttribute:actualTraits,
+                                        (id)kCTFontEnabledAttribute:@YES} mutableCopy];
+        if (size) attrs[NSFontSizeAttribute] = size;
+        BOOL exact = YES;
+        for (id key in mandatory) {
+            id actual = [attrs objectForKey:key], wantedValue = [requested objectForKey:key];
+            if ([key isEqual:NSFontTraitsAttribute]) {
+                /* Trait queries may specify just one subattribute. Exact
+                 * matching compares each explicitly requested trait value. */
+                for (id traitKey in wantedValue) {
+                    id got = [actual objectForKey:traitKey], value = [wantedValue objectForKey:traitKey];
+                    BOOL same = got && ([traitKey isEqual:(id)kCTFontSymbolicTrait] ?
+                        mw_ct_font_symbolic_match([got unsignedIntValue], [value unsignedIntValue], true) : [got isEqual:value]);
+                    if (!same) { exact = NO; break; }
+                }
+            } else if (!actual || ![actual isEqual:wantedValue]) exact = NO;
+            if (!exact) break;
+        }
+        if (exact) {
+            NSFontDescriptor *candidate = [NSFontDescriptor fontDescriptorWithFontAttributes:attrs];
+            if ([candidate isEqual:query]) candidate = query;
+            if (![matches containsObject:candidate]) [matches addObject:candidate];
+        }
+        [attrs release];
+    }
+    [names release];
+    if (!matches.count) { [matches release]; return NULL; }
+    return (CFArrayRef)matches;
+}
+CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(CTFontDescriptorRef d, CFSetRef m) {
+    NSArray *matches = (NSArray *)CTFontDescriptorCreateMatchingFontDescriptors(d, m);
+    NSFontDescriptor *preferred = [[matches firstObject] retain];
+    [matches release];
+    return (CTFontDescriptorRef)preferred;
+}
+/* A pure resize is not a new face request. Preserve the exact logical UI
+ * weight and fixed-pitch factory instead of rebuilding a name-only descriptor. */
+static NSFont *font_resize_original(NSFont *source,CGFloat point) {
+    if(point==source.pointSize)return source;
+    NSString *name=source.fontName;
+    if([name isEqualToString:@".AppleSystemUIFont"])
+        return [NSFont systemFontOfSize:point weight:source.weight];
+    if([name isEqualToString:@".AppleSystemUIFontMonospaced"])
+        return [NSFont monospacedSystemFontOfSize:point weight:source.weight];
+    if([name isEqualToString:@".AppleSystemUIFontBold"])return [NSFont boldSystemFontOfSize:point];
+    return [NSFont fontWithName:name size:point];
+}
+static NSFont *font_copy_named(NSString *name,CGFloat point) {
+    if([name isEqualToString:@".AppleSystemUIFont"])return [NSFont systemFontOfSize:point];
+    if([name isEqualToString:@".AppleSystemUIFontMonospaced"])
+        return [NSFont monospacedSystemFontOfSize:point weight:NSFontWeightRegular];
+    if([name isEqualToString:@".AppleSystemUIFontBold"])return [NSFont boldSystemFontOfSize:point];
+    return [NSFont fontWithName:name size:point];
+}
+/* The existing face is preferred when it already satisfies every new
+ * supported selector. Checking its actual traits avoids losing source bold
+ * or UI weight on an unchanged optional width/slant/weight request. */
+static BOOL font_copy_base_matches(NSFont *base,NSString *family,NSString *style,NSDictionary *traits) {
+    NSString *actualFamily=font_family(base.fontName);
+    if(!actualFamily||!family||[actualFamily caseInsensitiveCompare:family]!=NSOrderedSame)return NO;
+    if(style) {
+        NSString *a=[font_face(base.fontName) stringByReplacingOccurrencesOfString:@" " withString:@""];
+        NSString *b=[style stringByReplacingOccurrencesOfString:@" " withString:@""];
+        if(!a||[a caseInsensitiveCompare:b]!=NSOrderedSame)return NO;
+    }
+    if(!traits.count)return YES;
+    NSDictionary *actual=(NSDictionary *)CTFontCopyTraits((CTFontRef)base);
+    BOOL matches=YES;
+    for(id key in traits) {
+        id wanted=traits[key],got=actual[key];
+        if(!got||![wanted isKindOfClass:[NSNumber class]]) { matches=NO; break; }
+        if([key isEqual:NSFontSymbolicTrait]) {
+            uint32_t old=[got unsignedIntValue];
+            if(mw_ct_font_copy_traits(old,[wanted unsignedIntValue])!=old){matches=NO;break;}
+        } else if(![got isEqual:wanted]) {matches=NO;break;}
+    }
+    [actual release];
+    return matches;
+}
+CTFontRef CTFontCreateCopyWithAttributes(CTFontRef f,CGFloat size,const CGAffineTransform *m,CTFontDescriptorRef d) {
+    if(!f)return NULL;
+    NSFont *original=(NSFont *)f;
+    CGFloat point=mw_ct_font_copy_size(original.pointSize,size);
+    NSFont *resized=font_resize_original(original,point);
+    NSDictionary *extra=[(NSFontDescriptor *)d fontAttributes];
+    NSString *name=extra[NSFontNameAttribute],*family=extra[NSFontFamilyAttribute],*style=extra[NSFontFaceAttribute];
+    if(![name isKindOfClass:[NSString class]]||!name.length)name=nil;
+    if(![family isKindOfClass:[NSString class]]||!family.length)family=nil;
+    if(![style isKindOfClass:[NSString class]]||!style.length)style=nil;
+    NSDictionary *traits=extra[NSFontTraitsAttribute];
+    if(![traits isKindOfClass:[NSDictionary class]])traits=nil;
+    if(!name&&!family&&!style&&!traits.count)return (CTFontRef)[resized retain];
+    NSFont *base=resized;
+    /* New name/family selection takes precedence over the old descriptor's
+     * PostScript name. Look up advertised names instead of forcing old name
+     * plus a suffix, which could create a nonexistent logical face. */
+    if(name&&[original.fontName caseInsensitiveCompare:name]!=NSOrderedSame) {
+        NSFontDescriptor *query=[NSFontDescriptor fontDescriptorWithName:name size:point];
+        NSFontDescriptor *matched=(NSFontDescriptor *)CTFontDescriptorCreateMatchingFontDescriptor((CTFontDescriptorRef)query,NULL);
+        if(matched)base=font_copy_named(matched.postscriptName,point);
+        [matched release];
+    }
+    NSString *target=family?:font_family(base.fontName);
+    NSNumber *symbolic=traits[NSFontSymbolicTrait];
+    if(![symbolic isKindOfClass:[NSNumber class]])symbolic=nil;
+    if(!style&&!traits.count&&!family)return (CTFontRef)[base retain];
+    if(font_copy_base_matches(base,target,style,traits))return (CTFontRef)[base retain];
+    if(!style&&(!traits.count||(traits.count==1&&symbolic))){
+        CTFontSymbolicTraits requested=CTFontGetSymbolicTraits((CTFontRef)base);
+        if(symbolic)requested=mw_ct_font_copy_traits(requested,symbolic.unsignedIntValue);
+        NSFont *chosen=logical_font_with_traits(target,base,point,requested);
+        if(chosen)return (CTFontRef)[chosen retain];
+    }
+    NSMutableDictionary *query=[NSMutableDictionary dictionaryWithObject:target forKey:NSFontFamilyAttribute];
+    if(style)query[NSFontFaceAttribute]=style;
+    if(traits.count)query[NSFontTraitsAttribute]=traits;
+    NSFontDescriptor *fd=[NSFontDescriptor fontDescriptorWithFontAttributes:query];
+    NSFontDescriptor *candidate=(NSFontDescriptor *)CTFontDescriptorCreateMatchingFontDescriptor((CTFontDescriptorRef)fd,NULL);
+    NSFont *chosen=candidate?font_copy_named(candidate.postscriptName,point):base;
+    [candidate release];
+    return (CTFontRef)[chosen retain];
 }
 CTFontCollectionRef CTFontCollectionCreateWithFontDescriptors(CFArrayRef d, CFDictionaryRef o) {
     BOOL unique = font_collection_remove_duplicates((NSDictionary *)o);
@@ -1040,6 +1545,49 @@ CFArrayRef CTFontCopyVariationAxesInternal(CTFontRef f) { return CTFontCopyVaria
 CGFontRef CTFontCopyGraphicsFont(CTFontRef f, CTFontDescriptorRef *attributes) {
     if (attributes) *attributes = CTFontCopyFontDescriptor(f);
     return (CGFontRef)[(NSFont *)f retain];
+}
+/* A CGFont represents the logical face, not the CoreText carrier size.
+ * Match existing advertised PostScript/full logical names, not fabricated
+ * unknown faces. UI aliases come from their established font factories. */
+CGFontRef CGFontCreateWithFontName(CFStringRef rawName) {
+    NSString *name=(NSString *)rawName;
+    if(!name.length)return NULL;
+    NSMutableArray *names=(NSMutableArray *)CTFontManagerCopyAvailablePostScriptNames();
+    for(NSString *ui in @[@".AppleSystemUIFont",@".AppleSystemUIFontBold",@".AppleSystemUIFontMonospaced"])
+        if(![names containsObject:ui])[names addObject:ui];
+    NSFont *chosen=nil;
+    for(NSString *candidate in names) {
+        NSString *full=[candidate stringByReplacingOccurrencesOfString:@"-" withString:@" "];
+        if([name caseInsensitiveCompare:candidate]==NSOrderedSame||[name caseInsensitiveCompare:full]==NSOrderedSame) {
+            chosen=font_copy_named(candidate,12);break;
+        }
+    }
+    [names release];return (CGFontRef)[chosen retain];
+}
+CFStringRef CGFontCopyPostScriptName(CGFontRef f) {
+    return f?CTFontCopyPostScriptName((CTFontRef)f):NULL;
+}
+CFStringRef CGFontCopyFullName(CGFontRef f) {
+    return f?CTFontCopyFullName((CTFontRef)f):NULL;
+}
+size_t CGFontGetNumberOfGlyphs(CGFontRef f) {
+    return f?(size_t)CTFontGetGlyphCount((CTFontRef)f):0;
+}
+int CGFontGetUnitsPerEm(CGFontRef f) {
+    return f?(int)CTFontGetUnitsPerEm((CTFontRef)f):0;
+}
+CTFontRef CTFontCreateWithGraphicsFont(CGFontRef f,CGFloat size,const CGAffineTransform *m,CTFontDescriptorRef attributes) {
+    if(!f)return NULL;
+    return CTFontCreateCopyWithAttributes((CTFontRef)f,mw_ct_graphics_font_size(size),m,attributes);
+}
+CFStringRef CGFontCopyGlyphNameForGlyph(CGFontRef f,CGGlyph glyph) {
+    if(!f||!mw_bfont_enabled())return NULL;
+    MWCTPostTable post;NSData *data=font_post_table((NSFont *)f,&post);
+    if(!data)return NULL;
+    MWCTPostName name;CFStringRef result=NULL;
+    if(mw_ct_post_name(&post,glyph,&name))
+        result=CFStringCreateWithBytes(kCFAllocatorDefault,name.bytes,(CFIndex)name.length,kCFStringEncodingASCII,false);
+    [data release];return result;
 }
 CGFontRef CGFontRetain(CGFontRef f) { return (CGFontRef)[(NSFont *)f retain]; }
 void CGFontRelease(CGFontRef f) { [(NSFont *)f release]; }
@@ -1106,17 +1654,74 @@ __attribute__((constructor)) static void app_fonts(void) {
     }
 }
 
-/* ======================================================================= paragraph styles: an NSParagraphStyle */
+/* ======================================================================= text tabs and paragraph styles */
+CTTextTabRef CTTextTabCreate(CTTextAlignment alignment, double location, CFDictionaryRef options) {
+    return (CTTextTabRef)[[NSTextTab alloc] initWithTextAlignment:mw_alignment(alignment)
+                                                        location:location options:(NSDictionary *)options];
+}
+CTTextAlignment CTTextTabGetAlignment(CTTextTabRef tab) { return (CTTextAlignment)mw_ct_alignment([(NSTextTab *)tab alignment]); }
+double CTTextTabGetLocation(CTTextTabRef tab) { return [(NSTextTab *)tab location]; }
+@interface NSTextTab (MWCoreTextOptions)
+- (NSDictionary *)_mwTextTabOptionsOrNil;
+@end
+CFDictionaryRef CTTextTabGetOptions(CTTextTabRef tab) { return (CFDictionaryRef)[(NSTextTab *)tab _mwTextTabOptionsOrNil]; }
+
+static size_t paragraph_value_size(CTParagraphStyleSpecifier spec) {
+    switch (spec) {
+    case kCTParagraphStyleSpecifierAlignment: return sizeof(CTTextAlignment);
+    case kCTParagraphStyleSpecifierLineBreakMode: return sizeof(CTLineBreakMode);
+    case kCTParagraphStyleSpecifierBaseWritingDirection: return sizeof(CTWritingDirection);
+    case kCTParagraphStyleSpecifierTabStops: return sizeof(CFArrayRef);
+    case kCTParagraphStyleSpecifierFirstLineHeadIndent: case kCTParagraphStyleSpecifierHeadIndent:
+    case kCTParagraphStyleSpecifierTailIndent: case kCTParagraphStyleSpecifierDefaultTabInterval:
+    case kCTParagraphStyleSpecifierLineHeightMultiple: case kCTParagraphStyleSpecifierMaximumLineHeight:
+    case kCTParagraphStyleSpecifierMinimumLineHeight: case kCTParagraphStyleSpecifierLineSpacing:
+    case kCTParagraphStyleSpecifierMinimumLineSpacing: case kCTParagraphStyleSpecifierMaximumLineSpacing:
+    case kCTParagraphStyleSpecifierLineSpacingAdjustment:
+    case kCTParagraphStyleSpecifierParagraphSpacing: case kCTParagraphStyleSpecifierParagraphSpacingBefore:
+        return sizeof(CGFloat);
+    default: return 0;
+    }
+}
+static NSArray *paragraph_sorted_tabs(NSArray *tabs) {
+    if (![tabs isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray *sorted = [NSMutableArray array];
+    for (NSTextTab *tab in tabs) {
+        if (![tab isKindOfClass:[NSTextTab class]] || !isfinite(tab.location)) return nil;
+        NSUInteger at = 0;
+        while (at < sorted.count && [(NSTextTab *)sorted[at] location] <= tab.location) at++;
+        [sorted insertObject:tab atIndex:at];
+    }
+    return sorted;
+}
+static NSArray *paragraph_default_tabs(void) {
+    NSMutableArray *tabs = [NSMutableArray array];
+    for (NSUInteger i = 1; i <= 12; i++) {
+        CTTextTabRef tab = CTTextTabCreate(kCTTextAlignmentLeft, i*28.0, NULL);
+        [tabs addObject:(id)tab]; CFRelease(tab);
+    }
+    return tabs;
+}
 CTParagraphStyleRef CTParagraphStyleCreate(const CTParagraphStyleSetting *s, size_t n) {
     NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
+    p.tabStops = paragraph_default_tabs();
     for (size_t i = 0; s && i < n; i++) {
         const void *v = s[i].value;
-        if (!v) continue;
-        CGFloat f = s[i].valueSize == sizeof(CGFloat) ? *(const CGFloat *)v : 0;
+        size_t expected = paragraph_value_size(s[i].spec);
+        if (!v || !expected || s[i].valueSize != expected) continue;
+        CGFloat f = 0;
+        if (expected == sizeof(CGFloat) && s[i].spec != kCTParagraphStyleSpecifierTabStops)
+            memcpy(&f, v, sizeof f);
         switch (s[i].spec) {
         case kCTParagraphStyleSpecifierAlignment: p.alignment = mw_alignment(*(const uint8_t *)v); break;
         case kCTParagraphStyleSpecifierLineBreakMode: p.lineBreakMode = (NSLineBreakMode)*(const uint8_t *)v; break;
         case kCTParagraphStyleSpecifierBaseWritingDirection: p.baseWritingDirection = *(const int8_t *)v; break;
+        case kCTParagraphStyleSpecifierTabStops: {
+            CFArrayRef tabs; memcpy(&tabs, v, sizeof tabs);
+            NSArray *sorted = paragraph_sorted_tabs((NSArray *)tabs);
+            if (sorted) p.tabStops = sorted;
+            break;
+        }
         case kCTParagraphStyleSpecifierFirstLineHeadIndent: p.firstLineHeadIndent = f; break;
         case kCTParagraphStyleSpecifierHeadIndent: p.headIndent = f; break;
         case kCTParagraphStyleSpecifierTailIndent: p.tailIndent = f; break;
@@ -1124,18 +1729,29 @@ CTParagraphStyleRef CTParagraphStyleCreate(const CTParagraphStyleSetting *s, siz
         case kCTParagraphStyleSpecifierLineHeightMultiple: p.lineHeightMultiple = f; break;
         case kCTParagraphStyleSpecifierMaximumLineHeight: p.maximumLineHeight = f; break;
         case kCTParagraphStyleSpecifierMinimumLineHeight: p.minimumLineHeight = f; break;
-        case kCTParagraphStyleSpecifierLineSpacing: case kCTParagraphStyleSpecifierMinimumLineSpacing:
-        case kCTParagraphStyleSpecifierLineSpacingAdjustment: p.lineSpacing = f; break;
+        case kCTParagraphStyleSpecifierLineSpacing: if(isfinite(f)&&f>=0)p.lineSpacing=f; break;
+        case kCTParagraphStyleSpecifierMinimumLineSpacing: [p _mwSetMinimumLineSpacing:f]; break;
+        case kCTParagraphStyleSpecifierMaximumLineSpacing: [p _mwSetMaximumLineSpacing:f]; break;
+        case kCTParagraphStyleSpecifierLineSpacingAdjustment: [p _mwSetLineSpacingAdjustment:f]; break;
         case kCTParagraphStyleSpecifierParagraphSpacing: p.paragraphSpacing = f; break;
         case kCTParagraphStyleSpecifierParagraphSpacingBefore: p.paragraphSpacingBefore = f; break;
-        default: break;   /* tab stops, maximum line spacing, line bounds options */
+        default: break;   /* line bounds options */
         }
     }
-    return (CTParagraphStyleRef)p;
+    CTParagraphStyleRef immutable = (CTParagraphStyleRef)[p copy];
+    [p release]; return immutable;
 }
-CTParagraphStyleRef CTParagraphStyleCreateCopy(CTParagraphStyleRef p) { return (CTParagraphStyleRef)[(id)p mutableCopy]; }
+CTParagraphStyleRef CTParagraphStyleCreateCopy(CTParagraphStyleRef p) { return (CTParagraphStyleRef)[(id)p copy]; }
 bool CTParagraphStyleGetValueForSpecifier(CTParagraphStyleRef ps, CTParagraphStyleSpecifier spec, size_t size, void *buf) {
     NSParagraphStyle *p = (NSParagraphStyle *)ps;
+    if (!p || !buf) return false;
+    size_t expected = paragraph_value_size(spec);
+    if (!expected) { memset(buf, 0, size); return false; }
+    if (size < expected) return false;
+    if (spec == kCTParagraphStyleSpecifierTabStops) {
+        CFArrayRef tabs = (CFArrayRef)p.tabStops;
+        memcpy(buf, &tabs, sizeof tabs); return true;
+    }
     CGFloat f = 0; uint8_t b = 0; BOOL isf = YES;
     switch (spec) {
     case kCTParagraphStyleSpecifierAlignment: b = mw_ct_alignment(p.alignment); isf = NO; break;
@@ -1148,14 +1764,15 @@ bool CTParagraphStyleGetValueForSpecifier(CTParagraphStyleRef ps, CTParagraphSty
     case kCTParagraphStyleSpecifierLineHeightMultiple: f = p.lineHeightMultiple; break;
     case kCTParagraphStyleSpecifierMaximumLineHeight: f = p.maximumLineHeight; break;
     case kCTParagraphStyleSpecifierMinimumLineHeight: f = p.minimumLineHeight; break;
-    case kCTParagraphStyleSpecifierLineSpacing: case kCTParagraphStyleSpecifierMinimumLineSpacing:
-    case kCTParagraphStyleSpecifierLineSpacingAdjustment: f = p.lineSpacing; break;
+    case kCTParagraphStyleSpecifierLineSpacing: f=p.lineSpacing; break;
+    case kCTParagraphStyleSpecifierMinimumLineSpacing: f=[p _mwMinimumLineSpacing]; break;
+    case kCTParagraphStyleSpecifierMaximumLineSpacing: f=[p _mwMaximumLineSpacing]; break;
+    case kCTParagraphStyleSpecifierLineSpacingAdjustment: f=[p _mwLineSpacingAdjustment]; break;
     case kCTParagraphStyleSpecifierParagraphSpacing: f = p.paragraphSpacing; break;
     case kCTParagraphStyleSpecifierParagraphSpacingBefore: f = p.paragraphSpacingBefore; break;
     default: return false;
     }
-    if (!buf) return false;
-    if (isf) { if (size < sizeof f) return false; memcpy(buf, &f, sizeof f); }
-    else { if (size < 1) return false; memcpy(buf, &b, 1); }
+    if (isf) memcpy(buf, &f, sizeof f);
+    else memcpy(buf, &b, sizeof b);
     return true;
 }

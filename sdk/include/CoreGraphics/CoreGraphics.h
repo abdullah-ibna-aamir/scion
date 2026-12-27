@@ -34,6 +34,7 @@ CF_EXTERN_C_BEGIN
 typedef struct __attribute__((objc_bridge(id))) CGColor *CGColorRef;
 typedef struct __attribute__((objc_bridge(id))) CGColorSpace *CGColorSpaceRef;
 typedef struct __attribute__((objc_bridge(id))) CGImage *CGImageRef;
+typedef struct __attribute__((objc_bridge(id))) CGGradient *CGGradientRef;
 typedef struct __attribute__((objc_bridge(id))) CGContext *CGContextRef;
 typedef uint32_t CGDirectDisplayID;
 typedef int32_t CGError;
@@ -52,7 +53,8 @@ CGFloat CGRectGetMinX(CGRect r); CGFloat CGRectGetMidX(CGRect r); CGFloat CGRect
 CGFloat CGRectGetMinY(CGRect r); CGFloat CGRectGetMidY(CGRect r); CGFloat CGRectGetMaxY(CGRect r);
 CGFloat CGRectGetWidth(CGRect r); CGFloat CGRectGetHeight(CGRect r);
 bool CGRectEqualToRect(CGRect a, CGRect b); bool CGSizeEqualToSize(CGSize a, CGSize b); bool CGPointEqualToPoint(CGPoint a, CGPoint b);
-bool CGRectIsEmpty(CGRect r); bool CGRectIsNull(CGRect r); bool CGRectContainsPoint(CGRect r, CGPoint p); bool CGRectContainsRect(CGRect a, CGRect b);
+bool CGRectIsEmpty(CGRect r); bool CGRectIsNull(CGRect r); bool CGRectIsInfinite(CGRect r);
+bool CGRectContainsPoint(CGRect r, CGPoint p); bool CGRectContainsRect(CGRect a, CGRect b);
 bool CGRectIntersectsRect(CGRect a, CGRect b);
 CGRect CGRectStandardize(CGRect r); CGRect CGRectInset(CGRect r, CGFloat dx, CGFloat dy); CGRect CGRectOffset(CGRect r, CGFloat dx, CGFloat dy);
 CGRect CGRectIntersection(CGRect a, CGRect b); CGRect CGRectUnion(CGRect a, CGRect b); CGRect CGRectIntegral(CGRect r);
@@ -69,10 +71,20 @@ CGColorRef CGColorCreate(CGColorSpaceRef space, const CGFloat *components);
 CGColorRef CGColorGetConstantColor(CFStringRef name);
 CGColorRef CGColorRetain(CGColorRef c); void CGColorRelease(CGColorRef c);
 size_t CGColorGetNumberOfComponents(CGColorRef c); const CGFloat *CGColorGetComponents(CGColorRef c); CGFloat CGColorGetAlpha(CGColorRef c);
+CGColorRef CGColorCreateCopy(CGColorRef c);
 CGColorRef CGColorCreateCopyWithAlpha(CGColorRef c, CGFloat a);
+CGColorSpaceRef CGColorGetColorSpace(CGColorRef c);
+bool CGColorEqualToColor(CGColorRef a, CGColorRef b);
 CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void); CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef name);
 void CGColorSpaceRelease(CGColorSpaceRef s); CGColorSpaceRef CGColorSpaceRetain(CGColorSpaceRef s);
 CGColorSpaceRef CGColorSpaceCreateDeviceGray(void); size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef s);
+typedef MW_CG_ENUM(int32_t, CGColorSpaceModel) {
+    kCGColorSpaceModelUnknown = -1, kCGColorSpaceModelMonochrome = 0,
+    kCGColorSpaceModelRGB = 1, kCGColorSpaceModelCMYK = 2, kCGColorSpaceModelLab = 3,
+    kCGColorSpaceModelDeviceN = 4, kCGColorSpaceModelIndexed = 5,
+    kCGColorSpaceModelPattern = 6, kCGColorSpaceModelXYZ = 7
+};
+CGColorSpaceModel CGColorSpaceGetModel(CGColorSpaceRef s);
 CFStringRef CGColorSpaceCopyName(CGColorSpaceRef s);
 extern const CFStringRef kCGColorSpaceGenericGray, kCGColorSpaceLinearGray;
 extern const CFStringRef kCGColorBlack, kCGColorWhite, kCGColorClear;
@@ -107,7 +119,9 @@ typedef MW_CG_ENUM(int32_t, CGBlendMode) { kCGBlendModeNormal = 0, kCGBlendModeM
                kCGBlendModeHue, kCGBlendModeSaturation, kCGBlendModeColor, kCGBlendModeLuminosity, kCGBlendModeClear = 16, kCGBlendModeCopy = 17,
                kCGBlendModeSourceIn, kCGBlendModeSourceOut, kCGBlendModeSourceAtop, kCGBlendModeDestinationOver, kCGBlendModeDestinationIn,
                kCGBlendModeDestinationOut, kCGBlendModeDestinationAtop, kCGBlendModeXOR, kCGBlendModePlusDarker, kCGBlendModePlusLighter };
-typedef enum { kCGRenderingIntentDefault = 0 } CGColorRenderingIntent;
+typedef enum { kCGRenderingIntentDefault = 0, kCGRenderingIntentAbsoluteColorimetric = 1,
+    kCGRenderingIntentRelativeColorimetric = 2, kCGRenderingIntentPerceptual = 3,
+    kCGRenderingIntentSaturation = 4 } CGColorRenderingIntent;
 typedef uint32_t CGBitmapInfo;
 enum {
     kCGImageAlphaNone = 0, kCGImageAlphaPremultipliedLast = 1, kCGImageAlphaPremultipliedFirst = 2, kCGImageAlphaLast = 3, kCGImageAlphaFirst = 4,
@@ -138,6 +152,11 @@ CGPathRef CGPathCreateWithEllipseInRect(CGRect r, const CGAffineTransform *t);
 CGPathRef CGPathCreateWithRoundedRect(CGRect r, CGFloat rx, CGFloat ry, const CGAffineTransform *t);
 CGPathRef CGPathCreateCopy(CGPathRef p);
 CGMutablePathRef CGPathCreateMutableCopy(CGPathRef p);
+CGPathRef CGPathCreateCopyByTransformingPath(CGPathRef p, const CGAffineTransform *t);
+CGPathRef CGPathCreateCopyByDashingPath(CGPathRef p, const CGAffineTransform *t, CGFloat phase, const CGFloat *lengths, size_t count);
+CGPathRef CGPathCreateCopyByStrokingPath(CGPathRef p, const CGAffineTransform *t, CGFloat width, CGLineCap cap, CGLineJoin join, CGFloat miterLimit);
+CGMutablePathRef CGPathCreateMutableCopyByTransformingPath(CGPathRef p, const CGAffineTransform *t);
+bool CGPathEqualToPath(CGPathRef a, CGPathRef b);
 CGPathRef CGPathRetain(CGPathRef p); void CGPathRelease(CGPathRef p);
 void CGPathMoveToPoint(CGMutablePathRef p, const CGAffineTransform *t, CGFloat x, CGFloat y);
 void CGPathAddLineToPoint(CGMutablePathRef p, const CGAffineTransform *t, CGFloat x, CGFloat y);
@@ -154,6 +173,7 @@ void CGPathAddLines(CGMutablePathRef p, const CGAffineTransform *t, const CGPoin
 void CGPathAddPath(CGMutablePathRef p, const CGAffineTransform *t, CGPathRef other);
 void CGPathCloseSubpath(CGMutablePathRef p);
 bool CGPathIsEmpty(CGPathRef p);
+bool CGPathIsRect(CGPathRef p, CGRect *rect);
 CGRect CGPathGetBoundingBox(CGPathRef p); CGRect CGPathGetPathBoundingBox(CGPathRef p);
 CGPoint CGPathGetCurrentPoint(CGPathRef p);
 bool CGPathContainsPoint(CGPathRef p, const CGAffineTransform *t, CGPoint pt, bool eoFill);
@@ -162,6 +182,9 @@ typedef enum { kCGPathElementMoveToPoint, kCGPathElementAddLineToPoint, kCGPathE
 typedef struct CGPathElement { CGPathElementType type; CGPoint *points; } CGPathElement;
 typedef void (*CGPathApplierFunction)(void *info, const CGPathElement *element);
 void CGPathApply(CGPathRef p, void *info, CGPathApplierFunction function);
+#if __BLOCKS__
+void CGPathApplyWithBlock(CGPathRef p, void (^block)(const CGPathElement *element));
+#endif
 
 CGDataProviderRef CGDataProviderCreateWithData(void *info, const void *data, size_t size, CGDataProviderReleaseDataCallback release);
 CGDataProviderRef CGDataProviderCreateWithCFData(CFTypeRef data);
@@ -169,6 +192,8 @@ CFTypeRef CGDataProviderCopyData(CGDataProviderRef p);
 void CGDataProviderRelease(CGDataProviderRef p); CGDataProviderRef CGDataProviderRetain(CGDataProviderRef p);
 CGImageRef CGImageMaskCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t bpr, CGDataProviderRef provider, const CGFloat *decode, bool interpolate);
 bool CGImageIsMask(CGImageRef i);
+bool CGImageGetShouldInterpolate(CGImageRef i);
+CGColorRenderingIntent CGImageGetRenderingIntent(CGImageRef i);
 CGImageRef CGImageCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t bpr, CGColorSpaceRef space, CGBitmapInfo info,
                          CGDataProviderRef provider, const CGFloat *decode, bool interpolate, CGColorRenderingIntent intent);
 CGImageRef CGImageCreateWithImageInRect(CGImageRef i, CGRect r);
@@ -179,6 +204,13 @@ size_t CGImageGetWidth(CGImageRef i); size_t CGImageGetHeight(CGImageRef i); siz
 size_t CGImageGetBitsPerPixel(CGImageRef i); size_t CGImageGetBitsPerComponent(CGImageRef i);
 CGBitmapInfo CGImageGetBitmapInfo(CGImageRef i); CGImageAlphaInfo CGImageGetAlphaInfo(CGImageRef i);
 CGDataProviderRef CGImageGetDataProvider(CGImageRef i); CGColorSpaceRef CGImageGetColorSpace(CGImageRef i);
+typedef uint32_t CGGradientDrawingOptions;
+enum { kCGGradientDrawsBeforeStartLocation=1u<<0, kCGGradientDrawsAfterEndLocation=1u<<1 };
+CGGradientRef CGGradientCreateWithColorComponents(CGColorSpaceRef space,const CGFloat *components,const CGFloat *locations,size_t count);
+CGGradientRef CGGradientRetain(CGGradientRef gradient); void CGGradientRelease(CGGradientRef gradient);
+void CGContextDrawRadialGradient(CGContextRef c,CGGradientRef gradient,CGPoint start,CGFloat startRadius,CGPoint end,CGFloat endRadius,CGGradientDrawingOptions options);
+void CGContextDrawLinearGradient(CGContextRef c,CGGradientRef gradient,CGPoint start,CGPoint end,CGGradientDrawingOptions options);
+
 
 CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bpc, size_t bpr, CGColorSpaceRef space, uint32_t info);
 void *CGBitmapContextGetData(CGContextRef c);
@@ -219,7 +251,9 @@ void CGContextAddRect(CGContextRef c, CGRect r); void CGContextAddRects(CGContex
 void CGContextAddEllipseInRect(CGContextRef c, CGRect r); void CGContextAddPath(CGContextRef c, CGPathRef p);
 void CGContextAddLines(CGContextRef c, const CGPoint *pts, size_t n);
 bool CGContextIsPathEmpty(CGContextRef c); CGPoint CGContextGetPathCurrentPoint(CGContextRef c); CGPathRef CGContextCopyPath(CGContextRef c); CGRect CGContextGetPathBoundingBox(CGContextRef c);
+bool CGContextPathContainsPoint(CGContextRef c, CGPoint p, CGPathDrawingMode mode);
 void CGContextFillPath(CGContextRef c); void CGContextEOFillPath(CGContextRef c); void CGContextStrokePath(CGContextRef c);
+void CGContextReplacePathWithStrokedPath(CGContextRef c);
 void CGContextDrawPath(CGContextRef c, CGPathDrawingMode m);
 void CGContextFillRect(CGContextRef c, CGRect r); void CGContextFillRects(CGContextRef c, const CGRect *r, size_t n);
 void CGContextStrokeRect(CGContextRef c, CGRect r); void CGContextStrokeRectWithWidth(CGContextRef c, CGRect r, CGFloat w);
@@ -227,15 +261,33 @@ void CGContextClearRect(CGContextRef c, CGRect r);
 void CGContextFillEllipseInRect(CGContextRef c, CGRect r); void CGContextStrokeEllipseInRect(CGContextRef c, CGRect r);
 void CGContextStrokeLineSegments(CGContextRef c, const CGPoint *pts, size_t n);
 void CGContextClip(CGContextRef c); void CGContextEOClip(CGContextRef c);
+void CGContextClipToMask(CGContextRef c, CGRect r, CGImageRef mask);
 void CGContextClipToRect(CGContextRef c, CGRect r); void CGContextClipToRects(CGContextRef c, const CGRect *r, size_t n);
 CGRect CGContextGetClipBoundingBox(CGContextRef c);
 void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef i);
+void CGContextDrawTiledImage(CGContextRef c, CGRect r, CGImageRef image);
 void CGContextFlush(CGContextRef c); void CGContextSynchronize(CGContextRef c);
 CGAffineTransform CGContextGetUserSpaceToDeviceSpaceTransform(CGContextRef c);
 CGPoint CGContextConvertPointToUserSpace(CGContextRef c, CGPoint p); CGRect CGContextConvertRectToUserSpace(CGContextRef c, CGRect r);
 CGPoint CGContextConvertPointToDeviceSpace(CGContextRef c, CGPoint p);
+CGSize CGContextConvertSizeToDeviceSpace(CGContextRef c, CGSize s);
+CGSize CGContextConvertSizeToUserSpace(CGContextRef c, CGSize s);
 CGRect CGContextConvertRectToDeviceSpace(CGContextRef c, CGRect r);
 typedef const struct _MWCGFont *CGFontRef;
+CGFontRef CGFontCreateWithFontName(CFStringRef name);
+CFStringRef CGFontCopyPostScriptName(CGFontRef font);
+CFStringRef CGFontCopyFullName(CGFontRef font);
+CFStringRef CGFontCopyGlyphNameForGlyph(CGFontRef font, CGGlyph glyph);
+size_t CGFontGetNumberOfGlyphs(CGFontRef font);
+int CGFontGetUnitsPerEm(CGFontRef font);
+int CGFontGetAscent(CGFontRef font);
+int CGFontGetDescent(CGFontRef font);
+int CGFontGetLeading(CGFontRef font);
+int CGFontGetCapHeight(CGFontRef font);
+int CGFontGetXHeight(CGFontRef font);
+CGRect CGFontGetFontBBox(CGFontRef font);
+bool CGFontGetGlyphAdvances(CGFontRef font, const CGGlyph *glyphs, size_t count, int *advances);
+bool CGFontGetGlyphBBoxes(CGFontRef font, const CGGlyph *glyphs, size_t count, CGRect *bboxes);
 void CGContextSetFont(CGContextRef c, CGFontRef f); void CGContextSetFontSize(CGContextRef c, CGFloat s);
 void CGContextSetAllowsFontSubpixelPositioning(CGContextRef c, bool f); void CGContextSetShouldSubpixelPositionFonts(CGContextRef c, bool f);
 void CGContextSetAllowsFontSubpixelQuantization(CGContextRef c, bool f); void CGContextSetShouldSubpixelQuantizeFonts(CGContextRef c, bool f);

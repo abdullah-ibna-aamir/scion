@@ -14,8 +14,15 @@ static BOOL is_plist_object(id o) {
         || [o isKindOfClass:[NSDate class]] || [o isKindOfClass:[NSArray class]] || [o isKindOfClass:[NSDictionary class]];
 }
 
+/* Finish containers at their creation boundary. A shallow immutable copy is
+ * sufficient because descendants have already been finalized. In particular,
+ * an immutable binary-plist cache must never contain a mutable container. */
+static id plist_finish_container(id container, BOOL immutable) {
+    return immutable ? [[container copy] autorelease] : container;
+}
+
 /* ======================================================================= XML */
-typedef struct { const char *p, *end; BOOL leaves; } xin;
+typedef struct { const char *p, *end; BOOL leaves, immutable; } xin;
 static void xml_skip(xin *x) { /* white space, comments, <?...?>, <!DOCTYPE ...> */
     for (;;) {
         while (x->p < x->end && (*x->p == ' ' || *x->p == '\t' || *x->p == '\n' || *x->p == '\r')) x->p++;
@@ -71,13 +78,13 @@ static id xml_value(xin *x, int depth) {
     if (x->p >= x->end || *x->p != '<') return nil;
     if (xml_lit(x, "<true/>")) return [NSNumber numberWithBool:YES];
     if (xml_lit(x, "<false/>")) return [NSNumber numberWithBool:NO];
-    if (xml_lit(x, "<dict/>")) return [NSMutableDictionary dictionary];
-    if (xml_lit(x, "<array/>")) return [NSMutableArray array];
+    if (xml_lit(x, "<dict/>")) return plist_finish_container([NSMutableDictionary dictionary], x->immutable);
+    if (xml_lit(x, "<array/>")) return plist_finish_container([NSMutableArray array], x->immutable);
     if (xml_lit(x, "<dict>")) {
         NSMutableDictionary *d = [NSMutableDictionary dictionary];
         for (;;) {
             xml_skip(x);
-            if (xml_lit(x, "</dict>")) return d;
+            if (xml_lit(x, "</dict>")) return plist_finish_container(d, x->immutable);
             NSString *k = xml_simple(x, "key"); if (!k) return nil;
             id v = xml_value(x, depth + 1); if (!v) return nil;
             [d setObject:v forKey:k];
@@ -87,7 +94,7 @@ static id xml_value(xin *x, int depth) {
         NSMutableArray *a = [NSMutableArray array];
         for (;;) {
             xml_skip(x);
-            if (xml_lit(x, "</array>")) return a;
+            if (xml_lit(x, "</array>")) return plist_finish_container(a, x->immutable);
             id v = xml_value(x, depth + 1); if (!v) return nil;
             [a addObject:v];
         }
@@ -113,8 +120,8 @@ static id xml_value(xin *x, int depth) {
     }
     return nil;
 }
-static id xml_read(NSData *data, BOOL leaves) {
-    xin x = {[data bytes], (const char *)[data bytes] + [data length], leaves};
+static id xml_read(NSData *data, BOOL leaves, BOOL immutable) {
+    xin x = {[data bytes], (const char *)[data bytes] + [data length], leaves, immutable};
     if (x.end - x.p >= 3 && (unsigned char)x.p[0] == 0xef && (unsigned char)x.p[1] == 0xbb && (unsigned char)x.p[2] == 0xbf) x.p += 3; /* BOM */
     xml_skip(&x);
     BOOL wrapped = NO;
@@ -165,7 +172,7 @@ static BOOL xml_write(NSMutableString *out, id o, int indent) {
 /* ======================================================================= binary (bplist00) */
 /* Objects may be shared, so a small file can describe an exponentially large tree: like CF, immutable reads decode each
  * object once (cache), and every read has a budget of objects. */
-typedef struct { const uint8_t *b; NSUInteger n; uint64_t *offs; uint64_t count; unsigned refsz; BOOL leaves; uint8_t *busy; id *cache; uint64_t budget; } bin;
+typedef struct { const uint8_t *b; NSUInteger n; uint64_t *offs; uint64_t count; unsigned refsz; BOOL leaves, immutable; uint8_t *busy; id *cache; uint64_t budget; } bin;
 static uint64_t be(const uint8_t *p, unsigned n) { uint64_t v = 0; for (unsigned i = 0; i < n; i++) v = v << 8 | p[i]; return v; }
 static id bin_obj(bin *r, uint64_t idx, int depth);
 /* the count after a marker: low nibble, or an int object when it is 0xF */
@@ -237,11 +244,12 @@ static id bin_decode(bin *r, uint64_t idx, int depth) {
                 if (!k || !v) { d = nil; break; }
                 [d setObject:v forKey:k];
             }
-            result = d;
+            result = plist_finish_container(d, r->immutable);
         } else {
             NSMutableArray *a = [NSMutableArray arrayWithCapacity:(NSUInteger)cnt];
             for (uint64_t i = 0; i < cnt; i++) { id v = bin_obj(r, be(r->b + pos + i * r->refsz, r->refsz), depth + 1); if (!v) { a = nil; break; } [a addObject:v]; }
-            result = hi == 0xc && a ? (id)[NSMutableSet setWithArray:a] : a;
+            /* Preserve the pre-existing nonstandard binary set representation. */
+            result = hi == 0xc && a ? (id)[NSMutableSet setWithArray:a] : plist_finish_container(a, r->immutable);
         }
         r->busy[idx] = 0;
         return result;
@@ -249,7 +257,7 @@ static id bin_decode(bin *r, uint64_t idx, int depth) {
     }
     return nil;
 }
-static id bin_read(NSData *data, BOOL leaves, BOOL share) {   /* share: immutable read, shared objects decoded once */
+static id bin_read(NSData *data, BOOL leaves, BOOL immutable) {   /* immutable: shared objects decoded once */
     const uint8_t *b = [data bytes]; NSUInteger n = [data length];
     if (n < 8 + 32 || memcmp(b, "bplist0", 7)) return nil;
     const uint8_t *t = b + n - 32;
@@ -257,7 +265,7 @@ static id bin_read(NSData *data, BOOL leaves, BOOL share) {   /* share: immutabl
     if (offsz < 1 || offsz > 8 || refsz < 1 || refsz > 8 || count == 0 || count > n || top >= count || table < 8 || table > n - 32 || count * offsz > n - 32 - table) return nil;
     uint64_t *offs = malloc((size_t)count * sizeof *offs);
     for (uint64_t i = 0; i < count; i++) { offs[i] = be(b + table + i * offsz, offsz); if (offs[i] < 8 || offs[i] >= table) { free(offs); return nil; } }
-    bin r = {b, n, offs, count, refsz, leaves, calloc((size_t)count, 1), share ? calloc((size_t)count, sizeof(id)) : NULL, 1u << 22};
+    bin r = {b, n, offs, count, refsz, leaves, immutable, calloc((size_t)count, 1), immutable ? calloc((size_t)count, sizeof(id)) : NULL, 1u << 22};
     id v = [bin_obj(&r, top, 0) retain];
     if (r.cache) { for (uint64_t i = 0; i < count; i++) [r.cache[i] release]; free(r.cache); }
     free(offs); free(r.busy);
@@ -466,8 +474,10 @@ static void os_write(NSMutableString *out, id o) {
     return [s dataUsingEncoding:NSUTF8StringEncoding];
 }
 + (id)propertyListWithData:(NSData *)d options:(NSPropertyListReadOptions)o format:(NSPropertyListFormat *)f error:(NSError **)e {
-    BOOL leaves = o == NSPropertyListMutableContainersAndLeaves; id v = nil; NSPropertyListFormat fmt = 0;
-    if ([d length] >= 6 && !memcmp([d bytes], "bplist", 6)) { v = bin_read(d, leaves, o == NSPropertyListImmutable); fmt = NSPropertyListBinaryFormat_v1_0; }
+    BOOL leaves = o == NSPropertyListMutableContainersAndLeaves;
+    BOOL immutable = o == NSPropertyListImmutable;
+    id v = nil; NSPropertyListFormat fmt = 0;
+    if ([d length] >= 6 && !memcmp([d bytes], "bplist", 6)) { v = bin_read(d, leaves, immutable); fmt = NSPropertyListBinaryFormat_v1_0; }
     else {
         /* UTF-16 text (Xcode writes .strings that way): parse its UTF-8 form */
         const unsigned char *u = [d bytes];
@@ -480,9 +490,20 @@ static void os_write(NSMutableString *out, id o) {
         const char *b = [d bytes], *end = b + [d length]; if (end - b >= 3 && (unsigned char)b[0] == 0xef) b += 3;
         while (b < end && (*b == ' ' || *b == '\n' || *b == '\r' || *b == '\t')) b++;
         if (b + 1 < end && b[0] == '<' && (b[1] == '?' || b[1] == '!' || b[1] == 'p' || b[1] == 'd' || b[1] == 'a' || b[1] == 's')) {
-            v = xml_read(d, leaves); fmt = NSPropertyListXMLFormat_v1_0;
+            v = xml_read(d, leaves, immutable); fmt = NSPropertyListXMLFormat_v1_0;
         }
-        if (!v) { v = os_read(d, leaves); fmt = NSPropertyListOpenStepFormat; }
+        if (!v) {
+            id parsed = os_read(d, leaves);
+            fmt = NSPropertyListOpenStepFormat;
+            /* The legacy parser also serves other callers. Normalize only
+             * the public read result, including quoted strings, hex data and
+             * shorthand .strings values, without changing its syntax. */
+            if (parsed) {
+                CFOptionFlags mode = immutable ? kCFPropertyListImmutable :
+                    leaves ? kCFPropertyListMutableContainersAndLeaves : kCFPropertyListMutableContainers;
+                v = [(id)CFPropertyListCreateDeepCopy(NULL, (CFPropertyListRef)parsed, mode) autorelease];
+            }
+        }
     }
     if (!v) { if (e) *e = plist_error(3840, @"The data couldn't be read because it isn't in the correct format."); return nil; }
     if (f) *f = fmt;

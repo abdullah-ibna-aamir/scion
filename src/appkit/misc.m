@@ -1097,16 +1097,99 @@ static NSData *wav_decode(NSData *d, int *rate, int *channels) {
 @end
 
 /* NSToolbar: kept as data; windows show no toolbar strip (ponytail: draw the items under the title bar) */
-@interface NSToolbarItem : NSObject <NSCopying>
-@property(readonly, copy) NSString *itemIdentifier; @property(copy) NSString *label, *paletteLabel, *toolTip;
-@property(retain) NSImage *image; @property(retain) NSView *view; @property(assign) id target; @property SEL action;
-@property NSInteger tag; @property(getter=isEnabled) BOOL enabled; @property(getter=isBordered) BOOL bordered;
-@end
 @implementation NSToolbarItem
 - (instancetype)initWithItemIdentifier:(NSString *)i { if ((self = [super init])) { _itemIdentifier = [i copy]; _enabled = YES; } return self; }
 - (void)dealloc { [_itemIdentifier release]; [_label release]; [_paletteLabel release]; [_toolTip release]; [_image release]; [_view release]; [super dealloc]; }
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
 - (void)validate {}
+@end
+/* Selection is ordinary model state, separate from any native toolbar presentation. */
+static NSInteger mw_toolbar_group_remap(NSArray *old, NSArray *next, NSInteger index) {
+    if (index < 0 || (NSUInteger)index >= old.count) return -1;
+    id item = old[(NSUInteger)index];
+    // Preserve the occurrence when the same object appears in several slots.
+    NSUInteger occurrence = 0;
+    for (NSInteger i = 0; i < index; i++) if (old[(NSUInteger)i] == item) occurrence++;
+    for (NSUInteger i = 0; i < next.count; i++) if (next[i] == item) {
+        if (!occurrence) return (NSInteger)i;
+        occurrence--;
+    }
+    return -1;
+}
+@implementation NSToolbarItemGroup { NSMutableArray<NSNumber *> *_selectedIndexes; NSInteger _selectedIndex; }
+- (instancetype)init { return [self initWithItemIdentifier:@""]; }
+- (instancetype)initWithItemIdentifier:(NSString *)identifier {
+    if ((self = [super initWithItemIdentifier:identifier])) {
+        _subitems = [@[] retain]; _selectedIndexes = [NSMutableArray new];
+        _selectedIndex = -1;
+        _selectionMode = NSToolbarItemGroupSelectionModeSelectOne;
+    }
+    return self;
+}
+- (void)dealloc { [_subitems release]; [_selectedIndexes release]; [super dealloc]; }
+- (void)_mwUpdateGroupSelection {
+    NSNumber *last = _selectedIndexes.lastObject;
+    _selectedIndex = last ? last.integerValue : -1;
+}
+- (void)setSubitems:(NSArray<NSToolbarItem *> *)items {
+    if (items && ![items isKindOfClass:[NSArray class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Toolbar subitems require an array"]; return;
+    }
+    for (id item in items) if (![item isKindOfClass:[NSToolbarItem class]] || item == self) {
+        [NSException raise:NSInvalidArgumentException format:@"Invalid toolbar subitem"]; return;
+    }
+    NSArray *next = [items ?: @[] copy];
+    NSMutableArray *nextSelected = [NSMutableArray new];
+    for (NSNumber *number in _selectedIndexes) {
+        NSInteger index = mw_toolbar_group_remap(_subitems, next, number.integerValue);
+        if (index >= 0 && ![nextSelected containsObject:@(index)]) [nextSelected addObject:@(index)];
+    }
+    NSInteger recent = mw_toolbar_group_remap(_subitems, next, _selectedIndex);
+    [_subitems release]; _subitems = next;
+    [_selectedIndexes release]; _selectedIndexes = nextSelected;
+    if (_selectionMode == NSToolbarItemGroupSelectionModeMomentary) _selectedIndex = recent;
+    else [self _mwUpdateGroupSelection];
+}
+- (void)setSelectionMode:(NSToolbarItemGroupSelectionMode)mode {
+    if (mode < NSToolbarItemGroupSelectionModeSelectOne ||
+        mode > NSToolbarItemGroupSelectionModeMomentary || mode == _selectionMode) return;
+    NSToolbarItemGroupSelectionMode previous = _selectionMode;
+    _selectionMode = mode;
+    if (mode == NSToolbarItemGroupSelectionModeMomentary) {
+        // Retain the latest index but no persistent highlighted membership.
+        [_selectedIndexes removeAllObjects];
+    } else {
+        if (previous == NSToolbarItemGroupSelectionModeMomentary) [_selectedIndexes removeAllObjects];
+        if (mode == NSToolbarItemGroupSelectionModeSelectOne && _selectedIndexes.count > 1) {
+            NSNumber *last = [[_selectedIndexes lastObject] retain];
+            [_selectedIndexes removeAllObjects]; [_selectedIndexes addObject:last]; [last release];
+        }
+        [self _mwUpdateGroupSelection];
+    }
+}
+- (NSInteger)selectedIndex { return _selectedIndex; }
+- (void)setSelectedIndex:(NSInteger)index {
+    if (index == -1) { [_selectedIndexes removeAllObjects]; _selectedIndex = -1; return; }
+    [self setSelected:YES atIndex:index];
+}
+- (void)setSelected:(BOOL)selected atIndex:(NSInteger)index {
+    if (index < 0 || (NSUInteger)index >= _subitems.count) return;
+    if (_selectionMode == NSToolbarItemGroupSelectionModeMomentary) {
+        if (selected) _selectedIndex = index;
+        else if (_selectedIndex == index) _selectedIndex = -1;
+        return;
+    }
+    NSNumber *number = @(index);
+    if (selected && _selectionMode == NSToolbarItemGroupSelectionModeSelectOne)
+        [_selectedIndexes removeAllObjects];
+    [_selectedIndexes removeObject:number];
+    if (selected) [_selectedIndexes addObject:number];
+    [self _mwUpdateGroupSelection];
+}
+- (BOOL)isSelectedAtIndex:(NSInteger)index {
+    return index >= 0 && (NSUInteger)index < _subitems.count &&
+        [_selectedIndexes containsObject:@(index)];
+}
 @end
 @interface NSToolbar : NSObject
 @property(readonly, copy) NSString *identifier; @property(assign) id delegate; @property(getter=isVisible) BOOL visible;

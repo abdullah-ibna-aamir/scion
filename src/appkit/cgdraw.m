@@ -3,10 +3,26 @@
  * Device space is y-up in pixels; memory row 0 is the top, as in CG. Paths are stored in device space (transformed by the
  * CTM when they are built, like CG). Filling: scanlines with 4 sub-rows and exact horizontal coverage (antialiased),
  * nonzero or even-odd. Strokes become consistently oriented polygons (segments, joins, caps) filled nonzero.
- * ponytail: no dashes, shadows, gradients or separable blend modes (Porter-Duff ones only, and only under the shape drawn); every edge is visited per sub-row
+ * ponytail: no shadows; every edge is visited per sub-row
  * (fine for UI paths; an active-edge list if huge paths show up). */
 #import "internal.h"
+#include "cgcolorvalues.h"
+#include "cggeometrymodel.h"
+#include "cgdashmodel.h"
+#include "cgclipmask_model.h"
+#include "cglineargradient_model.h"
+#include "cgseparableblend_model.h"
+#include "cgvectorblend_model.h"
+#include "cgradial_model.h"
+#define MW_STROKE_POINT CGPoint
+#include "cgstroke_model.h"
+#undef MW_STROKE_POINT
 #include "../pixelcopy.h"
+#include "cgcurvebounds.h"
+#include "cgcontrolbounds.h"
+#include "cgpath_rect.h"
+#include "cgbitmap_sampling.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -173,6 +189,29 @@ CGPathRef CGPathCreateWithEllipseInRect(CGRect r, const CGAffineTransform *t) { 
 CGPathRef CGPathCreateWithRoundedRect(CGRect r, CGFloat rx, CGFloat ry, const CGAffineTransform *t) { CGMutablePathRef p = CGPathCreateMutable(); prounded(P(p), t, r, rx, ry); return p; }
 CGMutablePathRef CGPathCreateMutableCopy(CGPathRef o) { CGMutablePathRef p = CGPathCreateMutable(); if (o) pappend(P(p), NULL, P(o)); return p; }
 CGPathRef CGPathCreateCopy(CGPathRef o) { return CGPathCreateMutableCopy(o); }
+CGMutablePathRef CGPathCreateMutableCopyByTransformingPath(CGPathRef src, const CGAffineTransform *t) {
+    if (!src) return NULL;
+    CGMutablePathRef dst = CGPathCreateMutable();
+    if (dst) pappend(P(dst), t, P(src));
+    return dst;
+}
+CGPathRef CGPathCreateCopyByTransformingPath(CGPathRef src, const CGAffineTransform *t) {
+    return CGPathCreateMutableCopyByTransformingPath(src, t);
+}
+static int ppointcount(int type) {
+    return type == E_CUBIC ? 3 : type == E_QUAD ? 2 : type == E_CLOSE ? 0 : 1;
+}
+bool CGPathEqualToPath(CGPathRef a, CGPathRef b) {
+    if (a == b) return true;
+    if (!a || !b || P(a)->_n != P(b)->_n) return false;
+    for (size_t i = 0; i < P(a)->_n; i++) {
+        const Elem *x = &P(a)->_e[i], *y = &P(b)->_e[i];
+        if (x->type != y->type) return false;
+        for (int j = 0; j < ppointcount(x->type); j++)
+            if (x->p[j].x != y->p[j].x || x->p[j].y != y->p[j].y) return false;
+    }
+    return true;
+}
 CGPathRef CGPathRetain(CGPathRef p) { if (p) [(id)p retain]; return p; }
 void CGPathRelease(CGPathRef p) { if (p) [(id)p release]; }
 void CGPathMoveToPoint(CGMutablePathRef p, const CGAffineTransform *t, CGFloat x, CGFloat y) { pmove(P(p), t, x, y); }
@@ -194,19 +233,72 @@ void CGPathAddLines(CGMutablePathRef p, const CGAffineTransform *t, const CGPoin
 void CGPathAddPath(CGMutablePathRef p, const CGAffineTransform *t, CGPathRef o) { if (o) pappend(P(p), t, P(o)); }
 void CGPathCloseSubpath(CGMutablePathRef p) { pclosepath(P(p)); }
 bool CGPathIsEmpty(CGPathRef p) { return !p || !P(p)->_n; }
-CGPoint CGPathGetCurrentPoint(CGPathRef p) { return p && P(p)->_n ? P(p)->_cur : CGPointZero; }
-static CGRect pbounds(_MWCGPath *p) { /* control-point box (CG's bounding box is tighter for curves: close enough) */
-    if (!p->_n) return CGRectNull;
-    CGFloat x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
-    for (size_t i = 0; i < p->_n; i++) {
-        Elem *e = &p->_e[i];
-        int np = e->type == E_CUBIC ? 3 : e->type == E_QUAD ? 2 : e->type == E_CLOSE ? 0 : 1;
-        for (int k = 0; k < np; k++) { x0 = fmin(x0, e->p[k].x); y0 = fmin(y0, e->p[k].y); x1 = fmax(x1, e->p[k].x); y1 = fmax(y1, e->p[k].y); }
-    }
-    return CGRectMake(x0, y0, x1 - x0, y1 - y0);
+static MWPathRectPoint prect_vertex(const void *elements, size_t n) {
+    CGPoint p=((const Elem *)elements)[n].p[0];
+    return (MWPathRectPoint){p.x,p.y};
 }
-CGRect CGPathGetBoundingBox(CGPathRef p) { return p ? pbounds(P(p)) : CGRectNull; }
-CGRect CGPathGetPathBoundingBox(CGPathRef p) { return CGPathGetBoundingBox(p); }
+bool CGPathIsRect(CGPathRef path, CGRect *rect) {
+    if(!path || !P(path)->_n)return false;
+    const _MWCGPath *p=P(path);
+    if(p->_e[0].type!=E_MOVE)return false;
+    size_t n=p->_n;
+    bool closed=p->_e[n-1].type==E_CLOSE;
+    if(closed)--n;
+    /* Exactly one polygonal subpath. A curve or another move is not a
+     * rectangle even if it has the same bounding box. */
+    for(size_t k=1;k<n;k++)if(p->_e[k].type!=E_LINE)return false;
+    MWPathRect r;
+    if(!mw_path_rect(p->_e,n,closed,prect_vertex,&r))return false;
+    if(rect)*rect=CGRectMake(r.x,r.y,r.w,r.h);
+    return true;
+}
+CGPoint CGPathGetCurrentPoint(CGPathRef p) { return p && P(p)->_n ? P(p)->_cur : CGPointZero; }
+static CGRect pbounds(_MWCGPath *p, const CGAffineTransform *t) {
+    if (!p->_n) return CGRectNull;
+    MWControlAffine affine;
+    if(t) affine=(MWControlAffine){t->a,t->b,t->c,t->d,t->tx,t->ty};
+    MWControlBounds b=mw_control_bounds_start();
+    for(size_t i=0;i<p->_n;i++) {
+        const Elem *e=&p->_e[i];
+        int np=ppointcount(e->type);
+        for(int k=0;k<np;k++)
+            mw_control_bounds_add(&b,e->p[k].x,e->p[k].y,t?&affine:NULL);
+    }
+    return CGRectMake(b.x0,b.y0,b.x1-b.x0,b.y1-b.y0);
+}
+CGRect CGPathGetBoundingBox(CGPathRef p) { return p ? pbounds(P(p),NULL) : CGRectNull; }
+CGRect CGPathGetPathBoundingBox(CGPathRef path) {
+    if (!path || !P(path)->_n) return CGRectNull;
+    CGFloat x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    CGPoint cur = {0,0}, start = cur;
+    for (size_t i = 0; i < P(path)->_n; i++) {
+        const Elem *e = &P(path)->_e[i];
+        switch (e->type) {
+        case E_MOVE:
+            start = cur = e->p[0];
+            mw_bound_point(cur.x, &x0, &x1); mw_bound_point(cur.y, &y0, &y1);
+            break;
+        case E_LINE:
+            cur = e->p[0];
+            mw_bound_point(cur.x, &x0, &x1); mw_bound_point(cur.y, &y0, &y1);
+            break;
+        case E_QUAD:
+            mw_quad_bounds(cur.x, e->p[0].x, e->p[1].x, &x0, &x1);
+            mw_quad_bounds(cur.y, e->p[0].y, e->p[1].y, &y0, &y1);
+            cur = e->p[1];
+            break;
+        case E_CUBIC:
+            mw_cubic_bounds(cur.x, e->p[0].x, e->p[1].x, e->p[2].x, &x0, &x1);
+            mw_cubic_bounds(cur.y, e->p[0].y, e->p[1].y, e->p[2].y, &y0, &y1);
+            cur = e->p[2];
+            break;
+        case E_CLOSE:
+            cur = start; /* both endpoints of the closing line are already included */
+            break;
+        }
+    }
+    return CGRectMake(x0,y0,x1-x0,y1-y0);
+}
 
 /* ---------------------------------------------------------------- flattening into polylines */
 typedef struct { CGPoint *p; size_t n, cap; } Poly;
@@ -274,10 +366,8 @@ static void edges_poly(Edges *E, const CGPoint *p, size_t n, BOOL reverse) { /* 
 }
 /* every polygon of a stroke goes in with the same orientation, so overlaps add up under the nonzero rule */
 static void edges_oriented(Edges *E, const CGPoint *p, size_t n) {
-    CGFloat area = 0;
-    for (size_t i = 0; i < n; i++) { CGPoint a = p[i], b = p[(i + 1) % n]; area += a.x * b.y - b.x * a.y; }
-    if (fabs(area) < 1e-12) return;
-    edges_poly(E, p, n, area < 0);
+    int orientation=mw_stroke_orientation(p,n);
+    if(orientation)edges_poly(E,p,n,orientation<0);
 }
 
 /* ======================================================================= CGColorSpace extras, CGDataProvider, CGImage */
@@ -341,7 +431,7 @@ static inline void px_store(const Fmt *f, uint8_t *p, const float c[4]) {
 }
 
 @interface _MWCGImage : NSObject {
-@public size_t _w, _h, _bpc, _bpp, _bpr; uint32_t _info; Fmt _f; BOOL _mask; _MWCGDataProvider *_prov; CGColorSpaceRef _cs; const uint8_t *_px;
+@public size_t _w, _h, _bpc, _bpp, _bpr; uint32_t _info; Fmt _f; BOOL _mask, _interpolate; CGColorRenderingIntent _intent; _MWCGDataProvider *_prov; CGColorSpaceRef _cs; const uint8_t *_px;
 } @end
 @implementation _MWCGImage
 - (void)dealloc { [_prov release]; if (_cs) [(id)_cs release]; [super dealloc]; }
@@ -356,6 +446,8 @@ CGImageRef CGImageCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t bpr,
     i->_cs = cs ? (CGColorSpaceRef)[(id)cs retain] : NULL;
     i->_f = fmt_of(bpc, bpp, info, cs ? CGColorSpaceGetNumberOfComponents(cs) : 3);
     i->_mask = (info & kCGBitmapAlphaInfoMask) == kCGImageAlphaOnly;
+    i->_interpolate = interpolate;
+    i->_intent = intent;
     if (!i->_f.ok) NSLog(@"scion: CGImage format not supported (%zu bpc, %zu bpp, info 0x%x): drawn as nothing", bpc, bpp, info);
     return (CGImageRef)i;
 }
@@ -365,7 +457,7 @@ CGImageRef CGImageMaskCreate(size_t w, size_t h, size_t bpc, size_t bpp, size_t 
     /* an image mask paints where its samples are 0 (decode {0, 1}): store the inverse once */
     if (i && bpc == 8 && bpp == 8) {
         uint8_t *inv = malloc(w * h);
-        for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) inv[y * w + x] = 255 - i->_px[y * bpr + x];
+        for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) inv[y * w + x] = mw_mask_inverse8(i->_px[y * bpr + x]);
         [i->_prov release];
         i->_prov = (id)CGDataProviderCreateWithData(NULL, inv, w * h, free_data);
         i->_px = inv; i->_bpr = w;
@@ -377,7 +469,7 @@ CGImageRef CGImageCreateWithImageInRect(CGImageRef src, CGRect r) {
     if (!s) return NULL;
     r = CGRectIntegral(CGRectIntersection(CGRectStandardize(r), CGRectMake(0, 0, s->_w, s->_h)));
     if (CGRectIsEmpty(r) || !s->_f.ok) return NULL;
-    _MWCGImage *i = (id)CGImageCreate((size_t)r.size.width, (size_t)r.size.height, s->_bpc, s->_bpp, s->_bpr, s->_cs, s->_info, (CGDataProviderRef)s->_prov, NULL, true, 0);
+    _MWCGImage *i = (id)CGImageCreate((size_t)r.size.width, (size_t)r.size.height, s->_bpc, s->_bpp, s->_bpr, s->_cs, s->_info, (CGDataProviderRef)s->_prov, NULL, s->_interpolate, s->_intent);
     i->_px = s->_px + (size_t)r.origin.y * s->_bpr + (size_t)r.origin.x * s->_f.bpp;
     i->_mask = s->_mask;
     return (CGImageRef)i;
@@ -393,7 +485,7 @@ CGImageRef CGImageCreateCopyWithColorSpace(CGImageRef image, CGColorSpaceRef cs)
     _MWCGImage *i = [[_MWCGImage alloc] init];
     if (!i) return NULL;
     i->_w = s->_w; i->_h = s->_h; i->_bpc = s->_bpc; i->_bpp = s->_bpp; i->_bpr = s->_bpr;
-    i->_info = s->_info; i->_f = s->_f; i->_mask = s->_mask;
+    i->_info = s->_info; i->_f = s->_f; i->_mask = s->_mask; i->_interpolate = s->_interpolate; i->_intent = s->_intent;
     i->_prov = [s->_prov retain]; i->_px = s->_px;
     i->_cs = CGColorSpaceRetain(cs);
     return (CGImageRef)i;
@@ -411,12 +503,42 @@ CGImageAlphaInfo CGImageGetAlphaInfo(CGImageRef i) { return i ? I(i)->_info & kC
 CGDataProviderRef CGImageGetDataProvider(CGImageRef i) { return i ? (CGDataProviderRef)I(i)->_prov : NULL; }
 CGColorSpaceRef CGImageGetColorSpace(CGImageRef i) { return i ? I(i)->_cs : NULL; }
 bool CGImageIsMask(CGImageRef i) { return i && I(i)->_mask; }
+bool CGImageGetShouldInterpolate(CGImageRef i) { return i && I(i)->_interpolate; }
+/* Metadata survives image creation, cropping, and color-space relabeling.
+ * This does not assert that the current 8-bit renderer performs ICC/gamut
+ * mapping. Image masks have the documented default intent. */
+CGColorRenderingIntent CGImageGetRenderingIntent(CGImageRef i) {
+    return i && !I(i)->_mask ? I(i)->_intent : kCGRenderingIntentDefault;
+}
+
+/* Immutable ordinary gradient with owned normalized stop components and
+ * retained represented color space. */
+@interface _MWCGGradient : NSObject {
+@public CGColorSpaceRef space; MWGradientStop *stops; size_t count;
+} @end
+@implementation _MWCGGradient
+- (void)dealloc { CGColorSpaceRelease(space); free(stops); [super dealloc]; }
+@end
+CGGradientRef CGGradientCreateWithColorComponents(CGColorSpaceRef space,const CGFloat *components,
+                                                  const CGFloat *locations,size_t count){
+    size_t n=CGColorSpaceGetNumberOfComponents(space);
+    if(!space||!components||count<2||(n!=1&&n!=3)||count>SIZE_MAX/sizeof(MWGradientStop))return NULL;
+    _MWCGGradient *g=[[_MWCGGradient alloc] init];if(!g)return NULL;
+    g->stops=malloc(count*sizeof *g->stops);
+    if(!g->stops||!mw_gradient_stops(g->stops,components,locations,count,n)){[g release];return NULL;}
+    g->count=count;g->space=CGColorSpaceRetain(space);return (CGGradientRef)g;
+}
+CGGradientRef CGGradientRetain(CGGradientRef g){if(g)[(id)g retain];return g;}
+void CGGradientRelease(CGGradientRef g){if(g)[(id)g release];}
 
 /* ======================================================================= CGContext */
 typedef struct GState {
     CGAffineTransform ctm;
     float fill[4], stroke[4];          /* straight rgba */
+    CGColorSpaceRef fillSpace, strokeSpace; /* explicit spaces, owned by this state */
+    size_t fillComponents, strokeComponents; /* implicit device models when space is NULL */
     CGFloat alpha, lw, miter;
+    NSData *dash; CGFloat dashPhase;  /* immutable user-space dash pattern */
     int cap, join, blend, interp;
     BOOL aa;
     int cx0, cy0, cx1, cy1;            /* clip box, pixels (y down), half-open */
@@ -429,11 +551,15 @@ typedef struct GState {
     struct GState *prev;
 } GState;
 @interface _MWCGContext : NSObject {
-@public uint8_t *_data; size_t _w, _h, _bpr, _bpc, _bitsPP; uint32_t _info; Fmt _f; BOOL _owns; BOOL _allowsSubpixelPosition, _allowsSubpixelQuantize; GState *_gs; _MWCGPath *_path; CGColorSpaceRef _cs;
+@public uint8_t *_data; size_t _w, _h, _bpr, _bpc, _bitsPP; uint32_t _info; Fmt _f; BOOL _owns; BOOL _allowsAntialiasing, _allowsSubpixelPosition, _allowsSubpixelQuantize; GState *_gs; _MWCGPath *_path; CGColorSpaceRef _cs;
 } @end
 @implementation _MWCGContext
 - (void)dealloc {
-    while (_gs) { GState *p = _gs->prev; [_gs->font release]; free(_gs->mask); free(_gs); _gs = p; }
+    while (_gs) {
+        GState *p = _gs->prev; [_gs->font release]; [_gs->dash release];
+        CGColorSpaceRelease(_gs->fillSpace); CGColorSpaceRelease(_gs->strokeSpace);
+        free(_gs->mask); free(_gs); _gs = p;
+    }
     [_path release];
     CGColorSpaceRelease(_cs);
     if (_owns) free(_data);
@@ -462,9 +588,10 @@ CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bpc, s
     }
     GState *g = calloc(1, sizeof *g);
     g->ctm = CGAffineTransformIdentity; g->fill[3] = g->stroke[3] = 1; g->alpha = 1; g->lw = 1; g->miter = 10; g->aa = YES;
+    g->fillComponents = g->strokeComponents = 1; /* initial device gray, opaque black */
     g->cx1 = (int)w; g->cy1 = (int)h; g->textm = CGAffineTransformIdentity;
     g->fontSize=12; g->shouldSubpixelPosition=YES; g->shouldSubpixelQuantize=YES;
-    c->_allowsSubpixelPosition=YES; c->_allowsSubpixelQuantize=YES;
+    c->_allowsAntialiasing=YES; c->_allowsSubpixelPosition=YES; c->_allowsSubpixelQuantize=YES;
     c->_gs = g;
     c->_path = [[_MWCGPath alloc] init];
     return (CGContextRef)c;
@@ -498,16 +625,24 @@ void CGContextSaveGState(CGContextRef c) {
     if (!c) return;
     GState *g = malloc(sizeof *g);
     *g = *C(c)->_gs;
-    [g->font retain];
+    [g->font retain]; [g->dash retain];
+    CGColorSpaceRetain(g->fillSpace); CGColorSpaceRetain(g->strokeSpace);
     if (g->mask) { size_t n = C(c)->_w * C(c)->_h; g->mask = malloc(n); memcpy(g->mask, C(c)->_gs->mask, n); }
     g->prev = C(c)->_gs; C(c)->_gs = g;
 }
 void CGContextRestoreGState(CGContextRef c) {
     if (!c || !C(c)->_gs->prev) return;
     GState *g = C(c)->_gs; C(c)->_gs = g->prev;
-    [g->font release]; free(g->mask); free(g);
+    [g->font release]; [g->dash release];
+    CGColorSpaceRelease(g->fillSpace); CGColorSpaceRelease(g->strokeSpace);
+    free(g->mask); free(g);
 }
 #define G (C(c)->_gs)
+/* The allow gate belongs to the CGContext, whereas shouldAntialias is
+ * graphics state and is restored by CGContextRestoreGState. */
+static BOOL ctx_antialias(_MWCGContext *x) {
+    return x->_allowsAntialiasing && x->_gs->aa;
+}
 /* text state (the glyphs are drawn by draw.m) */
 void CGContextSetTextMatrix(CGContextRef c, CGAffineTransform t) { if (c) G->textm = t; }
 CGAffineTransform CGContextGetTextMatrix(CGContextRef c) { return c ? G->textm : CGAffineTransformIdentity; }
@@ -544,7 +679,7 @@ CGAffineTransform _mwCGContextFontOrigin(CGContextRef c, CGAffineTransform m) {
     if(!c)return m;
     CGFloat det=G->ctm.a*G->ctm.d-G->ctm.b*G->ctm.c;
     if(!isfinite(det)||det==0)return m;
-    BOOL subpixel=G->aa && G->shouldSubpixelPosition && C(c)->_allowsSubpixelPosition;
+    BOOL subpixel=ctx_antialias(C(c)) && G->shouldSubpixelPosition && C(c)->_allowsSubpixelPosition;
     CGFloat step=subpixel ? ((G->shouldSubpixelQuantize && C(c)->_allowsSubpixelQuantize)?4:0) : 1;
     if(!step)return m;
     CGPoint q=CGPointApplyAffineTransform(CGPointMake(m.tx,m.ty),G->ctm);
@@ -563,34 +698,80 @@ void CGContextRotateCTM(CGContextRef c, CGFloat a) { CGContextConcatCTM(c, CGAff
 CGAffineTransform CGContextGetCTM(CGContextRef c) { return c ? G->ctm : CGAffineTransformIdentity; }
 void _mwCGContextSetCTM(CGContextRef c, CGAffineTransform t) { if (c) G->ctm = t; }
 CGAffineTransform CGContextGetUserSpaceToDeviceSpaceTransform(CGContextRef c) { return CGContextGetCTM(c); }
+CGSize CGContextConvertSizeToDeviceSpace(CGContextRef c, CGSize s) { return CGSizeApplyAffineTransform(s, CGContextGetCTM(c)); }
+CGSize CGContextConvertSizeToUserSpace(CGContextRef c, CGSize s) { return CGSizeApplyAffineTransform(s, CGAffineTransformInvert(CGContextGetCTM(c))); }
 CGPoint CGContextConvertPointToDeviceSpace(CGContextRef c, CGPoint p) { return CGPointApplyAffineTransform(p, CGContextGetCTM(c)); }
 CGPoint CGContextConvertPointToUserSpace(CGContextRef c, CGPoint p) { return CGPointApplyAffineTransform(p, CGAffineTransformInvert(CGContextGetCTM(c))); }
 CGRect CGContextConvertRectToDeviceSpace(CGContextRef c, CGRect r) { return CGRectApplyAffineTransform(r, CGContextGetCTM(c)); }
 CGRect CGContextConvertRectToUserSpace(CGContextRef c, CGRect r) { return CGRectApplyAffineTransform(r, CGAffineTransformInvert(CGContextGetCTM(c))); }
 static void setc(float *d, CGFloat r, CGFloat g, CGFloat b, CGFloat a) { d[0] = r; d[1] = g; d[2] = b; d[3] = a; }
-static void setcg(float *d, CGColorRef col) {
-    size_t n = CGColorGetNumberOfComponents(col);
-    const CGFloat *k = CGColorGetComponents(col);
-    if (n >= 4) setc(d, k[0], k[1], k[2], k[3]); else if (n == 2) setc(d, k[0], k[0], k[0], k[1]); else setc(d, 0, 0, 0, col ? 1 : 0);
+/* Keep fill and stroke spaces independently in graphics state. Device
+ * convenience calls need no allocated space object; explicit and CGColor
+ * spaces are retained. Existing rendering keeps its RGB/gray working model. */
+static BOOL set_color_space(CGColorSpaceRef *slot, size_t *count, CGColorSpaceRef space) {
+    size_t n = CGColorSpaceGetNumberOfComponents(space);
+    if (n != 1 && n != 3) return NO;
+    if (*slot != space) {
+        CGColorSpaceRetain(space); CGColorSpaceRelease(*slot); *slot = space;
+    }
+    *count = n;
+    return YES;
 }
-void CGContextSetRGBFillColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b, CGFloat a) { if (c) setc(G->fill, r, g, b, a); }
-void CGContextSetRGBStrokeColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b, CGFloat a) { if (c) setc(G->stroke, r, g, b, a); }
-void CGContextSetGrayFillColor(CGContextRef c, CGFloat w, CGFloat a) { if (c) setc(G->fill, w, w, w, a); }
-void CGContextSetGrayStrokeColor(CGContextRef c, CGFloat w, CGFloat a) { if (c) setc(G->stroke, w, w, w, a); }
-void CGContextSetFillColorWithColor(CGContextRef c, CGColorRef k) { if (c) setcg(G->fill, k); }
-void CGContextSetStrokeColorWithColor(CGContextRef c, CGColorRef k) { if (c) setcg(G->stroke, k); }
-void CGContextSetFillColor(CGContextRef c, const CGFloat *k) { if (c && k) setc(G->fill, k[0], k[1], k[2], k[3]); }
-void CGContextSetStrokeColor(CGContextRef c, const CGFloat *k) { if (c && k) setc(G->stroke, k[0], k[1], k[2], k[3]); }
-void CGContextSetFillColorSpace(CGContextRef c, CGColorSpaceRef s) { }
-void CGContextSetStrokeColorSpace(CGContextRef c, CGColorSpaceRef s) { }
+static void set_device_space(CGColorSpaceRef *slot, size_t *count, size_t n) {
+    CGColorSpaceRelease(*slot); *slot = NULL; *count = n;
+}
+static void setcg(float *d, CGColorSpaceRef *slot, size_t *count, CGColorRef col) {
+    if (col && set_color_space(slot,count,CGColorGetColorSpace(col)) &&
+        mw_cg_components_to_rgba(d,CGColorGetComponents(col),*count)) return;
+    setc(d, 0, 0, 0, col ? 1 : 0);
+}
+void CGContextSetRGBFillColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+    if (c) { set_device_space(&G->fillSpace,&G->fillComponents,3); setc(G->fill,r,g,b,a); }
+}
+void CGContextSetRGBStrokeColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+    if (c) { set_device_space(&G->strokeSpace,&G->strokeComponents,3); setc(G->stroke,r,g,b,a); }
+}
+void CGContextSetGrayFillColor(CGContextRef c, CGFloat w, CGFloat a) {
+    if (c) { set_device_space(&G->fillSpace,&G->fillComponents,1); setc(G->fill,w,w,w,a); }
+}
+void CGContextSetGrayStrokeColor(CGContextRef c, CGFloat w, CGFloat a) {
+    if (c) { set_device_space(&G->strokeSpace,&G->strokeComponents,1); setc(G->stroke,w,w,w,a); }
+}
+void CGContextSetFillColorWithColor(CGContextRef c, CGColorRef k) {
+    if (c) setcg(G->fill,&G->fillSpace,&G->fillComponents,k);
+}
+void CGContextSetStrokeColorWithColor(CGContextRef c, CGColorRef k) {
+    if (c) setcg(G->stroke,&G->strokeSpace,&G->strokeComponents,k);
+}
+void CGContextSetFillColor(CGContextRef c, const CGFloat *k) {
+    if (c && k) mw_cg_components_to_rgba(G->fill,k,G->fillComponents);
+}
+void CGContextSetStrokeColor(CGContextRef c, const CGFloat *k) {
+    if (c && k) mw_cg_components_to_rgba(G->stroke,k,G->strokeComponents);
+}
+void CGContextSetFillColorSpace(CGContextRef c, CGColorSpaceRef s) {
+    if (c && set_color_space(&G->fillSpace,&G->fillComponents,s)) setc(G->fill,0,0,0,1);
+}
+void CGContextSetStrokeColorSpace(CGContextRef c, CGColorSpaceRef s) {
+    if (c && set_color_space(&G->strokeSpace,&G->strokeComponents,s)) setc(G->stroke,0,0,0,1);
+}
 void CGContextSetAlpha(CGContextRef c, CGFloat a) { if (c) G->alpha = fmax(0, fmin(1, a)); }
 void CGContextSetLineWidth(CGContextRef c, CGFloat w) { if (c) G->lw = fmax(0, w); }
 void CGContextSetLineCap(CGContextRef c, CGLineCap k) { if (c) G->cap = k; }
 void CGContextSetLineJoin(CGContextRef c, CGLineJoin j) { if (c) G->join = j; }
 void CGContextSetMiterLimit(CGContextRef c, CGFloat m) { if (c) G->miter = m; }
-void CGContextSetLineDash(CGContextRef c, CGFloat phase, const CGFloat *l, size_t n) { } /* ponytail: solid lines; dash the polylines when an app needs it */
+void CGContextSetLineDash(CGContextRef c, CGFloat phase, const CGFloat *l, size_t n) {
+    if (!c) return;
+    NSData *dash = nil;
+    if (n) {
+        if (n > SIZE_MAX/sizeof(CGFloat) || !isfinite(phase) || !mw_dash_period(l,n)) return;
+        dash = [[NSData alloc] initWithBytes:l length:n*sizeof(CGFloat)];
+        if (!dash) return;
+    }
+    [G->dash release]; G->dash = dash; G->dashPhase = n ? phase : 0;
+}
 void CGContextSetShouldAntialias(CGContextRef c, bool f) { if (c) G->aa = f; }
-void CGContextSetAllowsAntialiasing(CGContextRef c, bool f) { }
+void CGContextSetAllowsAntialiasing(CGContextRef c, bool f) { if (c) C(c)->_allowsAntialiasing = f; }
 void CGContextSetShouldSmoothFonts(CGContextRef c, bool f) { }
 void CGContextSetAllowsFontSmoothing(CGContextRef c, bool f) { }
 void CGContextSetInterpolationQuality(CGContextRef c, CGInterpolationQuality q) { if (c) G->interp = q; }
@@ -618,7 +799,14 @@ void CGContextAddPath(CGContextRef c, CGPathRef p) { if (c && p) pappend(C(c)->_
 void CGContextAddLines(CGContextRef c, const CGPoint *pts, size_t n) { if (c) CGPathAddLines((CGMutablePathRef)C(c)->_path, &G->ctm, pts, n); }
 bool CGContextIsPathEmpty(CGContextRef c) { return !c || !C(c)->_path->_n; }
 CGPoint CGContextGetPathCurrentPoint(CGContextRef c) { return c && C(c)->_path->_n ? CGContextConvertPointToUserSpace(c, C(c)->_path->_cur) : CGPointZero; }
-CGRect CGContextGetPathBoundingBox(CGContextRef c) { return c && C(c)->_path->_n ? CGContextConvertRectToUserSpace(c, pbounds(C(c)->_path)) : CGRectNull; }
+CGRect CGContextGetPathBoundingBox(CGContextRef c) {
+    if(!c)return CGRectNull;
+    /* The path is stored in device space. Recover each actual control
+     * point in current user space before taking its bounds: transforming
+     * the device-space AABB instead overestimates rotated/sheared paths. */
+    CGAffineTransform inv=CGAffineTransformInvert(G->ctm);
+    return pbounds(C(c)->_path,&inv);
+}
 CGPathRef CGContextCopyPath(CGContextRef c) {
     if (!c) return NULL;
     CGAffineTransform inv = CGAffineTransformInvert(G->ctm);
@@ -632,6 +820,7 @@ struct Paint {
     void (*at)(const Paint *, int x, int y, float out[4]); /* premultiplied source at a pixel; NULL = solid */
     float solid[4];
     _MWCGImage *img; CGAffineTransform inv; BOOL nearest; float tint[4];
+    const _MWCGGradient *gradient; MWGradientProjection projection;
 };
 enum { S = 4 }; /* sub-rows per pixel row */
 typedef void (*Sink)(_MWCGContext *, int y, int x0, int x1, const float *cov, void *ctx);
@@ -698,6 +887,12 @@ static void raster(_MWCGContext *x, Edges *E, BOOL eo, BOOL aa, Sink sink, void 
     }
     free(xs); free(cov);
 }
+_Static_assert((int)kCGBlendModeMultiply==MWBlendMultiply&&(int)kCGBlendModeScreen==MWBlendScreen&&
+    (int)kCGBlendModeOverlay==MWBlendOverlay&&(int)kCGBlendModeDarken==MWBlendDarken&&
+    (int)kCGBlendModeLighten==MWBlendLighten&&(int)kCGBlendModeColorDodge==MWBlendColorDodge&&
+    (int)kCGBlendModeColorBurn==MWBlendColorBurn&&(int)kCGBlendModeSoftLight==MWBlendSoftLight&&
+    (int)kCGBlendModeHardLight==MWBlendHardLight&&(int)kCGBlendModeDifference==MWBlendDifference&&
+    (int)kCGBlendModeExclusion==MWBlendExclusion,"CoreGraphics separable mode values");
 static void blend_sink(_MWCGContext *x, int y, int x0, int x1, const float *cov, void *ctx) {
     const Paint *p = ctx;
     GState *g = x->_gs;
@@ -714,6 +909,8 @@ static void blend_sink(_MWCGContext *x, int y, int x0, int x1, const float *cov,
         px_load(&x->_f, px, d);
         if (g->blend == kCGBlendModeClear) for (int k = 0; k < 4; k++) d[k] *= 1 - c;
         else if (g->blend == kCGBlendModeCopy) { float a = c * g->alpha; for (int k = 0; k < 4; k++) d[k] = s[k] * a + d[k] * (1 - c); }
+        else if(g->blend>=kCGBlendModeHue && g->blend<=kCGBlendModeLuminosity) mw_vector_source_over(g->blend,s,d,g->alpha,c);
+        else if(mw_blend_is_separable(g->blend)) mw_blend_source_over(g->blend,s,d,g->alpha,c);
         else if (g->blend >= kCGBlendModeSourceIn && g->blend <= kCGBlendModePlusLighter && g->blend != kCGBlendModePlusDarker) {
             /* Porter-Duff on premultiplied S (source x alpha) and D, then the coverage lerps from D to the result */
             float S[4], sa, da = d[3];
@@ -751,78 +948,168 @@ static void edges_of_path(_MWCGContext *x, _MWCGPath *path, Edges *E) {
     for (size_t i = 0; i < ps.n; i++) if (ps.v[i].n > 2) edges_poly(E, ps.v[i].p, ps.v[i].n, NO);
     polys_free(&ps);
 }
-/* stroke outline of a path as polygons (pixel space), half width hw */
-static void circle(Edges *E, CGPoint c, CGFloat r) {
-    int n = (int)ceil(r * 2); if (n < 8) n = 8; if (n > 64) n = 64;
-    CGPoint pts[64];
-    for (int i = 0; i < n; i++) pts[i] = CGPointMake(c.x + r * cos(2 * M_PI * i / n), c.y + r * sin(2 * M_PI * i / n));
-    edges_oriented(E, pts, (size_t)n);
+/* Split flattened polylines into painted runs. Each original subpath
+ * starts at the requested phase; a run crossing a vertex remains one
+ * polyline, so the ordinary join geometry (not two caps) is used there.
+ * The output remains in pixel coordinates, but interval lengths are
+ * measured relative to the current user-space transform. */
+static BOOL same_poly_point(CGPoint a,CGPoint b) {
+    return fabs(a.x-b.x)<1e-9 && fabs(a.y-b.y)<1e-9;
 }
-static void stroke_edges(_MWCGContext *x, _MWCGPath *path, CGFloat hw, Edges *E) {
-    GState *g = x->_gs;
-    Polys ps = {0};
-    flatten(path, to_pixels(x), &ps);
-    for (size_t k = 0; k < ps.n; k++) {
-        Poly *l = &ps.v[k];
-        BOOL closed = ps.closed[k];
-        if (closed && l->n > 2 && hypot(l->p[0].x - l->p[l->n - 1].x, l->p[0].y - l->p[l->n - 1].y) < 1e-9) l->n--;
-        size_t n = l->n;
-        if (n < 2) {
-            if (n == 1 && g->cap == kCGLineCapRound) circle(E, l->p[0], hw);
-            else if (n == 1 && g->cap == kCGLineCapSquare) {
-                CGPoint q = l->p[0], r[4] = {{q.x - hw, q.y - hw}, {q.x + hw, q.y - hw}, {q.x + hw, q.y + hw}, {q.x - hw, q.y + hw}};
-                edges_oriented(E, r, 4);
-            }
+static CGPoint dash_point(CGPoint a,CGPoint b,CGFloat t) {
+    if(t<=0)return a; if(t>=1)return b;
+    return CGPointMake(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t);
+}
+static BOOL dash_polys(Polys *ps,const CGFloat *lengths,size_t count,CGFloat phase,CGAffineTransform map) {
+    if (!count) return YES;
+    CGFloat det=map.a*map.d-map.b*map.c;
+    if(!isfinite(det)||det==0) return YES; /* no invertible user metric */
+    CGAffineTransform inv=CGAffineTransformInvert(map);
+    Polys out={0}; size_t fragments=0;
+    for(size_t k=0;k<ps->n;k++) {
+        Poly *l=&ps->v[k]; size_t n=l->n; BOOL closed=ps->closed[k];
+        if(closed&&n>2&&same_poly_point(l->p[0],l->p[n-1])) n--;
+        if(!n)continue;
+        MWDashCursor d;
+        if(!mw_dash_begin(&d,lengths,count,phase))goto fail;
+        size_t first=out.n; size_t run=SIZE_MAX;
+        if(n==1) {
+            if(d.paint)poly_pt(polys_new(&out),l->p[0]);
             continue;
         }
-        size_t nseg = closed ? n : n - 1;
-        for (size_t i = 0; i < nseg; i++) {
-            CGPoint a = l->p[i], b = l->p[(i + 1) % n];
-            CGFloat dx = b.x - a.x, dy = b.y - a.y, len = hypot(dx, dy);
-            if (len < 1e-9) continue;
-            CGFloat ux = dx / len, uy = dy / len, nx = -uy * hw, ny = ux * hw;
-            if (!closed && g->cap == kCGLineCapSquare) {
-                if (i == 0) { a.x -= ux * hw; a.y -= uy * hw; }
-                if (i == nseg - 1) { b.x += ux * hw; b.y += uy * hw; }
+        size_t nseg=closed?n:n-1;
+        for(size_t i=0;i<nseg;i++) {
+            CGPoint a=l->p[i],b=l->p[(i+1)%n];
+            CGFloat len=mw_dash_user_length(b.x-a.x,b.y-a.y,inv.a,inv.b,inv.c,inv.d);
+            if(!isfinite(len))goto fail;
+            if(len<=0)continue;
+            for(CGFloat pos=0;pos<len;) {
+                if(++fragments>100000)goto fail; /* avoid unbounded tiny intervals */
+                bool paint,ended;
+                CGFloat step=mw_dash_take(&d,len-pos,&paint,&ended);
+                CGFloat next=step==len-pos?len:pos+step;
+                if(step>0&&next<=pos)goto fail; /* unrepresentably small fragment */
+                if(paint) {
+                    if(run==SIZE_MAX){run=out.n;polys_new(&out);}
+                    poly_pt(&out.v[run],dash_point(a,b,pos/len));
+                    poly_pt(&out.v[run],dash_point(a,b,next/len));
+                }
+                if(ended)run=SIZE_MAX;
+                pos=next;
             }
-            CGPoint q[4] = {{a.x + nx, a.y + ny}, {b.x + nx, b.y + ny}, {b.x - nx, b.y - ny}, {a.x - nx, a.y - ny}};
-            edges_oriented(E, q, 4);
         }
-        /* joins at the inner vertices (every vertex when closed) */
-        for (size_t i = closed ? 0 : 1; i < (closed ? n : n - 1); i++) {
-            CGPoint v = l->p[i], a = l->p[(i + n - 1) % n], b = l->p[(i + 1) % n];
-            CGFloat d1x = v.x - a.x, d1y = v.y - a.y, d2x = b.x - v.x, d2y = b.y - v.y;
-            CGFloat l1 = hypot(d1x, d1y), l2 = hypot(d2x, d2y);
-            if (l1 < 1e-9 || l2 < 1e-9) continue;
-            d1x /= l1; d1y /= l1; d2x /= l2; d2y /= l2;
-            CGFloat cross = d1x * d2y - d1y * d2x;
-            if (fabs(cross) < 1e-6 && d1x * d2x + d1y * d2y > 0) continue; /* straight on */
-            if (g->join == kCGLineJoinRound) { circle(E, v, hw); continue; }
-            CGFloat s = cross > 0 ? -1 : 1; /* the outer side */
-            CGPoint p1 = {v.x - d1y * hw * s, v.y + d1x * hw * s}, p2 = {v.x - d2y * hw * s, v.y + d2x * hw * s};
-            CGFloat cosang = -(d1x * d2x + d1y * d2y), half = acos(fmax(-1, fmin(1, cosang))) / 2;
-            if (g->join == kCGLineJoinMiter && half > 1e-6 && 1 / sin(half) <= g->miter) {
-                CGFloat mx = (p1.x - v.x) + (p2.x - v.x), my = (p1.y - v.y) + (p2.y - v.y), ml = hypot(mx, my);
-                if (ml > 1e-9) {
-                    CGFloat dist = hw / sin(half);
-                    CGPoint m = {v.x + mx / ml * dist, v.y + my / ml * dist}, q[4] = {v, p1, m, p2};
-                    edges_oriented(E, q, 4);
-                    continue;
+        /* When ink crosses the closing seam, concatenate the last and
+         * first runs in geometric order and keep the seam as a join. */
+        if(closed&&out.n>first) {
+            size_t last=out.n-1;
+            Poly *head=&out.v[first], *tail=&out.v[last];
+            if(head->n&&tail->n&&same_poly_point(head->p[0],l->p[0])&&
+               same_poly_point(tail->p[tail->n-1],l->p[0])) {
+                if(first==last) {
+                    if(head->n>2)out.closed[first]=1;
+                } else if(head->n>1&&tail->n>1) {
+                    for(size_t j=1;j<head->n;j++)poly_pt(tail,head->p[j]);
+                    free(head->p); *head=*tail; out.n--;
                 }
             }
-            CGPoint t[3] = {v, p1, p2};
-            edges_oriented(E, t, 3);
         }
-        if (!closed && g->cap == kCGLineCapRound) { circle(E, l->p[0], hw); circle(E, l->p[n - 1], hw); }
     }
-    polys_free(&ps);
+    polys_free(ps); *ps=out; return YES;
+fail:
+    polys_free(&out); return NO;
+}
+/* Public paths use original user coordinates; the optional C API
+ * transform is applied to converted elements being added to the output
+ * path. No-dash copy preserves original curve elements exactly. */
+CGPathRef CGPathCreateCopyByDashingPath(CGPathRef path,const CGAffineTransform *t,
+                                        CGFloat phase,const CGFloat *lengths,size_t count) {
+    if(!path)return NULL;
+    if(!count)return CGPathCreateCopyByTransformingPath(path,t);
+    if(!isfinite(phase)||!mw_dash_period(lengths,count))return NULL;
+    Polys ps={0};flatten(P(path),CGAffineTransformIdentity,&ps);
+    if(!dash_polys(&ps,lengths,count,phase,CGAffineTransformIdentity)){
+        polys_free(&ps);return NULL;
+    }
+    CGMutablePathRef out=CGPathCreateMutable();
+    if(out)for(size_t k=0;k<ps.n;k++){
+        Poly *l=&ps.v[k];if(!l->n)continue;
+        pmove(P(out),t,l->p[0].x,l->p[0].y);
+        if(l->n==1)pline(P(out),t,l->p[0].x,l->p[0].y);
+        else {
+            size_t n=l->n;
+            if(ps.closed[k]&&same_poly_point(l->p[0],l->p[n-1]))n--;
+            for(size_t i=1;i<n;i++)pline(P(out),t,l->p[i].x,l->p[i].y);
+        }
+        if(ps.closed[k])pclosepath(P(out));
+    }
+    polys_free(&ps);return out;
+}
+/* Shared ordinary polygon outlines give nonzero union of consistently
+ * oriented caps, join wedges and segment rectangles. */
+static void emit_stroke_edges(void *context,const CGPoint *p,size_t n){
+    edges_oriented((Edges *)context,p,n);
+}
+typedef struct { _MWCGPath *out; const CGAffineTransform *transform; } StrokePathOutput;
+static void emit_stroke_path(void *context,const CGPoint *p,size_t n){
+    StrokePathOutput *o=context;int orientation=mw_stroke_orientation(p,n);
+    if(!orientation)return;
+    pmove(o->out,o->transform,p[0].x,p[0].y);
+    for(size_t i=1;i<n;i++){
+        CGPoint q=p[orientation<0?n-i:i];
+        pline(o->out,o->transform,q.x,q.y);
+    }
+    pclosepath(o->out);
+}
+_Static_assert((int)kCGLineCapButt==MWStrokeButt&&(int)kCGLineCapRound==MWStrokeRoundCap&&
+               (int)kCGLineCapSquare==MWStrokeSquare&&(int)kCGLineJoinMiter==MWStrokeMiter&&
+               (int)kCGLineJoinRound==MWStrokeRoundJoin&&(int)kCGLineJoinBevel==MWStrokeBevel,
+               "CoreGraphics cap/join enum values");
+CGPathRef CGPathCreateCopyByStrokingPath(CGPathRef path,const CGAffineTransform *t,
+                                        CGFloat width,CGLineCap cap,CGLineJoin join,CGFloat miter) {
+    if(!path||!isfinite(width)||width<=0||!isfinite(miter))return NULL;
+    CGMutablePathRef out=CGPathCreateMutable();if(!out)return NULL;
+    Polys ps={0};flatten(P(path),CGAffineTransformIdentity,&ps);
+    StrokePathOutput o={P(out),t};
+    for(size_t k=0;k<ps.n;k++)
+        mw_stroke_polyline(ps.v[k].p,ps.v[k].n,ps.closed[k],width/2,cap,join,miter,&o,emit_stroke_path);
+    polys_free(&ps);return out;
+}
+static BOOL stroke_context_polys(_MWCGContext *x,_MWCGPath *path,CGFloat hw,
+                                 void *context,MWStrokeEmit emit){
+    GState *g=x->_gs;Polys ps={0};
+    flatten(path,to_pixels(x),&ps);
+    if(g->dash&&!dash_polys(&ps,[g->dash bytes],[g->dash length]/sizeof(CGFloat),
+                         g->dashPhase,CGAffineTransformConcat(g->ctm,to_pixels(x)))){
+        polys_free(&ps);return NO;
+    }
+    for(size_t k=0;k<ps.n;k++)
+        mw_stroke_polyline(ps.v[k].p,ps.v[k].n,ps.closed[k],hw,g->cap,g->join,g->miter,context,emit);
+    polys_free(&ps);return YES;
+}
+static void stroke_edges(_MWCGContext *x,_MWCGPath *path,CGFloat hw,Edges *E){
+    stroke_context_polys(x,path,hw,E,emit_stroke_edges);
 }
 static CGFloat line_scale(GState *g) { return sqrt(fabs(g->ctm.a * g->ctm.d - g->ctm.b * g->ctm.c)); }
+/* Build a nonzero fillable outline in the context's stored device
+ * coordinates. Use exactly the same pixel-space geometry as StrokePath,
+ * including the current dash/width/cap/join parameters and hairline rule.
+ * No paint, clip change, or graphics-state save/restore occurs. */
+void CGContextReplacePathWithStrokedPath(CGContextRef c){
+    if(!c)return;
+    _MWCGContext *x=C(c);GState *g=x->_gs;
+    _MWCGPath *out=[[_MWCGPath alloc] init];if(!out)return;
+    CGFloat hw=g->lw*line_scale(g)/2;if(hw<=0)hw=.5;
+    CGAffineTransform pixels_to_device=to_pixels(x); /* y flip is its own inverse */
+    StrokePathOutput output={out,&pixels_to_device};
+    stroke_context_polys(x,x->_path,hw,&output,emit_stroke_path);
+    [x->_path release];x->_path=out;
+}
+
 static void do_fill(_MWCGContext *x, _MWCGPath *path, BOOL eo, const float *col) {
     Edges E = {0};
     edges_of_path(x, path, &E);
     Paint p; solid(&p, col);
-    raster(x, &E, eo, x->_gs->aa, blend_sink, &p);
+    raster(x, &E, eo, ctx_antialias(x), blend_sink, &p);
     free(E.e);
 }
 static void do_stroke(_MWCGContext *x, _MWCGPath *path) {
@@ -831,7 +1118,7 @@ static void do_stroke(_MWCGContext *x, _MWCGPath *path) {
     if (hw <= 0) hw = 0.5; /* lineWidth 0: the thinnest line the device can draw */
     stroke_edges(x, path, hw, &E);
     Paint p; solid(&p, x->_gs->stroke);
-    raster(x, &E, NO, x->_gs->aa, blend_sink, &p);
+    raster(x, &E, NO, ctx_antialias(x), blend_sink, &p);
     free(E.e);
 }
 void CGContextDrawPath(CGContextRef c, CGPathDrawingMode m) {
@@ -915,7 +1202,7 @@ static void clip_path(_MWCGContext *x, _MWCGPath *path, BOOL eo) {
                E.miny == floorf(E.miny) && E.maxy == floorf(E.maxy);
     if (!box) {
         uint8_t *m = calloc(x->_w, x->_h);
-        raster(x, &E, eo, g->aa, mask_sink, m);
+        raster(x, &E, eo, ctx_antialias(x), mask_sink, m);
         if (g->mask) for (size_t i = 0, n = x->_w * x->_h; i < n; i++) m[i] = (uint8_t)((m[i] * g->mask[i] + 127) / 255);
         free(g->mask); g->mask = m;
     }
@@ -927,15 +1214,23 @@ static void clip_path(_MWCGContext *x, _MWCGPath *path, BOOL eo) {
 }
 void CGContextClip(CGContextRef c) { if (c) { clip_path(C(c), C(c)->_path, NO); C(c)->_path->_n = 0; } }
 void CGContextEOClip(CGContextRef c) { if (c) { clip_path(C(c), C(c)->_path, YES); C(c)->_path->_n = 0; } }
+/* Rectangle clipping uses its own geometry; the public operations also
+ * clear the context's current path, as explicitly specified by Quartz. */
+static void clip_rect(_MWCGContext *x, CGRect r) {
+    _MWCGPath *p = [[_MWCGPath alloc] init];
+    prect(p, &x->_gs->ctm, r); clip_path(x, p, NO); [p release];
+}
 void CGContextClipToRect(CGContextRef c, CGRect r) {
     if (!c) return;
-    _MWCGPath *p = [[_MWCGPath alloc] init]; prect(p, &G->ctm, r); clip_path(C(c), p, NO); [p release];
+    clip_rect(C(c), r);
+    C(c)->_path->_n = 0;
 }
 void CGContextClipToRects(CGContextRef c, const CGRect *r, size_t n) {
     if (!c) return;
     _MWCGPath *p = [[_MWCGPath alloc] init];
     for (size_t i = 0; i < n; i++) prect(p, &G->ctm, r[i]);
     clip_path(C(c), p, NO); [p release];
+    C(c)->_path->_n = 0;
 }
 CGRect CGContextGetClipBoundingBox(CGContextRef c) {
     if (!c) return CGRectNull;
@@ -982,7 +1277,8 @@ BOOL mw_blit_surface(CGContextRef c, CGRect r, CGImageRef image) {
     }
     return YES;
 }
-static void texel(const _MWCGImage *i, int u, int v, float out[4]) {
+static void texel(const void *image, int u, int v, float out[4]) {
+    const _MWCGImage *i = image;
     if (u < 0) u = 0; if (v < 0) v = 0;
     if (u >= (int)i->_w) u = (int)i->_w - 1; if (v >= (int)i->_h) v = (int)i->_h - 1;
     px_load(&i->_f, i->_px + (size_t)v * i->_bpr + (size_t)u * i->_f.bpp, out);
@@ -990,14 +1286,7 @@ static void texel(const _MWCGImage *i, int u, int v, float out[4]) {
 static void image_at(const Paint *p, int x, int y, float out[4]) {
     CGPoint q = CGPointApplyAffineTransform(CGPointMake(x + 0.5, y + 0.5), p->inv);
     const _MWCGImage *i = p->img;
-    if (p->nearest) texel(i, (int)floor(q.x), (int)floor(q.y), out);
-    else {
-        CGFloat fx = q.x - 0.5, fy = q.y - 0.5;
-        int u = (int)floor(fx), v = (int)floor(fy);
-        float ax = (float)(fx - u), ay = (float)(fy - v), t[4][4];
-        texel(i, u, v, t[0]); texel(i, u + 1, v, t[1]); texel(i, u, v + 1, t[2]); texel(i, u + 1, v + 1, t[3]);
-        for (int k = 0; k < 4; k++) out[k] = (t[0][k] * (1 - ax) + t[1][k] * ax) * (1 - ay) + (t[2][k] * (1 - ax) + t[3][k] * ax) * ay;
-    }
+    mw_bitmap_sample(i, texel, q.x, q.y, p->nearest, out);
     if (i->_mask) { float a = out[3]; for (int k = 0; k < 4; k++) out[k] = p->tint[k] * a; } /* masks paint the fill color */
 }
 void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef img) {
@@ -1031,7 +1320,7 @@ void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef img) {
     }
     Paint p = {0};
     p.at = image_at; p.img = i; p.inv = CGAffineTransformInvert(m);
-    p.nearest = G->interp == kCGInterpolationNone;
+    p.nearest = mw_bitmap_nearest(i->_interpolate, G->interp == kCGInterpolationNone);
     /* a 1:1 axis-aligned blit on whole pixels samples exactly */
     if (fabs(fabs(m.a) - 1) < 1e-6 && fabs(fabs(m.d) - 1) < 1e-6 && m.b == 0 && m.c == 0 && m.tx == round(m.tx) && m.ty == round(m.ty)) p.nearest = YES;
     p.tint[0] = G->fill[0] * G->fill[3]; p.tint[1] = G->fill[1] * G->fill[3]; p.tint[2] = G->fill[2] * G->fill[3]; p.tint[3] = G->fill[3];
@@ -1039,15 +1328,221 @@ void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef img) {
     CGPoint q[4] = {CGPointApplyAffineTransform(CGPointMake(0, 0), m), CGPointApplyAffineTransform(CGPointMake(i->_w, 0), m),
                     CGPointApplyAffineTransform(CGPointMake(i->_w, i->_h), m), CGPointApplyAffineTransform(CGPointMake(0, i->_h), m)};
     edges_poly(&E, q, 4, NO);
-    raster(x, &E, NO, G->aa, blend_sink, &p);
+    raster(x, &E, NO, ctx_antialias(x), blend_sink, &p);
+    free(E.e);
+}
+
+/* Periodic software sampling covers the clip once, independent of the
+ * number of tiles. Neighbours wrap across tile edges for bilinear sampling;
+ * ordinary DrawImage still clamps. */
+static void tile_texel(const void *image, int u, int v, float out[4]) {
+    const _MWCGImage *i = image;
+    texel(image, mw_bitmap_wrap_index(u,(int)i->_w),
+          mw_bitmap_wrap_index(v,(int)i->_h), out);
+}
+static void tiled_image_at(const Paint *p, int x, int y, float out[4]) {
+    CGPoint q = CGPointApplyAffineTransform(CGPointMake(x+0.5, y+0.5), p->inv);
+    const _MWCGImage *i = p->img;
+    if (!mw_bitmap_sample_tiled(i, tile_texel, (int)i->_w, (int)i->_h,
+                                q.x, q.y, p->nearest, out)) {
+        memset(out, 0, 4 * sizeof(float));
+        return;
+    }
+    if (i->_mask) {
+        float a = out[3];
+        for (int k = 0; k < 4; ++k) out[k] = p->tint[k] * a;
+    }
+}
+static BOOL finite_transform(CGAffineTransform m) {
+    return isfinite(m.a) && isfinite(m.b) && isfinite(m.c) &&
+           isfinite(m.d) && isfinite(m.tx) && isfinite(m.ty);
+}
+static void gradient_at(const Paint *p,int x,int y,float out[4]){
+    double t=mw_gradient_t(p->projection,(MWGradientPoint){x+.5,y+.5});
+    mw_gradient_sample(p->gradient->stops,p->gradient->count,t,out);
+}
+void CGContextDrawLinearGradient(CGContextRef c,CGGradientRef gradient,CGPoint start,CGPoint end,
+                                  CGGradientDrawingOptions options){
+    _MWCGGradient *gradientObject=(id)gradient;
+    if(!c||!gradientObject||gradientObject->count<2)return;
+    _MWCGContext *x=C(c);GState *g=x->_gs;
+    if(g->cx0>=g->cx1||g->cy0>=g->cy1)return;
+    CGAffineTransform map=CGAffineTransformConcat(g->ctm,to_pixels(x));
+    double determinant=map.a*map.d-map.b*map.c;
+    if(!finite_transform(map)||!isfinite(determinant)||determinant==0)return;
+    CGAffineTransform inv=CGAffineTransformInvert(map);
+    Paint p={0};p.at=gradient_at;p.gradient=gradientObject;
+    if(!finite_transform(inv)||!mw_gradient_project(start.x,start.y,end.x,end.y,
+            inv.a,inv.b,inv.c,inv.d,inv.tx,inv.ty,&p.projection))return;
+    /* Unextended regions are geometrically excluded (transparent source
+     * samples would still clear in Copy mode). */
+    MWGradientPoint points[8]={{g->cx0,g->cy0},{g->cx1,g->cy0},
+        {g->cx1,g->cy1},{g->cx0,g->cy1}},scratch[8];
+    size_t n=4;
+    if(!(options&kCGGradientDrawsBeforeStartLocation)){
+        n=mw_gradient_halfspace(points,n,scratch,p.projection,0,true);
+        memcpy(points,scratch,n*sizeof *points);
+    }
+    if(!(options&kCGGradientDrawsAfterEndLocation)){
+        n=mw_gradient_halfspace(points,n,scratch,p.projection,1,false);
+        memcpy(points,scratch,n*sizeof *points);
+    }
+    if(n<3)return;
+    CGPoint q[8];for(size_t k=0;k<n;k++)q[k]=CGPointMake(points[k].x,points[k].y);
+    Edges E={0};edges_poly(&E,q,n,NO);
+    raster(x,&E,NO,ctx_antialias(x),blend_sink,&p);free(E.e);
+}
+
+/* Pixel-center sampling or 2x2 subpixel coverage. Omitted parts of the
+ * cone never enter blend_sink, including in Copy and Clear modes. */
+void CGContextDrawRadialGradient(CGContextRef c,CGGradientRef gradient,CGPoint start,CGFloat r0,
+                                 CGPoint end,CGFloat r1,CGGradientDrawingOptions options){
+    _MWCGGradient *grad=(id)gradient;
+    if(!c||!grad||grad->count<2||!isfinite(r0)||!isfinite(r1)||r0<0||r1<0)return;
+    _MWCGContext *ctx=C(c);GState *g=ctx->_gs;
+    CGAffineTransform m=CGAffineTransformConcat(g->ctm,to_pixels(ctx));
+    double det=m.a*m.d-m.b*m.c;
+    if(det==0||!isfinite(det)||!finite_transform(m))return;
+    CGAffineTransform inv=CGAffineTransformInvert(m);if(!finite_transform(inv))return;
+    double dx=end.x-start.x,dy=end.y-start.y;
+    if(!isfinite(dx)||!isfinite(dy)||(dx==0&&dy==0&&r0==r1))return;
+    int n=ctx_antialias(ctx)?2:1;
+    for(int y=g->cy0;y<g->cy1;y++)for(int x=g->cx0;x<g->cx1;x++){
+        int hits=0;Paint p={0};
+        for(int j=0;j<n;j++)for(int i=0;i<n;i++){
+            CGPoint q=CGPointApplyAffineTransform(CGPointMake(x+(i+.5)/n,y+(j+.5)/n),inv);
+            double t;if(!mw_radial_t(q.x-start.x,q.y-start.y,dx,dy,r0,r1,options,&t))continue;
+            float rgba[4];mw_gradient_sample(grad->stops,grad->count,t,rgba);hits++;
+            for(int k=0;k<4;k++)p.solid[k]+=rgba[k];
+        }
+        if(hits){float coverage=(float)hits/(n*n);
+            for(int k=0;k<4;k++)p.solid[k]/=hits;
+            blend_sink(ctx,y,x,x+1,&coverage,&p);}
+    }
+}
+
+/* Clip against an ordinary byte-valued DeviceGray image or image mask.
+ * Source sampling uses the same software bitmap model as DrawImage.
+ * Image-mask samples were inverted at construction; grayscale image
+ * samples directly describe alpha. The new mask is stored in graphics
+ * state and never paints destination pixels. */
+typedef struct {
+    uint8_t *mask; const _MWCGImage *image; CGAffineTransform inv; BOOL nearest;
+    int x0,y0,x1,y1;
+} ImageClip;
+static void image_clip_sink(_MWCGContext *x,int y,int x0,int x1,const float *cov,void *context){
+    ImageClip *p=context;GState *g=x->_gs;size_t row=(size_t)y*x->_w;
+    for(int i=x0;i<x1;i++){
+        CGPoint q=CGPointApplyAffineTransform(CGPointMake(i+.5,y+.5),p->inv);
+        if(!isfinite(q.x)||!isfinite(q.y))continue;
+        float rgba[4];
+        /* Clamp continuously before index conversion; this is equivalent
+         * to the sampler's repeated edge texels, including partially
+         * covered pixels whose centres are just outside the rectangle. */
+        q.x=fmax(.5,fmin(q.x,p->image->_w-.5));
+        q.y=fmax(.5,fmin(q.y,p->image->_h-.5));
+        mw_bitmap_sample(p->image,texel,q.x,q.y,p->nearest,rgba);
+        double sample=p->image->_mask?rgba[3]:rgba[0];
+        uint8_t old=g->mask?g->mask[row+i]:255;
+        uint8_t value=mw_clip_mask_intersection(old,cov[i-x0],sample);
+        p->mask[row+i]=value;
+        if(value){
+            if(i<p->x0)p->x0=i;if(i>=p->x1)p->x1=i+1;
+            if(y<p->y0)p->y0=y;if(y>=p->y1)p->y1=y+1;
+        }
+    }
+}
+static void empty_image_clip(GState *g){
+    free(g->mask);g->mask=NULL;g->cx1=g->cx0;g->cy1=g->cy0;
+}
+void CGContextClipToMask(CGContextRef c,CGRect rect,CGImageRef mask){
+    _MWCGImage *i=I(mask);
+    if(!c||!i||!i->_f.ok||!i->_w||!i->_h||i->_w>INT_MAX||i->_h>INT_MAX)return;
+    if(i->_bpc!=8||i->_bpp!=8||i->_f.bpp!=1)return;
+    if(!i->_mask&&(!i->_cs||CGColorSpaceGetNumberOfComponents(i->_cs)!=1||
+                   !i->_f.gray||i->_f.off[3]>=0||
+                   (i->_info&kCGBitmapAlphaInfoMask)!=kCGImageAlphaNone))return;
+    _MWCGContext *x=C(c);GState *g=x->_gs;
+    if(g->cx0>=g->cx1||g->cy0>=g->cy1)return;
+    if(CGRectIsNull(rect))return;
+    rect=CGRectStandardize(rect);
+    if(!isfinite(rect.origin.x)||!isfinite(rect.origin.y)||
+       !isfinite(rect.size.width)||!isfinite(rect.size.height))return;
+    if(rect.size.width==0||rect.size.height==0){empty_image_clip(g);return;}
+    CGAffineTransform m=CGAffineTransformMake(rect.size.width/i->_w,0,0,
+        -rect.size.height/i->_h,rect.origin.x,rect.origin.y+rect.size.height);
+    m=CGAffineTransformConcat(CGAffineTransformConcat(m,g->ctm),to_pixels(x));
+    CGFloat det=m.a*m.d-m.b*m.c;
+    if(!finite_transform(m)||!isfinite(det))return;
+    if(det==0){empty_image_clip(g);return;}
+    CGAffineTransform inv=CGAffineTransformInvert(m);if(!finite_transform(inv))return;
+    CGPoint q[4]={CGPointApplyAffineTransform(CGPointZero,m),
+        CGPointApplyAffineTransform(CGPointMake(i->_w,0),m),
+        CGPointApplyAffineTransform(CGPointMake(i->_w,i->_h),m),
+        CGPointApplyAffineTransform(CGPointMake(0,i->_h),m)};
+    for(int k=0;k<4;k++)if(!isfinite(q[k].x)||!isfinite(q[k].y)||
+        fabs(q[k].x)>INT_MAX/2.0||fabs(q[k].y)>INT_MAX/2.0)return;
+    Edges E={0};edges_poly(&E,q,4,NO);
+    if(!E.n||E.maxx<=g->cx0||E.minx>=g->cx1||E.maxy<=g->cy0||E.miny>=g->cy1){
+        free(E.e);empty_image_clip(g);return;
+    }
+    uint8_t *next=calloc(x->_w,x->_h);if(!next){free(E.e);return;}
+    ImageClip p={next,i,inv,mw_bitmap_nearest(i->_interpolate,g->interp==kCGInterpolationNone),
+                 g->cx1,g->cy1,g->cx0,g->cy0};
+    raster(x,&E,NO,ctx_antialias(x),image_clip_sink,&p);free(E.e);
+    if(p.x0>=p.x1||p.y0>=p.y1){free(next);empty_image_clip(g);return;}
+    free(g->mask);g->mask=next;
+    g->cx0=p.x0;g->cy0=p.y0;g->cx1=p.x1;g->cy1=p.y1;
+}
+
+void CGContextDrawTiledImage(CGContextRef c, CGRect r, CGImageRef image) {
+    _MWCGImage *i = I(image);
+    if (!c || !i || !i->_f.ok || !i->_w || !i->_h || i->_w > INT_MAX || i->_h > INT_MAX ||
+        !isfinite(r.origin.x) || !isfinite(r.origin.y) ||
+        !isfinite(r.size.width) || !isfinite(r.size.height) ||
+        r.size.width <= 0 || r.size.height <= 0) return;
+    _MWCGContext *x = C(c);
+    if (G->cx0 >= G->cx1 || G->cy0 >= G->cy1) return;
+
+    /* Same source top-left to user-space transform as DrawImage. The
+     * inverse CTM maps pixel centres to the unbounded repeating image. */
+    CGAffineTransform m = CGAffineTransformMake(r.size.width / i->_w, 0, 0,
+            -r.size.height / i->_h, r.origin.x, r.origin.y + r.size.height);
+    m = CGAffineTransformConcat(CGAffineTransformConcat(m,G->ctm),to_pixels(x));
+    CGFloat determinant = m.a * m.d - m.b * m.c;
+    if (!finite_transform(m) || !isfinite(determinant) || determinant == 0) return;
+    Paint p = {0};
+    p.at = tiled_image_at; p.img = i; p.inv = CGAffineTransformInvert(m);
+    if (!finite_transform(p.inv)) return;
+    p.nearest = mw_bitmap_nearest(i->_interpolate,G->interp == kCGInterpolationNone);
+    p.tint[0] = G->fill[0] * G->fill[3]; p.tint[1] = G->fill[1] * G->fill[3];
+    p.tint[2] = G->fill[2] * G->fill[3]; p.tint[3] = G->fill[3];
+
+    /* Clip extent is in device pixel rows. Existing paint logic applies
+     * the fractional clip mask and global alpha/blend. No current-path
+     * change and no new clip or saved state. */
+    CGPoint q[4] = {{G->cx0,G->cy0},{G->cx1,G->cy0},
+                    {G->cx1,G->cy1},{G->cx0,G->cy1}};
+    for (int k = 0; k < 4; ++k) {
+        CGPoint mapped = CGPointApplyAffineTransform(q[k],p.inv);
+        if (!isfinite(mapped.x) || !isfinite(mapped.y)) return;
+    }
+    Edges E = {0};
+    edges_poly(&E,q,4,NO);
+    raster(x,&E,NO,ctx_antialias(x),blend_sink,&p);
     free(E.e);
 }
 
 /* ---------------------------------------------------------------- path queries */
 bool CGPathContainsPoint(CGPathRef p, const CGAffineTransform *t, CGPoint pt, bool eo) {
     if (!p) return false;
+    /* The public transform maps the queried point into path coordinates,
+     * not the path into the query's coordinates. This also handles singular
+     * transforms without needing an inverse or distorting the path. */
+    if (t) pt = CGPointApplyAffineTransform(pt, *t);
+    if (!isfinite(pt.x) || !isfinite(pt.y)) return false;
     Polys ps = {0};
-    flatten(P(p), t ? *t : CGAffineTransformIdentity, &ps);
+    flatten(P(p), CGAffineTransformIdentity, &ps);
     int wind = 0;
     for (size_t k = 0; k < ps.n; k++) {
         Poly *l = &ps.v[k];
@@ -1062,6 +1557,65 @@ bool CGPathContainsPoint(CGPathRef p, const CGAffineTransform *t, CGPoint pt, bo
     polys_free(&ps);
     return eo ? (wind & 1) : wind != 0;
 }
+/* Public context hit testing operates on its explicitly closed subpaths.
+ * Keep the stored device-space path unchanged. Reuse the ordinary fill and
+ * stroke geometry, not a paint operation or pixel readback. */
+static _MWCGPath *closed_path_copy(_MWCGPath *source) {
+    _MWCGPath *out = [[_MWCGPath alloc] init];
+    size_t begin = 0;
+    for (size_t i=0;i<source->_n;i++) {
+        const Elem *e = &source->_e[i];
+        if (e->type == E_MOVE) begin = i;
+        if (e->type != E_CLOSE) continue;
+        for (size_t j=begin;j<=i;j++) {
+            const Elem *part = &source->_e[j];
+            pelem(out,part->type,ppointcount(part->type),part->p,NULL);
+        }
+        begin = i+1;
+    }
+    return out;
+}
+bool CGContextPathContainsPoint(CGContextRef c, CGPoint pt, CGPathDrawingMode mode) {
+    if (!c || !isfinite(pt.x) || !isfinite(pt.y)) return false;
+    BOOL fill = mode == kCGPathFill || mode == kCGPathEOFill ||
+                mode == kCGPathFillStroke || mode == kCGPathEOFillStroke;
+    BOOL stroke = mode == kCGPathStroke || mode == kCGPathFillStroke || mode == kCGPathEOFillStroke;
+    BOOL eo = mode == kCGPathEOFill || mode == kCGPathEOFillStroke;
+    if (!fill && !stroke) return false;
+    _MWCGContext *x = C(c);
+    _MWCGPath *closed = closed_path_copy(x->_path);
+    BOOL found = NO;
+    if (closed->_n) {
+        /* Current CTM maps the supplied user-space point to the stored
+         * path, including when the CTM changed after path construction. */
+        if (fill) found = CGPathContainsPoint((CGPathRef)closed,&G->ctm,pt,eo);
+        if (!found && stroke) {
+            CGPoint dev = CGPointApplyAffineTransform(pt,G->ctm);
+            CGPoint sample = CGPointApplyAffineTransform(dev,to_pixels(x));
+            if (isfinite(sample.x) && isfinite(sample.y)) {
+                CGFloat hw = G->lw * line_scale(G) / 2;
+                if (hw <= 0) hw = 0.5;
+                if (isfinite(hw)) {
+                    Edges E = {0};
+                    stroke_edges(x,closed,hw,&E);
+                    /* The ordinary stroke outline consists of consistently
+                     * oriented polygons; their nonzero winding is the
+                     * painted-region predicate. Clip and paint alpha do not
+                     * enter a path query. */
+                    int winding = 0;
+                    for (size_t i=0;i<E.n;i++) {
+                        const Edge *e=&E.e[i];
+                        winding += e->dir * mw_cg_winding_edge(e->x0,e->y0,e->x1,e->y1,sample.x,sample.y);
+                    }
+                    found = winding != 0;
+                    free(E.e);
+                }
+            }
+        }
+    }
+    [closed release];
+    return found;
+}
 void CGPathApply(CGPathRef p, void *info, CGPathApplierFunction f) {
     if (!p || !f) return;
     for (size_t i = 0; i < P(p)->_n; i++) {
@@ -1070,11 +1624,25 @@ void CGPathApply(CGPathRef p, void *info, CGPathApplierFunction f) {
         f(info, &el);
     }
 }
+/* Block application shares the existing ordered public path traversal.
+ * The block is synchronous and not stored. As with CGPathApply, callers
+ * must not mutate the traversed path while inspecting its elements. */
+static void mw_path_apply_block(void *context,const CGPathElement *element) {
+    void (^block)(const CGPathElement *)=(void (^)(const CGPathElement *))context;
+    block(element);
+}
+void CGPathApplyWithBlock(CGPathRef p,void (^block)(const CGPathElement *)) {
+    if(!p||!block)return;
+    CGPathRetain(p);
+    @try { CGPathApply(p,(void *)block,mw_path_apply_block); }
+    @finally { CGPathRelease(p); }
+}
 /* view clipping: the box only (no mask), on whole device pixels; rotated CTMs fall back to a path clip */
 void _mwCGContextClipToRectAligned(CGContextRef c, CGRect r) {
     if (!c) return;
     GState *g = G;
-    if (g->ctm.b != 0 || g->ctm.c != 0) { CGContextClipToRect(c, r); return; }
+    /* Private view clipping preserves the path, as does its aligned branch. */
+    if (g->ctm.b != 0 || g->ctm.c != 0) { clip_rect(C(c), r); return; }
     CGRect d = CGRectApplyAffineTransform(r, g->ctm);
     int h = (int)C(c)->_h;
     int x0 = (int)lround(d.origin.x), x1 = (int)lround(d.origin.x + d.size.width);

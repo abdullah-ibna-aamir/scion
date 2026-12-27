@@ -276,13 +276,151 @@ static NSDictionary *cell_attrs(NSCell *c);
 - (void)addItemsWithTitles:(NSArray *)t { for (NSString *s in t) [self addItemWithTitle:s]; }
 - (void)removeAllItems { [self.menu removeAllItems]; }
 @end
-@implementation NSSearchFieldCell @end
+#include "search_recents_model.h"
+@implementation NSSearchFieldCell { NSArray<NSString *> *_recentSearches; }
+- (instancetype)init {
+    if ((self = [super init])) _maximumRecents = MWSearchRecentsDefault;
+    return self;
+}
+- (void)dealloc { [_recentSearches release]; [super dealloc]; }
+- (NSArray<NSString *> *)recentSearches { return _recentSearches ?: @[]; }
+- (void)setMaximumRecents:(NSInteger)n {
+    _maximumRecents = mw_search_recents_limit(n);
+    NSUInteger keep = mw_search_recents_count(_recentSearches.count, _maximumRecents);
+    if (keep < _recentSearches.count) {
+        NSArray *trim = [[_recentSearches subarrayWithRange:NSMakeRange(0, keep)] copy];
+        [_recentSearches release]; _recentSearches = trim;
+    }
+}
+- (void)setRecentSearches:(NSArray<NSString *> *)items {
+    if (items && ![items isKindOfClass:[NSArray class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Recent searches require an array of strings"]; return;
+    }
+    // Use supplied menu order (newest first). Make a value snapshot, including mutable strings.
+    NSUInteger keep = mw_search_recents_count(items.count, _maximumRecents);
+    NSMutableArray *copy = [NSMutableArray arrayWithCapacity:keep];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        id s = items[i];
+        if (![s isKindOfClass:[NSString class]]) {
+            [NSException raise:NSInvalidArgumentException format:@"Recent searches require strings"]; return;
+        }
+        if (i < keep) {
+            NSString *value = [s copy]; [copy addObject:value]; [value release];
+        }
+    }
+    NSArray *snapshot = [copy copy];
+    [_recentSearches release]; _recentSearches = snapshot;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    NSSearchFieldCell *c = [super copyWithZone:zone];
+    c.controlView = nil;
+    c.maximumRecents = self.maximumRecents;
+    c.recentSearches = self.recentSearches;
+    return c;
+}
+@end
 @implementation NSSecureTextFieldCell @end
 @implementation NSTableHeaderCell @end
 @implementation NSSegmentedCell @end
 @implementation NSImageCell @end
 @implementation NSSliderCell @end
-@implementation NSComboBoxCell @end
+NSNotificationName const NSComboBoxSelectionDidChangeNotification = @"NSComboBoxSelectionDidChangeNotification";
+@implementation NSComboBoxCell { NSMutableArray *_comboItems; NSInteger _comboSelected; }
+- (instancetype)init {
+    if ((self=[super init])) { _comboItems=[NSMutableArray new]; _comboSelected=-1; }
+    return self;
+}
+- (void)dealloc { [_comboItems release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)zone {
+    NSComboBoxCell *c=[super copyWithZone:zone];
+    c.controlView=nil;
+    [c->_comboItems release]; c->_comboItems=[_comboItems mutableCopy];
+    c->_comboSelected=_comboSelected; return c;
+}
+- (NSInteger)numberOfItems { return (NSInteger)_comboItems.count; }
+- (NSArray *)objectValues { return [[_comboItems copy] autorelease]; }
+- (NSInteger)indexOfSelectedItem { return _comboSelected; }
+- (id)objectValueOfSelectedItem { return _comboSelected>=0&&_comboSelected<self.numberOfItems?_comboItems[(NSUInteger)_comboSelected]:nil; }
+- (id)itemObjectValueAtIndex:(NSInteger)index {
+    if (index<0 || index>=self.numberOfItems) {
+        [NSException raise:NSRangeException format:@"Combo item index %ld out of range",(long)index]; return nil;
+    }
+    return _comboItems[(NSUInteger)index];
+}
+- (NSInteger)indexOfItemWithObjectValue:(id)value { return value?(NSInteger)[_comboItems indexOfObject:value]:NSNotFound; }
+- (void)_mwComboSelectionChanged {
+    // NSComboBox's public notification identifies the owning control, not its cell.
+    NSView *owner=self.controlView;
+    if (![owner isKindOfClass:[NSComboBox class]]) return;
+    [self retain]; [owner retain];
+    @try {
+        owner.needsDisplay=YES;
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSComboBoxSelectionDidChangeNotification object:owner];
+    } @finally { [owner release]; [self release]; }
+}
+- (void)addItemWithObjectValue:(id)value { [self insertItemWithObjectValue:value atIndex:self.numberOfItems]; }
+- (void)addItemsWithObjectValues:(NSArray *)values {
+    if (![values isKindOfClass:[NSArray class]]) {
+        if(values)[NSException raise:NSInvalidArgumentException format:@"Combo items require an array"];
+        return;
+    }
+    [_comboItems addObjectsFromArray:values]; self.controlView.needsDisplay=YES;
+}
+- (void)insertItemWithObjectValue:(id)value atIndex:(NSInteger)index {
+    if (index<0 || index>self.numberOfItems) {
+        [NSException raise:NSRangeException format:@"Combo insert index %ld out of range",(long)index]; return;
+    }
+    if (!value) { [NSException raise:NSInvalidArgumentException format:@"Combo item is nil"]; return; }
+    [_comboItems insertObject:value atIndex:(NSUInteger)index];
+    if (_comboSelected>=index) _comboSelected++;
+    self.controlView.needsDisplay=YES;
+}
+- (void)removeItemAtIndex:(NSInteger)index {
+    if (index<0 || index>=self.numberOfItems) {
+        [NSException raise:NSRangeException format:@"Combo remove index %ld out of range",(long)index]; return;
+    }
+    BOOL changed=_comboSelected==index;
+    if(changed)_comboSelected=-1;else if(_comboSelected>index)_comboSelected--;
+    [_comboItems removeObjectAtIndex:(NSUInteger)index]; self.controlView.needsDisplay=YES;
+    if(changed)[self _mwComboSelectionChanged];
+}
+- (void)removeItemWithObjectValue:(id)value {
+    if(!value)return;
+    BOOL changed=NO;
+    // The argument may be the last retained reference in the list itself.
+    [value retain];
+    @try {
+        // Remove every equal object; maintain selected occurrence, not first equal item.
+        for(NSInteger i=self.numberOfItems;i>0;i--) {
+            NSInteger index=i-1;
+            id item=_comboItems[(NSUInteger)index];
+            if(item!=value&&![item isEqual:value])continue;
+            if(_comboSelected==index){_comboSelected=-1;changed=YES;}
+            else if(_comboSelected>index)_comboSelected--;
+            [_comboItems removeObjectAtIndex:(NSUInteger)index];
+        }
+    } @finally { [value release]; }
+    self.controlView.needsDisplay=YES;
+    if(changed)[self _mwComboSelectionChanged];
+}
+- (void)removeAllItems {
+    BOOL changed=_comboSelected>=0; _comboSelected=-1;
+    [_comboItems removeAllObjects]; self.controlView.needsDisplay=YES;
+    if(changed)[self _mwComboSelectionChanged];
+}
+- (void)selectItemAtIndex:(NSInteger)index {
+    if(index<0||index>=self.numberOfItems||index==_comboSelected)return;
+    _comboSelected=index; [self _mwComboSelectionChanged];
+}
+- (void)selectItemWithObjectValue:(id)value {
+    NSInteger index=[self indexOfItemWithObjectValue:value];
+    if(index!=NSNotFound)[self selectItemAtIndex:index];
+}
+- (void)deselectItemAtIndex:(NSInteger)index {
+    if(index<0||index!=_comboSelected)return;
+    _comboSelected=-1; [self _mwComboSelectionChanged];
+}
+@end
 @interface NSLevelIndicatorCell : NSActionCell @end @implementation NSLevelIndicatorCell @end
 @interface NSStepperCell : NSActionCell @end @implementation NSStepperCell @end
 @interface NSDatePickerCell : NSActionCell @end @implementation NSDatePickerCell @end
@@ -375,6 +513,8 @@ NSView *mw_nib_init_view(NSView *self, NSCoder *c) {
     if ([src isEqualToString:@"NSSwitch"]) [self setButtonType:NSButtonTypeSwitch];
     else if ([src isEqualToString:@"NSRadioButton"]) [self setButtonType:NSButtonTypeRadio];
     else if (img && ![self isKindOfClass:[NSPopUpButton class]]) self.image = img;
+    if (self.image && ![self isKindOfClass:[NSPopUpButton class]])
+        self.imagePosition = self.title.length ? NSImageLeading : NSImageOnly;
     if (a[@"NSBezelStyle"]) self.bezelStyle = (NSBezelStyle)[a[@"NSBezelStyle"] integerValue];
     if ([a[@"NSKeyEquivalent"] isKindOfClass:[NSString class]]) self.keyEquivalent = a[@"NSKeyEquivalent"];
     uint32_t cf = [a[@"NSCellFlags"] unsignedIntValue], bf = [a[@"NSButtonFlags"] unsignedIntValue];

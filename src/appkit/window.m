@@ -2,6 +2,7 @@
  * A view whose layer is a CAMetalLayer presents into its window through Metal; the other views are drawn by the compositor
  * (draw.m) once per event-loop pass after something asked for display, and shown by the host or over the Metal image. */
 #import "internal.h"
+#include "view_axis.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdlib.h>
@@ -894,7 +895,26 @@ static char touchMaskKey, localAXRoleKey, localAXSubroleKey, localAXEnabledKey;
 - (BOOL)isHiddenOrHasHiddenAncestor { for (NSView *v = self; v; v = v->_super) if (v.isHidden) return YES; return NO; }
 - (NSAppearance *)effectiveAppearance { return _appearance ? _appearance : _super ? _super.effectiveAppearance : _win ? _win.effectiveAppearance : [NSApp effectiveAppearance] ?: mw_system_appearance(); }
 - (void)setAppearance:(NSAppearance *)a { [a retain]; [_appearance release]; _appearance = a; self.needsDisplay = YES; }
-- (NSRect)visibleRect { return _bounds; }
+- (NSRect)visibleRect {
+    if (self.isHiddenOrHasHiddenAncestor) return NSZeroRect;
+    NSRect exposed = self.bounds;
+    if (NSIsEmptyRect(exposed)) return NSZeroRect;
+
+    /* render_body clips each view and its descendants to that view's bounds.
+     * Accumulate the same rectangular clips in ancestor coordinate spaces,
+     * then convert the surviving rectangle back into this view's bounds.
+     * Conversion handles changed origins, bounds scale, and flipped axes. */
+    NSView *space = self;
+    for (NSView *ancestor = space.superview; ancestor; ancestor = space.superview) {
+        if (NSIsEmptyRect(space.frame) || NSIsEmptyRect(ancestor.bounds)) return NSZeroRect;
+        exposed = NSIntersectionRect([space convertRect:exposed toView:ancestor], ancestor.bounds);
+        if (NSIsEmptyRect(exposed)) return NSZeroRect;
+        space = ancestor;
+    }
+    if (NSIsEmptyRect(space.frame)) return NSZeroRect;
+    if (space != self) exposed = NSIntersectionRect(self.bounds, [self convertRect:exposed fromView:space]);
+    return exposed;
+}
 - (NSSize)intrinsicContentSize { return NSMakeSize(-1, -1); } /* NSViewNoIntrinsicMetric */
 - (NSSize)fittingSize { NSSize s = [self intrinsicContentSize]; return s.width >= 0 && s.height >= 0 ? s : mw_fitting_size(self); }
 - (NSEdgeInsets)safeAreaInsets { return self.additionalSafeAreaInsets; }   /* no title bar overlaps the content here */
@@ -1160,29 +1180,64 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
 - (void)invalidateIntrinsicContentSize { if (_super) _super.needsLayout = YES; }
 
 /* ---------------------------------------------------------------- coordinates */
-/* a point in this view -> its superview (or the window when there is none) */
+/* Match render_view's translation, optional flip and non-uniform bounds
+ * scale. Backing (pixel) conversion is a separate operation. */
+typedef struct { MWViewAxis x, y; } MWViewAxes;
+- (MWViewAxes)_mwViewAxes {
+    BOOL scale = _bounds.size.width > 0 && _bounds.size.height > 0;
+    BOOL reverseY = (self.isFlipped != (_super && _super.isFlipped));
+    return (MWViewAxes){
+        mw_view_axis(_bounds.origin.x, _bounds.size.width, _frame.origin.x, _frame.size.width, NO, scale),
+        mw_view_axis(_bounds.origin.y, _bounds.size.height, _frame.origin.y, _frame.size.height, reverseY, scale)
+    };
+}
 - (NSPoint)_mwToSuper:(NSPoint)p {
-    CGFloat dx = p.x - _bounds.origin.x, dy = p.y - _bounds.origin.y;
-    CGFloat up = self.isFlipped ? _bounds.size.height - dy : dy;
-    BOOL sf = _super && _super.isFlipped;
-    return NSMakePoint(_frame.origin.x + dx, sf ? _frame.origin.y + _frame.size.height - up : _frame.origin.y + up);
+    MWViewAxes a = [self _mwViewAxes];
+    return NSMakePoint(mw_view_axis_out(a.x, p.x), mw_view_axis_out(a.y, p.y));
 }
-- (NSPoint)_mwFromSuper:(NSPoint)q {
-    BOOL sf = _super && _super.isFlipped;
-    CGFloat dx = q.x - _frame.origin.x, up = sf ? _frame.size.height - (q.y - _frame.origin.y) : q.y - _frame.origin.y;
-    return NSMakePoint(_bounds.origin.x + dx, _bounds.origin.y + (self.isFlipped ? _bounds.size.height - up : up));
+- (NSPoint)_mwFromSuper:(NSPoint)p {
+    MWViewAxes a = [self _mwViewAxes];
+    return NSMakePoint(mw_view_axis_in(a.x, p.x), mw_view_axis_in(a.y, p.y));
 }
-- (NSPoint)_mwToWindow:(NSPoint)p { for (NSView *v = self; v; v = v->_super) p = [v _mwToSuper:p]; return p; }
-- (NSPoint)_mwFromWindow:(NSPoint)p {
-    NSMutableArray *chain = [NSMutableArray array];
-    for (NSView *v = self; v; v = v->_super) [chain insertObject:v atIndex:0];
-    for (NSView *v in chain) p = [v _mwFromSuper:p];
-    return p;
+/* Stop at the nearest shared coordinate space. Going up to the window
+ * unnecessarily would lose local precision or invert a collapsed ancestor. */
+static NSView *mw_common_space(NSView *a, NSView *b) {
+    NSView *x = a, *y = b;
+    while (x != y) {
+        x = x ? x.superview : b;
+        y = y ? y.superview : a;
+    }
+    return x;
 }
-- (NSPoint)convertPoint:(NSPoint)p fromView:(NSView *)v { return [self _mwFromWindow:v ? [v _mwToWindow:p] : p]; }
-- (NSPoint)convertPoint:(NSPoint)p toView:(NSView *)v { NSPoint w = [self _mwToWindow:p]; return v ? [v _mwFromWindow:w] : w; }
-- (NSSize)convertSize:(NSSize)s fromView:(NSView *)v { return s; }
-- (NSSize)convertSize:(NSSize)s toView:(NSView *)v { return s; }
+static NSPoint mw_point_down(NSView *v, NSView *ancestor, NSPoint p) {
+    if (v == ancestor) return p;
+    return [v _mwFromSuper:mw_point_down(v.superview, ancestor, p)];
+}
+static NSPoint mw_convert_point(NSPoint p, NSView *src, NSView *dst) {
+    if (src == dst) return p;
+    NSView *ancestor = src && dst ? mw_common_space(src, dst) : nil;
+    for (; src != ancestor; src = src.superview) p = [src _mwToSuper:p];
+    return mw_point_down(dst, ancestor, p);
+}
+static NSSize mw_convert_size(NSSize s, NSView *src, NSView *dst) {
+    s = NSMakeSize(fabs(s.width), fabs(s.height));
+    if (src == dst) return s;
+    NSView *ancestor = src && dst ? mw_common_space(src, dst) : nil;
+    for (; src != ancestor; src = src.superview) {
+        MWViewAxes a = [src _mwViewAxes];
+        s = NSMakeSize(mw_view_axis_length_out(a.x, s.width), mw_view_axis_length_out(a.y, s.height));
+    }
+    /* Axis-aligned length scales commute; no translations or flips apply. */
+    for (; dst != ancestor; dst = dst.superview) {
+        MWViewAxes a = [dst _mwViewAxes];
+        s = NSMakeSize(mw_view_axis_length_in(a.x, s.width), mw_view_axis_length_in(a.y, s.height));
+    }
+    return s;
+}
+- (NSPoint)convertPoint:(NSPoint)p fromView:(NSView *)v { return mw_convert_point(p, v, self); }
+- (NSPoint)convertPoint:(NSPoint)p toView:(NSView *)v { return mw_convert_point(p, self, v); }
+- (NSSize)convertSize:(NSSize)s fromView:(NSView *)v { return mw_convert_size(s, v, self); }
+- (NSSize)convertSize:(NSSize)s toView:(NSView *)v { return mw_convert_size(s, self, v); }
 static NSRect rect_of(NSPoint a, NSPoint b) { return NSMakeRect(fmin(a.x, b.x), fmin(a.y, b.y), fabs(b.x - a.x), fabs(b.y - a.y)); }
 - (NSRect)convertRect:(NSRect)r fromView:(NSView *)v {
     return rect_of([self convertPoint:r.origin fromView:v], [self convertPoint:NSMakePoint(NSMaxX(r), NSMaxY(r)) fromView:v]);

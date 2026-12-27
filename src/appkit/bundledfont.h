@@ -17,3 +17,5 @@ CFCharacterSetRef mw_bfont_charset(NSFont *font);
 CGPathRef mw_bfont_path(NSFont *font, CGGlyph glyph, const CGAffineTransform *transform);
 void mw_bfont_draw(NSFont *font, CGContextRef c, const CGGlyph *glyphs, const CGPoint *positions, size_t n);
 void mw_bfont_draw_text(NSFont *font, CGContextRef c, NSString *s, CGColorRef color, CGPoint pos);
+
+__attribute__((visibility("hidden"))) BOOL mw_bfont_underline(NSFont *f,BOOL thickness,CGFloat *out);

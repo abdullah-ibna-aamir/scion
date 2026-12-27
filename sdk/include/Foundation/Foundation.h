@@ -337,7 +337,15 @@ NS_SWIFT_BRIDGE(Swift.Set)
 /* NSOrderedSet: an array without duplicates (ponytail: linear membership tests) */
 @interface NSOrderedSet<__covariant ObjectType> : NSObject <NSCopying, NSMutableCopying, NSFastEnumeration>
 + (instancetype)orderedSet; + (instancetype)orderedSetWithArray:(NSArray<ObjectType> *)a; + (instancetype)orderedSetWithObject:(ObjectType)o;
++ (instancetype)orderedSetWithArray:(NSArray<ObjectType> *)a range:(NSRange)r copyItems:(BOOL)c;
++ (instancetype)orderedSetWithOrderedSet:(NSOrderedSet<ObjectType> *)s;
++ (instancetype)orderedSetWithOrderedSet:(NSOrderedSet<ObjectType> *)s range:(NSRange)r copyItems:(BOOL)c;
 - (instancetype)initWithArray:(NSArray<ObjectType> *)a;
+- (instancetype)initWithArray:(NSArray<ObjectType> *)a copyItems:(BOOL)c;
+- (instancetype)initWithArray:(NSArray<ObjectType> *)a range:(NSRange)r copyItems:(BOOL)c;
+- (instancetype)initWithOrderedSet:(NSOrderedSet<ObjectType> *)s;
+- (instancetype)initWithOrderedSet:(NSOrderedSet<ObjectType> *)s copyItems:(BOOL)c;
+- (instancetype)initWithOrderedSet:(NSOrderedSet<ObjectType> *)s range:(NSRange)r copyItems:(BOOL)c;
 @property (readonly) NSUInteger count;
 - (ObjectType)objectAtIndex:(NSUInteger)i; - (ObjectType)objectAtIndexedSubscript:(NSUInteger)i;
 - (NSUInteger)indexOfObject:(ObjectType)o; - (BOOL)containsObject:(ObjectType)o;
@@ -351,6 +359,12 @@ NS_SWIFT_BRIDGE(Swift.Set)
 - (NSEnumerator *)objectEnumerator;
 @end
 @interface NSMutableOrderedSet<ObjectType> : NSOrderedSet<ObjectType>
+- (void)unionOrderedSet:(NSOrderedSet<ObjectType> *)other;
+- (void)unionSet:(NSSet<ObjectType> *)other;
+- (void)minusOrderedSet:(NSOrderedSet<ObjectType> *)other;
+- (void)minusSet:(NSSet<ObjectType> *)other;
+- (void)intersectOrderedSet:(NSOrderedSet<ObjectType> *)other;
+- (void)intersectSet:(NSSet<ObjectType> *)other;
 + (instancetype)orderedSetWithCapacity:(NSUInteger)n;
 - (void)addObject:(ObjectType)o; - (void)addObjectsFromArray:(NSArray<ObjectType> *)a; - (void)insertObject:(ObjectType)o atIndex:(NSUInteger)i;
 - (void)removeObject:(ObjectType)o; - (void)removeObjectAtIndex:(NSUInteger)i; - (void)removeAllObjects;
@@ -1222,6 +1236,11 @@ FOUNDATION_EXPORT NSString * const NSURLSessionDownloadTaskResumeData;
 
 
 /* ---- collections */
+typedef NS_OPTIONS(NSUInteger, NSBinarySearchingOptions) {
+    NSBinarySearchingFirstEqual = 1UL << 8,
+    NSBinarySearchingLastEqual = 1UL << 9,
+    NSBinarySearchingInsertionIndex = 1UL << 10,
+};
 @interface NSArray<ObjectType> (NSExtendedArray)
 - (void)getObjects:(ObjectType __unsafe_unretained [])objects range:(NSRange)range;
 - (instancetype)initWithArray:(NSArray<ObjectType> *)array copyItems:(BOOL)flag;
@@ -1229,6 +1248,15 @@ FOUNDATION_EXPORT NSString * const NSURLSessionDownloadTaskResumeData;
 - (NSArray<ObjectType> *)objectsAtIndexes:(NSIndexSet *)indexes;
 - (NSUInteger)indexOfObject:(ObjectType)anObject inRange:(NSRange)range;
 - (NSUInteger)indexOfObjectIdenticalTo:(ObjectType)o inRange:(NSRange)r;
+- (NSUInteger)indexOfObject:(ObjectType)obj inSortedRange:(NSRange)r options:(NSBinarySearchingOptions)opts usingComparator:(NSComparator)cmp;
+- (NSArray<NSString *> *)pathsMatchingExtensions:(NSArray<NSString *> *)filterTypes;
+- (void)enumerateObjectsWithOptions:(NSEnumerationOptions)options usingBlock:(void (NS_NOESCAPE ^)(ObjectType obj, NSUInteger idx, BOOL *stop))block;
+- (void)enumerateObjectsAtIndexes:(NSIndexSet *)indexes options:(NSEnumerationOptions)options usingBlock:(void (NS_NOESCAPE ^)(ObjectType obj, NSUInteger idx, BOOL *stop))block;
+- (NSUInteger)indexOfObjectWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(ObjectType obj, NSUInteger idx, BOOL *stop))predicate;
+- (NSUInteger)indexOfObjectAtIndexes:(NSIndexSet *)indexes options:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(ObjectType obj, NSUInteger idx, BOOL *stop))predicate;
+- (NSIndexSet *)indexesOfObjectsPassingTest:(BOOL (NS_NOESCAPE ^)(ObjectType obj, NSUInteger idx, BOOL *stop))predicate;
+- (NSIndexSet *)indexesOfObjectsWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(ObjectType obj, NSUInteger idx, BOOL *stop))predicate;
+- (NSIndexSet *)indexesOfObjectsAtIndexes:(NSIndexSet *)indexes options:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(ObjectType obj, NSUInteger idx, BOOL *stop))predicate;
 - (NSString *)descriptionWithLocale:(nullable id)locale NS_SWIFT_NAME(description(with:));
 @end
 @interface NSMutableArray<ObjectType> (MWBatchArray)
@@ -1243,12 +1271,19 @@ FOUNDATION_EXPORT NSString * const NSURLSessionDownloadTaskResumeData;
 - (void)getObjects:(ObjectType __unsafe_unretained [])objects range:(NSRange)range;
 - (NSEnumerator<ObjectType> *)reverseObjectEnumerator;
 @end
+@interface NSMutableOrderedSet<ObjectType> (MWReorder)
+- (void)moveObjectsAtIndexes:(NSIndexSet *)indexes toIndex:(NSUInteger)idx;
+- (void)exchangeObjectAtIndex:(NSUInteger)i withObjectAtIndex:(NSUInteger)j;
+@end
 @interface NSDictionary<KeyType, ObjectType> (NSExtendedDictionary)
 - (instancetype)initWithObjects:(NSArray<ObjectType> *)objects forKeys:(NSArray<id<NSCopying>> *)keys;
 - (void)getObjects:(ObjectType __unsafe_unretained [])objects andKeys:(KeyType __unsafe_unretained [])keys count:(NSUInteger)count;
 - (instancetype)initWithDictionary:(NSDictionary<KeyType, ObjectType> *)otherDictionary copyItems:(BOOL)flag;
 - (NSArray<KeyType> *)allKeysForObject:(ObjectType)anObject;
 - (NSArray<ObjectType> *)objectsForKeys:(NSArray<KeyType> *)keys notFoundMarker:(ObjectType)marker;
+- (void)enumerateKeysAndObjectsWithOptions:(NSEnumerationOptions)options usingBlock:(void (NS_NOESCAPE ^)(KeyType key,ObjectType value,BOOL *stop))block;
+- (NSSet<KeyType> *)keysOfEntriesPassingTest:(BOOL (NS_NOESCAPE ^)(KeyType key,ObjectType value,BOOL *stop))predicate;
+- (NSSet<KeyType> *)keysOfEntriesWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(KeyType key,ObjectType value,BOOL *stop))predicate;
 - (NSString *)descriptionWithLocale:(nullable id)locale NS_SWIFT_NAME(description(with:));
 @end
 @interface NSSet<ObjectType> (NSExtendedSet)
@@ -1347,7 +1382,7 @@ typedef NS_OPTIONS(NSUInteger, NSStringEncodingConversionOptions) {
 - (BOOL)canBeConvertedToEncoding:(NSStringEncoding)encoding NS_SWIFT_NAME(canBeConverted(to:));
 - (nullable NSData *)dataUsingEncoding:(NSStringEncoding)encoding allowLossyConversion:(BOOL)lossy NS_SWIFT_NAME(data(using:allowLossyConversion:));
 - (NSUInteger)maximumLengthOfBytesUsingEncoding:(NSStringEncoding)enc NS_SWIFT_NAME(maximumLengthOfBytes(using:));
-- (BOOL)getBytes:(void *)buffer maxLength:(NSUInteger)maxBufferCount usedLength:(NSUInteger *)usedBufferCount encoding:(NSStringEncoding)encoding options:(NSStringEncodingConversionOptions)options range:(NSRange)range remainingRange:(nullable NSRangePointer)leftover;
+- (BOOL)getBytes:(nullable void *)buffer maxLength:(NSUInteger)maxBufferCount usedLength:(nullable NSUInteger *)usedBufferCount encoding:(NSStringEncoding)encoding options:(NSStringEncodingConversionOptions)options range:(NSRange)range remainingRange:(nullable NSRangePointer)leftover;
 - (BOOL)getFileSystemRepresentation:(char *)cname maxLength:(NSUInteger)max;
 - (NSComparisonResult)compare:(NSString *)string options:(NSStringCompareOptions)mask range:(NSRange)rangeOfReceiverToCompare;
 - (NSComparisonResult)compare:(NSString *)string options:(NSStringCompareOptions)mask range:(NSRange)rangeOfReceiverToCompare locale:(nullable id)locale;

@@ -1,5 +1,10 @@
 /* collections.m — scion Foundation: NSArray, NSDictionary, NSSet, NSEnumerator, NSNull, NSValue/NSNumber, NSData. MRC. */
 #import "internal.h"
+#include "arraysorted.h"
+#include "arrayselect.h"
+#include "datasearch.h"
+#include "datacontent.h"
+#include "orderedmove.h"
 
 static void range_check(NSUInteger i, NSUInteger n, const char *what) {
     if (i >= n) { char b[160]; snprintf(b, sizeof b, "*** %s: index %lu beyond bounds [0 .. %ld]", what, (unsigned long)i, (long)n - 1); mw_raise("NSRangeException", b); }
@@ -55,7 +60,18 @@ static void mw_array_batch_range(NSRange r, NSUInteger n) {
     return self;
 }
 - (instancetype)initWithArray:(NSArray *)a { NSUInteger n = [a count]; id *v = malloc((n + 1) * sizeof(id)); for (NSUInteger i = 0; i < n; i++) v[i] = [a objectAtIndex:i]; id r = [self initWithObjects:v count:n]; free(v); return r; }
-- (instancetype)initWithArray:(NSArray *)a copyItems:(BOOL)c { return [self initWithArray:a]; }
+- (instancetype)initWithArray:(NSArray *)a copyItems:(BOOL)c {
+    if (!c) return [self initWithArray:a];
+    NSUInteger n = [a count];
+    NSMutableArray *copies = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; ++i) {
+        // Copy each position once, including repeated references. The
+        // designated initializer retains each result and preserves self's class.
+        id object = [a objectAtIndex:i];
+        [copies addObject:[[object copyWithZone:0] autorelease]];
+    }
+    return [self initWithArray:copies];
+}
 - (void)dealloc { for (NSUInteger i = 0; i < _n; i++) [_o[i] release]; free(_o); [super dealloc]; }
 - (NSUInteger)count { return _n; }
 - (id)objectAtIndex:(NSUInteger)i { range_check(i, _n, "-[NSArray objectAtIndex:]"); return _o[i]; }
@@ -110,6 +126,40 @@ static void mw_array_batch_range(NSRange r, NSUInteger n) {
     }
     return NSNotFound;
 }
+typedef struct { NSArray *array; id key; NSComparator cmp; } MWSortedArray;
+static int array_compare_at(const void *context, size_t i) {
+    const MWSortedArray *s = context;
+    NSComparisonResult order = s->cmp([s->array objectAtIndex:i], s->key);
+    return (order > 0) - (order < 0);
+}
+- (NSUInteger)indexOfObject:(id)obj inSortedRange:(NSRange)r options:(NSBinarySearchingOptions)opts usingComparator:(NSComparator)cmp {
+    if (!obj || !cmp || ((opts & NSBinarySearchingFirstEqual) && (opts & NSBinarySearchingLastEqual))) {
+        mw_raise("NSInvalidArgumentException", "NSArray binary search requires an object, comparator and compatible options");
+        return NSNotFound;
+    }
+    NSUInteger n = [self count];
+    if (r.location > n || r.length > n - r.location) {
+        mw_raise("NSRangeException", "NSArray binary search range out of bounds");
+        return NSNotFound;
+    }
+    MWSortedArray source = {self, obj, cmp};
+    size_t result = mw_array_sorted_search(&source, array_compare_at, r.location, r.length,
+        (opts & NSBinarySearchingLastEqual) != 0, (opts & NSBinarySearchingInsertionIndex) != 0);
+    return result == MW_ARRAY_NO_INDEX ? NSNotFound : result;
+}
+- (NSArray *)pathsMatchingExtensions:(NSArray *)filterTypes {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSUInteger i = 0, n = [self count]; i < n; ++i) {
+        NSString *path = [self objectAtIndex:i];
+        if (![path isKindOfClass:[NSString class]]) {
+            mw_raise("NSInvalidArgumentException", "pathsMatchingExtensions: requires pathname strings");
+            return nil;
+        }
+        NSString *extension = [path pathExtension];
+        if ([extension length] && [filterTypes containsObject:extension]) [result addObject:path];
+    }
+    return [NSArray arrayWithArray:result];
+}
 - (NSArray *)arrayByAddingObject:(id)o { NSMutableArray *m = [[self mutableCopy] autorelease]; [m addObject:o]; return [NSArray arrayWithArray:m]; }
 - (NSArray *)arrayByAddingObjectsFromArray:(NSArray *)a { NSMutableArray *m = [[self mutableCopy] autorelease]; [m addObjectsFromArray:a]; return [NSArray arrayWithArray:m]; }
 - (NSString *)componentsJoinedByString:(NSString *)sep {
@@ -122,12 +172,93 @@ static void mw_array_batch_range(NSRange r, NSUInteger n) {
     id *v = malloc((r.length + 1) * sizeof(id)); [self getObjects:v range:r]; NSArray *a = [NSArray arrayWithObjects:v count:r.length]; free(v); return a;
 }
 - (void)getObjects:(id *)b range:(NSRange)r { if ([self class] == [NSArray class] || [self class] == [NSMutableArray class]) memcpy(b, _o + r.location, r.length * sizeof(id)); else for (NSUInteger i = 0; i < r.length; i++) b[i] = AT(r.location + i); }
-- (void)enumerateObjectsUsingBlock:(void (^)(id, NSUInteger, BOOL *))b { BOOL stop = NO; NSUInteger n = N; for (NSUInteger i = 0; i < n && !stop; i++) b(AT(i), i, &stop); }
-- (void)enumerateObjectsWithOptions:(NSUInteger)opt usingBlock:(void (^)(id, NSUInteger, BOOL *))b {
-    BOOL stop = NO;
-    if (opt & 2) { for (NSUInteger i = N; i-- && !stop;) b(AT(i), i, &stop); } else [self enumerateObjectsUsingBlock:b];
+typedef struct {
+    NSArray *array; NSIndexSet *indexes;
+    BOOL (^predicate)(id, NSUInteger, BOOL *);
+    NSMutableIndexSet *matches;
+} MWArraySelection;
+static size_t array_selection_pick(void *context, size_t candidate, bool reverse) {
+    MWArraySelection *s = context;
+    NSUInteger i = reverse ? [s->indexes indexLessThanOrEqualToIndex:candidate]
+                           : [s->indexes indexGreaterThanOrEqualToIndex:candidate];
+    return i == NSNotFound ? MW_ARRAY_SELECT_DONE : i;
 }
-- (NSUInteger)indexOfObjectPassingTest:(BOOL (^)(id, NSUInteger, BOOL *))t { BOOL stop = NO; NSUInteger n = N; for (NSUInteger i = 0; i < n && !stop; i++) if (t(AT(i), i, &stop)) return i; return NSNotFound; }
+static MWArrayDecision array_selection_evaluate(void *context, size_t i) {
+    MWArraySelection *s = context;
+    BOOL stop = NO;
+    BOOL match = s->predicate([s->array objectAtIndex:i], i, &stop);
+    return (MWArrayDecision){match != NO, stop != NO};
+}
+static void array_selection_collect(void *context, size_t i) {
+    MWArraySelection *s = context;
+    [s->matches addIndex:i];
+}
+static NSUInteger array_select(NSArray *array, NSIndexSet *indexes, BOOL requireIndexes,
+                               NSEnumerationOptions options, BOOL (^predicate)(id, NSUInteger, BOOL *),
+                               NSMutableIndexSet *matches, BOOL firstOnly) {
+    if (!predicate || (requireIndexes && !indexes)) {
+        mw_raise("NSInvalidArgumentException", "NSArray indexed enumeration requires a block and index set");
+        return NSNotFound;
+    }
+    NSUInteger n = [array count];
+    if (indexes) {
+        NSUInteger last = [indexes lastIndex];
+        if (last != NSNotFound && last >= n) {
+            mw_raise("NSRangeException", "NSArray indexed enumeration index out of bounds");
+            return NSNotFound;
+        }
+    }
+    MWArraySelection context = {array, indexes, predicate, matches};
+    /* Concurrent enumeration is an advisory performance hint. This
+     * implementation invokes blocks synchronously, preserving stop semantics. */
+    size_t result = mw_array_select(&context, n, (options & NSEnumerationReverse) != 0,
+        firstOnly, indexes ? array_selection_pick : NULL, array_selection_evaluate,
+        matches ? array_selection_collect : NULL);
+    return result == MW_ARRAY_SELECT_DONE ? NSNotFound : result;
+}
+static void array_enumerate(NSArray *array, NSIndexSet *indexes, BOOL requireIndexes,
+                            NSEnumerationOptions options, void (^block)(id, NSUInteger, BOOL *)) {
+    if (!block) {
+        mw_raise("NSInvalidArgumentException", "NSArray enumeration requires a block");
+        return;
+    }
+    array_select(array, indexes, requireIndexes, options, ^BOOL(id obj, NSUInteger i, BOOL *stop) {
+        block(obj, i, stop); return NO;
+    }, nil, NO);
+}
+- (void)enumerateObjectsUsingBlock:(void (^)(id, NSUInteger, BOOL *))b {
+    array_enumerate(self, nil, NO, 0, b);
+}
+- (void)enumerateObjectsWithOptions:(NSEnumerationOptions)opt usingBlock:(void (^)(id, NSUInteger, BOOL *))b {
+    array_enumerate(self, nil, NO, opt, b);
+}
+- (void)enumerateObjectsAtIndexes:(NSIndexSet *)indexes options:(NSEnumerationOptions)opt usingBlock:(void (^)(id, NSUInteger, BOOL *))b {
+    array_enumerate(self, indexes, YES, opt, b);
+}
+- (NSUInteger)indexOfObjectPassingTest:(BOOL (^)(id, NSUInteger, BOOL *))t {
+    return array_select(self, nil, NO, 0, t, nil, YES);
+}
+- (NSUInteger)indexOfObjectWithOptions:(NSEnumerationOptions)opt passingTest:(BOOL (^)(id, NSUInteger, BOOL *))t {
+    return array_select(self, nil, NO, opt, t, nil, YES);
+}
+- (NSUInteger)indexOfObjectAtIndexes:(NSIndexSet *)indexes options:(NSEnumerationOptions)opt passingTest:(BOOL (^)(id, NSUInteger, BOOL *))t {
+    return array_select(self, indexes, YES, opt, t, nil, YES);
+}
+static NSIndexSet *array_select_indexes(NSArray *a, NSIndexSet *indexes, BOOL requireIndexes,
+                                        NSEnumerationOptions opt, BOOL (^t)(id, NSUInteger, BOOL *)) {
+    NSMutableIndexSet *result = [NSMutableIndexSet indexSet];
+    array_select(a, indexes, requireIndexes, opt, t, result, NO);
+    return [[result copy] autorelease];
+}
+- (NSIndexSet *)indexesOfObjectsPassingTest:(BOOL (^)(id, NSUInteger, BOOL *))t {
+    return array_select_indexes(self, nil, NO, 0, t);
+}
+- (NSIndexSet *)indexesOfObjectsWithOptions:(NSEnumerationOptions)opt passingTest:(BOOL (^)(id, NSUInteger, BOOL *))t {
+    return array_select_indexes(self, nil, NO, opt, t);
+}
+- (NSIndexSet *)indexesOfObjectsAtIndexes:(NSIndexSet *)indexes options:(NSEnumerationOptions)opt passingTest:(BOOL (^)(id, NSUInteger, BOOL *))t {
+    return array_select_indexes(self, indexes, YES, opt, t);
+}
 static void merge_sort(id *v, NSUInteger n, NSComparisonResult (^cmp)(id, id)) { /* stable */
     if (n < 2) return;
     NSUInteger h = n / 2; merge_sort(v, h, cmp); merge_sort(v + h, n - h, cmp);
@@ -360,7 +491,18 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
     }
 }
 - (instancetype)initWithDictionary:(NSDictionary *)d { for (id k in d) hput(&_t, [k copyWithZone:0], [[d objectForKey:k] retain]); return self; }
-- (instancetype)initWithDictionary:(NSDictionary *)d copyItems:(BOOL)c { return [self initWithDictionary:d]; }
+- (instancetype)initWithDictionary:(NSDictionary *)d copyItems:(BOOL)c {
+    if (!c) return [self initWithDictionary:d];
+    // Dictionary keys retain their usual copy-on-insertion semantics.
+    // Values are individually copied (not recursively deep-copied).
+    NSArray *keys = [d allKeys];
+    NSMutableArray *copies = [NSMutableArray arrayWithCapacity:[keys count]];
+    for (NSUInteger i = 0, n = [keys count]; i < n; ++i) {
+        id object = [d objectForKey:[keys objectAtIndex:i]];
+        [copies addObject:[[object copyWithZone:0] autorelease]];
+    }
+    return [self initWithObjects:copies forKeys:keys];
+}
 - (void)dealloc { hfree(&_t); [super dealloc]; }
 - (NSUInteger)count { return _t.n; }
 - (id)objectForKey:(id)k { return hget(&_t, k); }
@@ -386,8 +528,29 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
 - (NSEnumerator *)keyEnumerator { NSArray *k = [self allKeys]; id *v = malloc(([k count] + 1) * sizeof(id)); [k getObjects:v range:NSMakeRange(0, [k count])]; id e = [[[__NSKeyEnumerator alloc] initWithOwner:k items:v count:[k count]] autorelease]; free(v); return e; }
 - (NSEnumerator *)objectEnumerator { return [[self allValues] objectEnumerator]; }
 - (void)enumerateKeysAndObjectsUsingBlock:(void (^)(id, id, BOOL *))b {
-    NSArray *keys = [self allKeys]; BOOL stop = NO;
-    for (NSUInteger i = 0; i < [keys count] && !stop; i++) { id k = [keys objectAtIndex:i]; b(k, [self objectForKey:k], &stop); }
+    if(!b){mw_raise("NSInvalidArgumentException","enumerateKeysAndObjectsUsingBlock: nil block");return;}
+    NSArray *keys=[self allKeys];BOOL stop=NO;
+    for(NSUInteger i=0;i<[keys count]&&!stop;i++) {
+        id k=[keys objectAtIndex:i];
+        b(k,[self objectForKey:k],&stop);
+    }
+}
+- (void)enumerateKeysAndObjectsWithOptions:(NSEnumerationOptions)options usingBlock:(void (NS_NOESCAPE ^)(id,id,BOOL *))block {
+    if(!block){mw_raise("NSInvalidArgumentException","enumerateKeysAndObjectsWithOptions: nil block");return;}
+    // NSDictionary has no defined key order; concurrent is an advisory hint.
+    (void)options;
+    [self enumerateKeysAndObjectsUsingBlock:block];
+}
+- (NSSet *)keysOfEntriesPassingTest:(BOOL (NS_NOESCAPE ^)(id,id,BOOL *))predicate {
+    return [self keysOfEntriesWithOptions:0 passingTest:predicate];
+}
+- (NSSet *)keysOfEntriesWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (NS_NOESCAPE ^)(id,id,BOOL *))predicate {
+    if(!predicate){mw_raise("NSInvalidArgumentException","keysOfEntriesWithOptions: nil predicate");return nil;}
+    NSMutableSet *result=[NSMutableSet set];
+    [self enumerateKeysAndObjectsWithOptions:options usingBlock:^(id key,id value,BOOL *stop) {
+        if(predicate(key,value,stop))[result addObject:key];
+    }];
+    return [NSSet setWithSet:result];
 }
 - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)s objects:(id *)b count:(NSUInteger)n {
     if ([self class] != [NSDictionary class] && [self class] != [NSMutableDictionary class]) { /* a subclass: through keyEnumerator */
@@ -708,24 +871,36 @@ BOOL mw_number_is_real(NSNumber *n) { char t = [n _mwType]; return t == 'd' || t
 - (void)dealloc { if (_free) free(_b); [super dealloc]; }
 - (const void *)bytes { return _b; }
 - (NSUInteger)length { return _n; }
-- (void)getBytes:(void *)buf length:(NSUInteger)n { memcpy(buf, _b, n < _n ? n : _n); }
-- (void)getBytes:(void *)buf range:(NSRange)r { if (NSMaxRange(r) > _n) mw_raise("NSRangeException", "getBytes:range: range out of bounds"); memcpy(buf, _b + r.location, r.length); }
-- (BOOL)isEqualToData:(NSData *)d { return [d length] == _n && !memcmp([d bytes], _b, _n); }
+- (void)getBytes:(void *)buf length:(NSUInteger)n {
+    NSUInteger amount=mw_content_prefix([self length],n);
+    if(amount)memcpy(buf,[self bytes],amount);
+}
+- (void)getBytes:(void *)buf range:(NSRange)r {
+    if(!mw_content_range([self length],r.location,r.length))
+        mw_raise("NSRangeException","getBytes:range: range out of bounds");
+    if(r.length)memcpy(buf,(const uint8_t *)[self bytes]+r.location,r.length);
+}
+- (BOOL)isEqualToData:(NSData *)d {
+    if(d==self)return YES;
+    if(!d)return NO;
+    NSUInteger n=[self length],other=[d length];
+    if(n!=other)return NO;
+    return !n||mw_content_equal([self bytes],n,[d bytes],other);
+}
 - (BOOL)isEqual:(id)o { return o == self || ([o isKindOfClass:[NSData class]] && [self isEqualToData:o]); }
-- (NSUInteger)hash { NSUInteger h = 5381; for (NSUInteger i = 0; i < _n && i < 80; i++) h = h * 33 + _b[i]; return h; }
-- (NSData *)subdataWithRange:(NSRange)r { if (NSMaxRange(r) > _n) mw_raise("NSRangeException", "subdataWithRange: range out of bounds"); return [NSData dataWithBytes:_b + r.location length:r.length]; }
+- (NSUInteger)hash { return mw_content_hash([self bytes],[self length]); }
+- (NSData *)subdataWithRange:(NSRange)r {
+    if(!mw_content_range([self length],r.location,r.length))
+        mw_raise("NSRangeException","subdataWithRange: range out of bounds");
+    const uint8_t *start=r.length?(const uint8_t *)[self bytes]+r.location:NULL;
+    return [NSData dataWithBytes:start length:r.length];
+}
 - (NSRange)rangeOfData:(NSData *)d options:(NSUInteger)o range:(NSRange)r {
     NSUInteger n = [self length], m = [d length];
     if (r.location > n || r.length > n - r.location) mw_raise("NSRangeException", "rangeOfData: range out of bounds");
-    if (!m || m > r.length) return NSMakeRange(NSNotFound, 0);
-    BOOL backwards = (o & NSDataSearchBackwards) != 0;
-    NSUInteger last = r.length - m, limit = (o & NSDataSearchAnchored) ? 1 : last + 1;
-    const unsigned char *hay = [self bytes], *needle = [d bytes];
-    for (NSUInteger k = 0; k < limit; k++) {
-        NSUInteger i = r.location + (backwards ? last - k : k);
-        if (!memcmp(hay + i, needle, m)) return NSMakeRange(i, m);
-    }
-    return NSMakeRange(NSNotFound, 0);
+    size_t at = mw_data_find([self bytes], [d bytes], m, r.location, r.length,
+                             (o & NSDataSearchBackwards) != 0, (o & NSDataSearchAnchored) != 0);
+    return at == MW_DATA_NOT_FOUND ? NSMakeRange(NSNotFound, 0) : NSMakeRange(at, m);
 }
 - (BOOL)writeToFile:(NSString *)p atomically:(BOOL)a {
     int fd = open([p fileSystemRepresentation], 1 | 0x200 | 0x400, 0644);
@@ -744,7 +919,12 @@ BOOL mw_number_is_real(NSNumber *n) { char t = [n _mwType]; return t == 'd' || t
     if (_n > 24) [s appendString:@" ... "];
     [s appendString:@"}"]; return s;
 }
-- (void)enumerateByteRangesUsingBlock:(void (^)(const void *, NSRange, BOOL *))b { BOOL stop = NO; b(_b, NSMakeRange(0, _n), &stop); }
+- (void)enumerateByteRangesUsingBlock:(void (^)(const void *, NSRange, BOOL *))b {
+    if(!b){mw_raise("NSInvalidArgumentException","enumerateByteRangesUsingBlock: nil block");return;}
+    BOOL stop=NO;
+    // The ordinary inherited NSData representation is one contiguous range.
+    b([self bytes],NSMakeRange(0,[self length]),&stop);
+}
 @end
 
 @implementation NSMutableData
@@ -776,13 +956,53 @@ BOOL mw_number_is_real(NSNumber *n) { char t = [n _mwType]; return t == 'd' || t
 
 /* ================================================================ NSOrderedSet, NSMutableOrderedSet
  * An array without duplicates. ponytail: membership is a linear search; a hash index when sets get large */
+/* Array and ordered-set sources share public count/objectAtIndex:
+ * primitives. Collect the selected range in its existing order, retaining
+ * first equal representatives or shallow-copying the selected items. */
+static NSMutableArray *mw_ordered_range_items(id source,NSRange range,BOOL copyItems) {
+    mw_array_batch_range(range,[source count]);
+    NSMutableArray *items=[NSMutableArray arrayWithCapacity:range.length];
+    for(NSUInteger i=0;i<range.length;i++) {
+        id item=[source objectAtIndex:range.location+i];
+        if(copyItems)item=[[item copyWithZone:0] autorelease];
+        if(![items containsObject:item])[items addObject:item];
+    }
+    return items;
+}
 @implementation NSOrderedSet { @protected NSMutableArray *_a; }
 + (instancetype)orderedSet { return [[[self alloc] init] autorelease]; }
 + (instancetype)orderedSetWithArray:(NSArray *)a { return [[[self alloc] initWithArray:a] autorelease]; }
++ (instancetype)orderedSetWithArray:(NSArray *)a range:(NSRange)r copyItems:(BOOL)c {
+    return [[[self alloc] initWithArray:a range:r copyItems:c] autorelease];
+}
++ (instancetype)orderedSetWithOrderedSet:(NSOrderedSet *)s {
+    return [[[self alloc] initWithOrderedSet:s] autorelease];
+}
++ (instancetype)orderedSetWithOrderedSet:(NSOrderedSet *)s range:(NSRange)r copyItems:(BOOL)c {
+    return [[[self alloc] initWithOrderedSet:s range:r copyItems:c] autorelease];
+}
 + (instancetype)orderedSetWithObject:(id)o { return [[[self alloc] initWithArray:@[o]] autorelease]; }
 - (instancetype)init { return [self initWithArray:@[]]; }
 - (instancetype)initWithArray:(NSArray *)a {
-    if ((self = [super init])) { _a = [NSMutableArray new]; for (id o in a) if (![_a containsObject:o]) [_a addObject:o]; }
+    return [self initWithArray:a range:NSMakeRange(0,[a count]) copyItems:NO];
+}
+- (instancetype)initWithArray:(NSArray *)a copyItems:(BOOL)c {
+    return [self initWithArray:a range:NSMakeRange(0,[a count]) copyItems:c];
+}
+- (instancetype)initWithArray:(NSArray *)a range:(NSRange)r copyItems:(BOOL)c {
+    NSMutableArray *items=mw_ordered_range_items(a,r,c);
+    if((self=[super init]))_a=[items retain];
+    return self;
+}
+- (instancetype)initWithOrderedSet:(NSOrderedSet *)s {
+    return [self initWithOrderedSet:s range:NSMakeRange(0,[s count]) copyItems:NO];
+}
+- (instancetype)initWithOrderedSet:(NSOrderedSet *)s copyItems:(BOOL)c {
+    return [self initWithOrderedSet:s range:NSMakeRange(0,[s count]) copyItems:c];
+}
+- (instancetype)initWithOrderedSet:(NSOrderedSet *)s range:(NSRange)r copyItems:(BOOL)c {
+    NSMutableArray *items=mw_ordered_range_items(s,r,c);
+    if((self=[super init]))_a=[items retain];
     return self;
 }
 - (void)dealloc { [_a release]; [super dealloc]; }
@@ -883,8 +1103,54 @@ BOOL mw_number_is_real(NSNumber *n) { char t = [n _mwType]; return t == 'd' || t
 + (instancetype)orderedSetWithCapacity:(NSUInteger)n { return [self orderedSet]; }
 - (void)addObject:(id)o { if (![_a containsObject:o]) [_a addObject:o]; }
 - (void)addObjectsFromArray:(NSArray *)a { for (id o in a) [self addObject:o]; }
+/* Union appends previously absent objects in the order supplied.  Equal
+ * receiver objects survive, including their identity.  Snapshot before
+ * mutation so self operations and collection-backed views are stable. */
+- (void)unionOrderedSet:(NSOrderedSet *)s { if(s!=self)[self addObjectsFromArray:[s array]]; }
+- (void)unionSet:(NSSet *)s { [self addObjectsFromArray:[s allObjects]]; }
+- (void)minusOrderedSet:(NSOrderedSet *)s {
+    if(s==self){[self removeAllObjects];return;}
+    for(id o in [s array])[self removeObject:o];
+}
+- (void)minusSet:(NSSet *)s { for(id o in [s allObjects])[self removeObject:o]; }
+- (void)intersectOrderedSet:(NSOrderedSet *)s {
+    if(s==self)return;
+    for(id o in [self array])if(![s containsObject:o])[self removeObject:o];
+}
+- (void)intersectSet:(NSSet *)s {
+    for(id o in [self array])if(![s containsObject:o])[self removeObject:o];
+}
 - (void)insertObject:(id)o atIndex:(NSUInteger)i { if (![_a containsObject:o]) [_a insertObject:o atIndex:i]; }
 - (void)removeObject:(id)o { [_a removeObject:o]; }
 - (void)removeObjectAtIndex:(NSUInteger)i { [_a removeObjectAtIndex:i]; }
 - (void)removeAllObjects { [_a removeAllObjects]; }
+- (void)exchangeObjectAtIndex:(NSUInteger)i withObjectAtIndex:(NSUInteger)j {
+    [_a exchangeObjectAtIndex:i withObjectAtIndex:j];
+}
+- (void)moveObjectsAtIndexes:(NSIndexSet *)indexes toIndex:(NSUInteger)idx {
+    if (!indexes) mw_raise("NSInvalidArgumentException", "ordered set move: nil index set");
+    NSUInteger total = [_a count], n = [indexes count];
+    if (n>total || idx>total-n || (n && [indexes lastIndex]>=total))
+        mw_raise("NSRangeException", "ordered set move index out of bounds");
+    if (!n) return;
+    if (total>NSUIntegerMax/sizeof(size_t))
+        mw_raise("NSMallocException", "ordered set move too large");
+    size_t *selected=malloc(n*sizeof *selected), *order=malloc(total*sizeof *order);
+    if (!selected || !order) {
+        free(selected);free(order);
+        mw_raise("NSMallocException", "ordered set move allocation failed");
+    }
+    @try {
+        if ([indexes getIndexes:selected maxCount:n inIndexRange:NULL]!=n ||
+            !mw_ordered_move(total,selected,n,idx,order))
+            mw_raise("NSRangeException", "ordered set move invalid indexes");
+        // Collect a retaining array before changing the source. Keep its
+        // existing backing array so active enumeration still observes a mutation.
+        NSMutableArray *result=[NSMutableArray arrayWithCapacity:total];
+        for(NSUInteger i=0;i<total;++i) [result addObject:[_a objectAtIndex:order[i]]];
+        [_a setArray:result];
+    } @finally {
+        free(selected);free(order);
+    }
+}
 @end

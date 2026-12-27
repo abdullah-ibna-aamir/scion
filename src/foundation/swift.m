@@ -4,6 +4,9 @@
  * calendar.m, URLs in url.m. Written from Apple's public documentation. ponytail: decimals are computed as doubles. */
 #include "internal.h"
 #include "charsetbitmap.h"
+#include "indexshift.h"
+#include "base64decode.h"
+#include "textbounds.h"
 int pipe(int[2]);
 __attribute__((visibility("hidden"))) NSString *pct_encode(NSString *s, NSCharacterSet *allowed), *pct_decode(NSString *s);   /* url.m */
 
@@ -384,6 +387,14 @@ NSString *NSDecimalString(const NSDecimal *d, id locale) {
 - (NSDecimal)decimalValue { return dec_from_double([self doubleValue]); }
 @end
 
+#define MW_INDEX_WINDOW_RANGE NSRange
+#include "indexwindow.h"
+#undef MW_INDEX_WINDOW_RANGE
+static void mw_index_query_validate(NSRange r) {
+    if(!mw_index_window_valid(r,NSNotFound))
+        mw_raise("NSRangeException","index set query range out of bounds");
+}
+
 /* ======================================================================= index sets (sorted, coalesced ranges) */
 @implementation NSIndexSet { @public NSRange *_r; NSUInteger _n, _cap; }
 - (instancetype)init { return self; }
@@ -403,44 +414,52 @@ NSString *NSDecimalString(const NSDecimal *d, id locale) {
 - (NSRange)rangeAtIndex:(NSUInteger)i { return _r[i]; }
 - (NSUInteger)_indexOfRangeContainingIndex:(NSUInteger)v { for (NSUInteger i = 0; i < _n; i++) if (NSLocationInRange(v, _r[i])) return i; return NSNotFound; }
 - (BOOL)containsIndex:(NSUInteger)v { return [self _indexOfRangeContainingIndex:v] != NSNotFound; }
-- (BOOL)containsIndexesInRange:(NSRange)r { for (NSUInteger i = 0; i < _n; i++) if (r.location >= _r[i].location && NSMaxRange(r) <= NSMaxRange(_r[i])) return YES; return r.length == 0; }
+- (BOOL)containsIndexesInRange:(NSRange)r {
+    mw_index_query_validate(r);
+    return mw_index_window_count(_r,_n,r)==r.length;
+}
 - (BOOL)containsIndexes:(NSIndexSet *)s { for (NSUInteger i = 0; i < s->_n; i++) if (![self containsIndexesInRange:s->_r[i]]) return NO; return YES; }
-- (BOOL)intersectsIndexesInRange:(NSRange)r { for (NSUInteger i = 0; i < _n; i++) if (_r[i].location < NSMaxRange(r) && r.location < NSMaxRange(_r[i])) return YES; return NO; }
+- (BOOL)intersectsIndexesInRange:(NSRange)r {
+    mw_index_query_validate(r);return mw_index_window_intersects(_r,_n,r);
+}
 - (NSUInteger)countOfIndexesInRange:(NSRange)r {
-    NSUInteger c = 0; for (NSUInteger i = 0; i < _n; i++) { NSUInteger a = _r[i].location > r.location ? _r[i].location : r.location, b = NSMaxRange(_r[i]) < NSMaxRange(r) ? NSMaxRange(_r[i]) : NSMaxRange(r); if (b > a) c += b - a; }
-    return c;
+    mw_index_query_validate(r);return mw_index_window_count(_r,_n,r);
 }
 - (NSUInteger)indexGreaterThanOrEqualToIndex:(NSUInteger)v { for (NSUInteger i = 0; i < _n; i++) { if (NSLocationInRange(v, _r[i])) return v; if (_r[i].location > v) return _r[i].location; } return NSNotFound; }
 - (NSUInteger)indexGreaterThanIndex:(NSUInteger)v { return v == NSNotFound - 1 ? NSNotFound : [self indexGreaterThanOrEqualToIndex:v + 1]; }
 - (NSUInteger)indexLessThanOrEqualToIndex:(NSUInteger)v { for (NSUInteger i = _n; i-- > 0;) { if (NSLocationInRange(v, _r[i])) return v; if (NSMaxRange(_r[i]) <= v) return NSMaxRange(_r[i]) - 1; } return NSNotFound; }
 - (NSUInteger)indexLessThanIndex:(NSUInteger)v { return v == 0 ? NSNotFound : [self indexLessThanOrEqualToIndex:v - 1]; }
 - (NSUInteger)getIndexes:(NSUInteger *)buf maxCount:(NSUInteger)max inIndexRange:(NSRangePointer)rp {
-    NSRange r = rp ? *rp : NSMakeRange(0, NSNotFound); NSUInteger c = 0, v = [self indexGreaterThanOrEqualToIndex:r.location];
-    while (c < max && v != NSNotFound && v < NSMaxRange(r)) { buf[c++] = v; v = [self indexGreaterThanIndex:v]; }
-    if (rp) { NSUInteger end = NSMaxRange(r); rp->location = v == NSNotFound || v >= end ? end : v; rp->length = end - rp->location; }
-    return c;
+    NSRange r=rp?*rp:NSMakeRange(0,NSNotFound);
+    mw_index_query_validate(r);
+    return mw_index_window_get(_r,_n,r,max,buf,rp);
 }
 - (BOOL)isEqualToIndexSet:(NSIndexSet *)s { if (s->_n != _n) return NO; for (NSUInteger i = 0; i < _n; i++) if ((_r[i].location != s->_r[i].location || _r[i].length != s->_r[i].length)) return NO; return YES; }
 - (BOOL)isEqual:(id)o { return [o isKindOfClass:[NSIndexSet class]] && [self isEqualToIndexSet:o]; }
 - (NSUInteger)hash { return [self count] ^ (_n ? _r[0].location : 0); }
 - (void)enumerateIndexesUsingBlock:(void (^)(NSUInteger, BOOL *))b { [self enumerateIndexesInRange:NSMakeRange(0, NSNotFound) options:0 usingBlock:b]; }
 - (void)enumerateIndexesInRange:(NSRange)r options:(NSEnumerationOptions)o usingBlock:(void (^)(NSUInteger, BOOL *))b {
-    BOOL stop = NO;
-    if (o & NSEnumerationReverse) { for (NSUInteger v = [self indexLessThanOrEqualToIndex:NSMaxRange(r) - 1]; !stop && v != NSNotFound && v >= r.location; v = [self indexLessThanIndex:v]) b(v, &stop); }
-    else for (NSUInteger v = [self indexGreaterThanOrEqualToIndex:r.location]; !stop && v != NSNotFound && v < NSMaxRange(r); v = [self indexGreaterThanIndex:v]) b(v, &stop);
+    if(!b){mw_raise("NSInvalidArgumentException","enumerateIndexesInRange: nil block");return;}
+    BOOL reverse=(o&NSEnumerationReverse)!=0;
+    // Enumerate only the clipped selected spans, respecting the same stop
+    // flag for their individual indexes. Empty ranges never underflow.
+    [self enumerateRangesInRange:r options:o usingBlock:^(NSRange span,BOOL *stop){
+        for(NSUInteger k=0;k<span.length&&!*stop;k++)
+            b(span.location+(reverse?span.length-1-k:k),stop);
+    }];
 }
 - (void)enumerateRangesUsingBlock:(void (^)(NSRange, BOOL *))b { BOOL stop = NO; for (NSUInteger i = 0; i < _n && !stop; i++) b(_r[i], &stop); }
 - (NSIndexSet *)indexesInRange:(NSRange)r options:(NSEnumerationOptions)o passingTest:(BOOL (^)(NSUInteger, BOOL *))t {
+    if(!t){mw_raise("NSInvalidArgumentException","indexesInRange: nil predicate");return nil;}
     NSMutableIndexSet *s = [NSMutableIndexSet indexSet];
     [self enumerateIndexesInRange:r options:o usingBlock:^(NSUInteger v, BOOL *stop) { if (t(v, stop)) [s addIndex:v]; }];
     return s;
 }
 - (NSIndexSet *)indexesPassingTest:(BOOL (^)(NSUInteger, BOOL *))t { return [self indexesInRange:NSMakeRange(0, NSNotFound) options:0 passingTest:t]; }
 - (NSUInteger)indexPassingTest:(BOOL (^)(NSUInteger, BOOL *))t {
-    __block NSUInteger found = NSNotFound;
-    [self enumerateIndexesUsingBlock:^(NSUInteger v, BOOL *stop) { if (t(v, stop)) { found = v; *stop = YES; } }];
-    return found;
+    return [self indexInRange:NSMakeRange(0,NSNotFound) options:0 passingTest:t];
 }
+
 /* Serial NSEnumerationReverse uses the existing ordinary traversal.
  * Concurrent is an optional hint; these methods do not spawn work. */
 - (void)enumerateIndexesWithOptions:(NSEnumerationOptions)o usingBlock:(void (NS_NOESCAPE ^)(NSUInteger, BOOL *))b {
@@ -451,20 +470,13 @@ NSString *NSDecimalString(const NSDecimal *d, id locale) {
     [self enumerateRangesInRange:NSMakeRange(0, NSNotFound) options:o usingBlock:b];
 }
 - (void)enumerateRangesInRange:(NSRange)r options:(NSEnumerationOptions)o usingBlock:(void (NS_NOESCAPE ^)(NSRange, BOOL *))b {
-    if (!b) { mw_raise("NSInvalidArgumentException", "enumerateRangesInRange: nil block"); return; }
-    if (!r.length) return;
-    if (r.location > NSNotFound || r.length > NSNotFound-r.location) {
-        mw_raise("NSRangeException", "enumerateRangesInRange: range out of bounds"); return;
-    }
-    NSUInteger end = NSMaxRange(r);
-    BOOL reverse = (o & NSEnumerationReverse) != 0, stop = NO;
-    // Stored spans are ordered and already merged. Intersect each span with
-    // the requested range instead of enumerating individual selected indexes.
-    for (NSUInteger k = 0; k < _n && !stop; ++k) {
-        NSRange span = _r[reverse ? _n-1-k : k];
-        NSUInteger lo = span.location > r.location ? span.location : r.location;
-        NSUInteger hi = NSMaxRange(span) < end ? NSMaxRange(span) : end;
-        if (hi > lo) b(NSMakeRange(lo, hi-lo), &stop);
+    if(!b){mw_raise("NSInvalidArgumentException","enumerateRangesInRange: nil block");return;}
+    mw_index_query_validate(r);
+    if(!r.length)return;
+    BOOL reverse=(o&NSEnumerationReverse)!=0,stop=NO;
+    for(NSUInteger k=0;k<_n&&!stop;++k) {
+        NSRange span=mw_index_window_clip(_r[reverse?_n-1-k:k],r);
+        if(span.length)b(span,&stop);
     }
 }
 - (NSUInteger)indexWithOptions:(NSEnumerationOptions)o passingTest:(BOOL (NS_NOESCAPE ^)(NSUInteger, BOOL *))t {
@@ -517,14 +529,18 @@ static void is_cut(NSIndexSet *s, NSRange r) {
 - (void)removeIndexes:(NSIndexSet *)s { for (NSUInteger i = 0; i < s->_n; i++) is_cut(self, s->_r[i]); }
 - (void)removeAllIndexes { _n = 0; }
 - (void)shiftIndexesStartingAtIndex:(NSUInteger)start by:(NSInteger)delta {
-    NSMutableIndexSet *keep = [NSMutableIndexSet indexSet], *moved = [NSMutableIndexSet indexSet];
-    [self enumerateIndexesUsingBlock:^(NSUInteger v, BOOL *stop) {
-        if (v < start) [keep addIndex:v];
-        else if ((NSInteger)v + delta >= (NSInteger)start || delta > 0) { if ((NSInteger)v + delta >= 0) [moved addIndex:(NSUInteger)((NSInteger)v + delta)]; }
-    }];
-    if (delta < 0) [keep removeIndexesInRange:NSMakeRange((NSUInteger)((NSInteger)start + delta), (NSUInteger)-delta)];
-    [keep addIndexes:moved];
-    free(_r); _n = keep->_n; _r = malloc((_n ? _n : 1) * sizeof *_r); memcpy(_r, keep->_r, _n * sizeof *_r);
+    if (start > NSNotFound) mw_raise("NSRangeException", "index shift start out of bounds");
+    if (!delta || !_n) return;
+    // At most one normalized input span can split across an inserted gap.
+    NSUInteger capacity = _n + 1;
+    NSRange *out = malloc(capacity * sizeof *out);
+    if (!out) mw_raise("NSMallocException", "cannot allocate shifted index ranges");
+    size_t written;
+    if (!mw_index_shift_ranges(_r, _n, out, capacity, NSNotFound, start, delta, &written)) {
+        free(out);
+        mw_raise("NSRangeException", "shifted index out of bounds");
+    }
+    free(_r); _r = out; _n = written; _cap = capacity;
 }
 @end
 
@@ -554,16 +570,19 @@ NAME(nameSuffix, setNameSuffix, 4) NAME(nickname, setNickname, 5)
 @implementation NSLinguisticTagger
 @end
 /* ======================================================================= NSString additions the Swift overlay calls */
-static BOOL is_line_end(unichar c, BOOL para) { return c == '\n' || c == '\r' || c == 0x85 || c == 0x2029 || (!para && c == 0x2028); }
+static unsigned short text_unit_at(const void *ctx, size_t i) {
+    return [(NSString *)ctx characterAtIndex:i];
+}
 static void line_bounds(NSString *s, NSRange r, NSUInteger *start, NSUInteger *end, NSUInteger *cend, BOOL para) {
-    NSUInteger n = [s length], a = r.location, b = NSMaxRange(r);
-    while (a > 0 && !is_line_end([s characterAtIndex:a - 1], para)) a--;
-    if (b > a && b <= n && is_line_end([s characterAtIndex:b - 1], para)) b--; /* the range already ends at a terminator */
-    if (b > 0 && b < n && [s characterAtIndex:b - 1] == '\r' && [s characterAtIndex:b] == '\n') b--;
-    NSUInteger ce = b; while (ce < n && !is_line_end([s characterAtIndex:ce], para)) ce++;
-    NSUInteger e = ce;
-    if (e < n) { e++; if ([s characterAtIndex:e - 1] == '\r' && e < n && [s characterAtIndex:e] == '\n') e++; }
-    if (start) *start = a; if (end) *end = e; if (cend) *cend = ce;
+    size_t a, e, c;
+    if (!mw_text_bounds(s, text_unit_at, [s length], r.location, r.length, para,
+                        start ? &a : NULL, end ? &e : NULL, cend ? &c : NULL)) {
+        mw_raise("NSRangeException", "NSString line or paragraph range out of bounds");
+        return;
+    }
+    if (start) *start = a;
+    if (end) *end = e;
+    if (cend) *cend = c;
 }
 static BOOL is_mark(unichar c) { return (c >= 0x300 && c < 0x370) || (c >= 0x1ab0 && c < 0x1b00) || (c >= 0x20d0 && c < 0x2100) || (c >= 0xfe20 && c < 0xfe30) || c == 0x200d || (c >= 0xfe00 && c < 0xfe10); }
 static unichar strip_accent(unichar c) {
@@ -657,13 +676,40 @@ static id adopt(NSString *me, NSString *s) { if (!s) { [me release]; return nil;
 }
 - (void)enumerateSubstringsInRange:(NSRange)r options:(NSStringEnumerationOptions)o usingBlock:(void (^)(NSString *, NSRange, NSRange, BOOL *))block {
     NSUInteger kind = o & 0xff, end = NSMaxRange(r), i = r.location; BOOL stop = NO, want = !(o & NSStringEnumerationSubstringNotRequired);
+    if (kind == NSStringEnumerationByLines || kind == NSStringEnumerationByParagraphs) {
+        NSUInteger n = [self length];
+        if (r.location > n || r.length > n - r.location) {
+            mw_raise("NSRangeException", "NSString enumeration range out of bounds");
+            return;
+        }
+        BOOL rev = (o & NSStringEnumerationReverse) != 0, para = kind == NSStringEnumerationByParagraphs;
+        NSUInteger low = r.location, high = end;
+        while (low < high) {
+            NSUInteger a = low, e = high, c;
+            line_bounds(self, NSMakeRange(rev ? high - 1 : low, 0), rev ? &a : NULL,
+                        rev ? NULL : &e, &c, para);
+            a = MAX(a, low);
+            e = MIN(e, high);
+            NSRange enclosing = NSMakeRange(a, e - a);
+            NSRange sub = NSMakeRange(a, MAX(a, MIN(c, e)) - a);
+            block(want ? [self substringWithRange:sub] : nil, sub, enclosing, &stop);
+            if (stop) break;
+            if (rev) high = a;
+            else {
+                /* Foundation permits in-place edits to the supplied enclosing
+                 * range. Resume after its new end, not a stale saved offset. */
+                NSUInteger now = [self length];
+                low = now - (n - e);
+                high = now - (n - high);
+                n = now;
+            }
+        }
+        return;
+    }
     NSMutableArray *found = [NSMutableArray array]; /* pairs of ranges, so reverse order is easy */
     while (i < end) {
         NSRange sub, encl;
-        if (kind == NSStringEnumerationByLines || kind == NSStringEnumerationByParagraphs) {
-            NSUInteger a, e, c; line_bounds(self, NSMakeRange(i, 0), &a, &e, &c, kind == NSStringEnumerationByParagraphs);
-            a = MAX(a, r.location); sub = NSMakeRange(a, MIN(c, end) - a); encl = NSMakeRange(a, MIN(e, end) - a); i = MAX(e, i + 1);
-        } else if (kind == NSStringEnumerationByComposedCharacterSequences) {
+        if (kind == NSStringEnumerationByComposedCharacterSequences) {
             sub = encl = [self rangeOfComposedCharacterSequenceAtIndex:i]; i = NSMaxRange(sub);
         } else { /* words and sentences: runs of letters/digits (words) or text up to . ! ? (sentences) */
             NSCharacterSet *w = [NSCharacterSet alphanumericCharacterSet]; NSUInteger a = i;
@@ -691,33 +737,7 @@ static id adopt(NSString *me, NSString *s) { if (!s) { [me release]; return nil;
         block(want ? [self substringWithRange:sub] : nil, sub, encl, &stop);
     }
 }
-- (BOOL)getBytes:(void *)buf maxLength:(NSUInteger)max usedLength:(NSUInteger *)used encoding:(NSStringEncoding)enc options:(NSStringEncodingConversionOptions)opt
-           range:(NSRange)r remainingRange:(NSRangePointer)rest {
-    NSUInteger i = r.location, end = NSMaxRange(r), k = 0; unsigned char *out = buf;
-    while (i < end) {
-        uint32_t c = [self characterAtIndex:i]; NSUInteger w = 1;
-        if (c >= 0xd800 && c < 0xdc00 && i + 1 < end) { unichar lo = [self characterAtIndex:i + 1]; if (lo >= 0xdc00 && lo < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00); w = 2; } }
-        unsigned char b[4]; NSUInteger nb = 0;
-        if (enc == NSUTF8StringEncoding) {
-            if (c < 0x80) b[nb++] = (unsigned char)c;
-            else if (c < 0x800) { b[nb++] = (unsigned char)(0xc0 | c >> 6); b[nb++] = (unsigned char)(0x80 | (c & 63)); }
-            else if (c < 0x10000) { b[nb++] = (unsigned char)(0xe0 | c >> 12); b[nb++] = (unsigned char)(0x80 | (c >> 6 & 63)); b[nb++] = (unsigned char)(0x80 | (c & 63)); }
-            else { b[nb++] = (unsigned char)(0xf0 | c >> 18); b[nb++] = (unsigned char)(0x80 | (c >> 12 & 63)); b[nb++] = (unsigned char)(0x80 | (c >> 6 & 63)); b[nb++] = (unsigned char)(0x80 | (c & 63)); }
-        } else if (enc == NSUTF16StringEncoding || enc == NSUTF16LittleEndianStringEncoding || enc == 0x90000100) {
-            BOOL be = enc == 0x90000100;
-            for (NSUInteger j = 0; j < w; j++) { unichar ch = [self characterAtIndex:i + j]; b[nb++] = (unsigned char)(be ? ch >> 8 : ch); b[nb++] = (unsigned char)(be ? ch : ch >> 8); }
-        } else {
-            uint32_t lim = enc == NSASCIIStringEncoding ? 0x80 : 0x100;
-            if (c < lim) b[nb++] = (unsigned char)c; else if (opt & NSStringEncodingConversionAllowLossy) b[nb++] = '?'; else break;
-        }
-        if (buf && k + nb > max) break;
-        if (buf) memcpy(out + k, b, nb);
-        k += nb; i += w;
-    }
-    if (used) *used = k;
-    if (rest) *rest = NSMakeRange(i, end - i);
-    return i > r.location || r.length == 0;
-}
+/* Bounded public conversion lives in NSString.m. */
 - (id)propertyList { return [NSPropertyListSerialization propertyListWithData:[self dataUsingEncoding:NSUTF8StringEncoding] options:0 format:0 error:0]; }
 - (NSDictionary *)propertyListFromStringsFileFormat { id p = [self propertyList]; return [p isKindOfClass:[NSDictionary class]] ? p : nil; }
 - (NSUInteger)completePathIntoString:(NSString **)out caseSensitive:(BOOL)cs matchesIntoArray:(NSArray **)m filterTypes:(NSArray *)t { return 0; }
@@ -747,28 +767,30 @@ static NSData *b64_encode(NSData *d, NSDataBase64EncodingOptions o) {
     }
     return out;
 }
-static NSData *b64_decode(const unsigned char *p, NSUInteger n, BOOL ignore) {
-    NSMutableData *out = [NSMutableData dataWithCapacity:n * 3 / 4]; uint32_t acc = 0; int bits = 0, pad = 0;
-    for (NSUInteger i = 0; i < n; i++) {
-        unsigned char c = p[i]; int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
-        if (c == '=') { pad++; continue; }
-        if (v < 0 || pad) { if (ignore && v < 0) continue; return nil; }
-        acc = acc << 6 | (uint32_t)v; bits += 6;
-        if (bits >= 8) { bits -= 8; unsigned char b = (unsigned char)(acc >> bits); [out appendBytes:&b length:1]; }
+static NSData *b64_decode(NSData *data, NSString *text, BOOL ignore) {
+    if (!data && !text) return nil;
+    NSUInteger n = text ? [text length] : [data length];
+    const unsigned char *bytes = text ? NULL : [data bytes];
+    NSMutableData *out = [NSMutableData dataWithCapacity:(n / 4) * 3];
+    MWBase64Decoder decoder = {0};
+    for (NSUInteger i=0;i<n;++i) {
+        unsigned c = text ? [text characterAtIndex:i] : bytes[i];
+        unsigned char decoded[3]; size_t count;
+        if (!mw_base64_feed(&decoder,c,ignore,decoded,&count)) return nil;
+        if (count) [out appendBytes:decoded length:count];
     }
-    if (pad > 2 || bits >= 6) return nil;
-    return out;
+    return mw_base64_complete(&decoder) ? out : nil;
 }
 @implementation NSData (MWSwiftOverlay)
 - (NSString *)base64EncodedStringWithOptions:(NSDataBase64EncodingOptions)o { return [[[NSString alloc] initWithData:b64_encode(self, o) encoding:NSASCIIStringEncoding] autorelease]; }
 - (NSData *)base64EncodedDataWithOptions:(NSDataBase64EncodingOptions)o { return b64_encode(self, o); }
 - (instancetype)initWithBase64EncodedString:(NSString *)s options:(NSDataBase64DecodingOptions)o {
-    NSData *a = [s dataUsingEncoding:NSUTF8StringEncoding]; NSData *d = a ? b64_decode([a bytes], [a length], o & NSDataBase64DecodingIgnoreUnknownCharacters) : nil;
+    NSData *d = b64_decode(nil, s, (o & NSDataBase64DecodingIgnoreUnknownCharacters) != 0);
     if (!d) { [self release]; return nil; }
     return [self initWithData:d];
 }
 - (instancetype)initWithBase64EncodedData:(NSData *)a options:(NSDataBase64DecodingOptions)o {
-    NSData *d = b64_decode([a bytes], [a length], o & NSDataBase64DecodingIgnoreUnknownCharacters);
+    NSData *d = b64_decode(a, nil, (o & NSDataBase64DecodingIgnoreUnknownCharacters) != 0);
     if (!d) { [self release]; return nil; }
     return [self initWithData:d];
 }

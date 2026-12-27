@@ -3,6 +3,10 @@
  * double-clicks and arrow keys. ponytail: view-based tables (rows of NSViews from -tableView:viewForTableColumn:row:) are
  * drawn from the views' text only; no column resizing or dragging, no in-place editing. */
 #import "internal.h"
+#include "table_row_geometry.h"
+#include "table_selection_index.h"
+#include "table_column_width.h"
+#include <float.h>
 @interface NSView (MWNibDecode) - (void)_mwDecodeNib:(NSCoder *)c; @end
 
 /* ======================================================================= scrolling */
@@ -53,18 +57,28 @@
 - (NSClipView *)_mwEnclosingClip { for (NSView *v = self.superview; v; v = v.superview) if ([v isKindOfClass:[NSClipView class]]) return (NSClipView *)v; return nil; }
 - (void)scrollPoint:(NSPoint)p {
     NSClipView *c = [self _mwEnclosingClip];
-    if (c) [c scrollToPoint:[self convertPoint:p toView:c.documentView ? c.documentView : c]];
+    // The destination is the clip view's bounds origin, not a point in
+    // the document's local coordinate space (which may be offset/scaled/flipped).
+    if (c.documentView) [c scrollToPoint:[self convertPoint:p toView:c]];
+}
+static CGFloat mw_reveal_origin(CGFloat origin, CGFloat extent, CGFloat targetMin, CGFloat targetMax) {
+    // All origins in this interval maximize visibility of the requested
+    // interval. Choose the closest to the current origin. For an oversized
+    // target, this avoids needless jumping between its two edges.
+    CGFloat endAligned = targetMax - extent;
+    return fmax(fmin(targetMin, endAligned), fmin(origin, fmax(targetMin, endAligned)));
 }
 - (BOOL)scrollRectToVisible:(NSRect)r {
     NSClipView *c = [self _mwEnclosingClip];
     if (!c || !c.documentView) return NO;
-    NSRect t = [self convertRect:r toView:c.documentView], b = c.bounds;
-    NSPoint o = b.origin;
-    if (NSMinX(t) < NSMinX(b)) o.x = NSMinX(t); else if (NSMaxX(t) > NSMaxX(b)) o.x = NSMaxX(t) - b.size.width;
-    if (NSMinY(t) < NSMinY(b)) o.y = NSMinY(t); else if (NSMaxY(t) > NSMaxY(b)) o.y = NSMaxY(t) - b.size.height;
+    NSRect t = [self convertRect:r toView:c], b = c.bounds;
+    NSPoint o = NSMakePoint(mw_reveal_origin(b.origin.x, b.size.width, NSMinX(t), NSMaxX(t)),
+                            mw_reveal_origin(b.origin.y, b.size.height, NSMinY(t), NSMaxY(t)));
     if (NSEqualPoints(o, b.origin)) return NO;
     [c scrollToPoint:o];
-    return YES;
+    // The document or clip-view subclass can constrain/refuse the request.
+    // Report movement only if the actual bounds origin changed.
+    return !NSEqualPoints(c.bounds.origin, b.origin);
 }
 - (NSRect)_mwVisible {   /* the part of the view a clip view shows */
     NSClipView *c = [self _mwEnclosingClip];
@@ -134,7 +148,7 @@
 @implementation NSTableColumn
 - (instancetype)initWithIdentifier:(NSUserInterfaceItemIdentifier)i {
     if ((self = [super init])) {
-        _identifier = [i copy]; _width = 100; _minWidth = 10; _maxWidth = 100000; _editable = YES; _resizingMask = NSTableColumnAutoresizingMask;
+        _identifier = [i copy]; _width = 100; _minWidth = 10; _maxWidth = FLT_MAX; _editable = YES; _resizingMask = NSTableColumnAutoresizingMask | NSTableColumnUserResizingMask;
         _headerCell = [[NSTableHeaderCell alloc] init];
         _dataCell = [[NSTextFieldCell alloc] init];
     }
@@ -143,24 +157,53 @@
 - (instancetype)init { return [self initWithIdentifier:@""]; }
 - (instancetype)initWithCoder:(NSCoder *)c {
     if (!(self = [self initWithIdentifier:[c decodeObjectForKey:@"NSIdentifier"] ?: @""])) return nil;
-    if ([c containsValueForKey:@"NSWidth"]) _width = [c decodeDoubleForKey:@"NSWidth"];
-    if ([c containsValueForKey:@"NSMinWidth"]) _minWidth = [c decodeDoubleForKey:@"NSMinWidth"];
-    if ([c containsValueForKey:@"NSMaxWidth"]) _maxWidth = [c decodeDoubleForKey:@"NSMaxWidth"];
+    MWTableColumnWidths widths={_minWidth,_maxWidth,_width};
+    if ([c containsValueForKey:@"NSMinWidth"]) widths=mw_column_set_min(widths,[c decodeDoubleForKey:@"NSMinWidth"]);
+    if ([c containsValueForKey:@"NSMaxWidth"]) widths=mw_column_set_max(widths,[c decodeDoubleForKey:@"NSMaxWidth"]);
+    if ([c containsValueForKey:@"NSWidth"]) widths=mw_column_set_width(widths,[c decodeDoubleForKey:@"NSWidth"]);
+    _minWidth=widths.min; _maxWidth=widths.max; _width=widths.width;
     NSCell *h = [c decodeObjectForKey:@"NSHeaderCell"]; if (h) { [_headerCell release]; _headerCell = [h retain]; }
     NSCell *d = [c decodeObjectForKey:@"NSDataCell"]; if (d) { [_dataCell release]; _dataCell = [d retain]; }
     if ([c containsValueForKey:@"NSIsEditable"]) _editable = [c decodeBoolForKey:@"NSIsEditable"];
     _hidden = [c decodeBoolForKey:@"NSHidden"];
-    _resizingMask = (NSTableColumnResizingOptions)[c decodeIntegerForKey:@"NSResizingMask"];
+    if ([c containsValueForKey:@"NSResizingMask"]) _resizingMask = (NSTableColumnResizingOptions)[c decodeIntegerForKey:@"NSResizingMask"];
     _tableView = [c decodeObjectForKey:@"NSTableView"];
     return self;
 }
 - (void)dealloc { [_identifier release]; [_headerCell release]; [_dataCell release]; [_headerToolTip release]; [_sortDescriptorPrototype release]; [super dealloc]; }
 - (NSString *)title { return [(NSCell *)_headerCell stringValue]; }
 - (void)setTitle:(NSString *)t { [(NSCell *)_headerCell setStringValue:t ?: @""]; [_tableView.headerView setNeedsDisplay:YES]; }
-- (void)setWidth:(CGFloat)w { _width = fmax(_minWidth, fmin(_maxWidth, w)); [_tableView tile]; }
-- (void)_mwSetWidthRaw:(CGFloat)w { _width = w; }
+- (MWTableColumnWidths)_mwWidthState { return (MWTableColumnWidths){_minWidth,_maxWidth,_width}; }
+- (void)_mwUpdateWidthState:(MWTableColumnWidths)state {
+    CGFloat old=_width;
+    if (state.width==_width && state.min==_minWidth && state.max==_maxWidth) return;
+    _width=state.width; _minWidth=state.min; _maxWidth=state.max;
+    NSTableView *table=[_tableView retain];
+    if (!table) return;
+    /* Tile first so observers of the ordinary resize notification see the
+       new column geometry. Hold objects across delegate/observer calls. */
+    [self retain];
+    [table tile]; table.needsDisplay=YES;
+    if (_tableView==table && _width!=old)
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSTableViewColumnDidResizeNotification object:table
+            userInfo:@{@"NSTableColumn":self,@"NSOldWidth":@(old)}];
+    [table release]; [self release];
+}
+- (void)setWidth:(CGFloat)w { [self _mwUpdateWidthState:mw_column_set_width([self _mwWidthState],w)]; }
+- (void)setMinWidth:(CGFloat)w { [self _mwUpdateWidthState:mw_column_set_min([self _mwWidthState],w)]; }
+- (void)setMaxWidth:(CGFloat)w { [self _mwUpdateWidthState:mw_column_set_max([self _mwWidthState],w)]; }
+- (void)_mwSetWidthRaw:(CGFloat)w { _width=mw_column_width_clamp([self _mwWidthState],w); }
+- (BOOL)isResizable { return (_resizingMask & NSTableColumnUserResizingMask)!=0; }
+- (void)setResizable:(BOOL)resizable {
+    if (resizable) self.resizingMask=_resizingMask | NSTableColumnUserResizingMask;
+    else self.resizingMask=_resizingMask & ~NSTableColumnUserResizingMask;
+}
 - (void)setHidden:(BOOL)h { _hidden = h; [_tableView tile]; }
-- (void)sizeToFit { [self setWidth:fmax(_minWidth, mw_text_size(self.title, nil).width + 12)]; }
+- (void)sizeToFit {
+    if (!_headerCell) return;
+    CGFloat headerWidth=[(NSCell *)_headerCell cellSize].width;
+    [self _mwUpdateWidthState:mw_column_fit_header([self _mwWidthState],headerWidth)];
+}
 - (id)dataCellForRow:(NSInteger)r { return _dataCell; }
 @end
 @implementation NSTableHeaderView
@@ -256,8 +299,38 @@
 }
 @end
 
+static NSInteger mw_nearest_selected_index(NSIndexSet *set, NSInteger at) {
+    if (![set count]) return -1;
+    if (at < 0) return (NSInteger)set.lastIndex;
+    NSUInteger lower = [set indexLessThanOrEqualToIndex:(NSUInteger)at];
+    NSUInteger upper = [set indexGreaterThanOrEqualToIndex:(NSUInteger)at];
+    if (lower == NSNotFound) return (NSInteger)upper;
+    if (upper == NSNotFound) return (NSInteger)lower;
+    return (NSInteger)((NSUInteger)at - lower <= upper - (NSUInteger)at ? lower : upper);
+}
+static NSMutableIndexSet *mw_valid_table_indexes(NSIndexSet *indexes, NSInteger count) {
+    NSMutableIndexSet *set = indexes ? [[indexes mutableCopy] autorelease] : [NSMutableIndexSet indexSet];
+    NSUInteger n = (NSUInteger)MAX(count,0);
+    [set removeIndexesInRange:NSMakeRange(n,NSNotFound-n)];
+    return set;
+}
+static NSInteger mw_last_table_selection(NSIndexSet *before, NSIndexSet *after, BOOL extend, NSInteger old) {
+    if (![after count]) return -1;
+    if (extend) {
+        NSMutableIndexSet *added = [[after mutableCopy] autorelease];
+        [added removeIndexes:before];
+        if ([added count]) return (NSInteger)added.lastIndex;
+        if (old >= 0 && [after containsIndex:(NSUInteger)old]) return old;
+    }
+    return (NSInteger)after.lastIndex;
+}
+@interface NSTableView (MWSelectionChange)
+- (void)_mwSelectionChanged;
+@end
 @implementation NSTableView {
-    NSMutableArray *_cols; NSMutableIndexSet *_sel; NSInteger _rows, _clickedRow, _clickedCol, _anchor; BOOL _rowsValid;
+    NSMutableArray *_cols; NSMutableIndexSet *_sel, *_selectedCols;
+    NSInteger _rows, _clickedRow, _clickedCol, _anchor, _lastSelectedRow, _lastSelectedColumn;
+    BOOL _rowsValid, _columnSelectionMode;
     NSMutableArray *_rowViews;                 /* view-based: one NSTableRowView per row (index = row) */
     NSMutableDictionary *_reuse, *_nibs;       /* identifier -> unused views / registered nib */
     BOOL _viewsDirty, _laying;
@@ -265,7 +338,8 @@
 }
 - (instancetype)initWithFrame:(NSRect)r {
     if ((self = [super initWithFrame:r])) {
-        _cols = [[NSMutableArray alloc] init]; _sel = [[NSMutableIndexSet alloc] init];
+        _cols = [[NSMutableArray alloc] init]; _sel = [[NSMutableIndexSet alloc] init]; _selectedCols = [[NSMutableIndexSet alloc] init];
+        _lastSelectedRow = _lastSelectedColumn = -1;
         _rowHeight = 17; _intercellSpacing = NSMakeSize(3, 2); _allowsEmptySelection = YES; _allowsColumnSelection = NO;
         _clickedRow = _clickedCol = -1; _anchor = -1; _editRow = _editCol = -1;
         _headerView = [[NSTableHeaderView alloc] initWithFrame:NSMakeRect(0, 0, r.size.width, 23)]; _headerView.tableView = self;
@@ -289,14 +363,49 @@
 - (void)dealloc {
     if (_editRow >= 0) for (NSView *v in self.subviews) /* the window keeps the field editor */
         if ([v isKindOfClass:[NSTextView class]] && [(NSTextView *)v delegate] == (id)self) [(NSTextView *)v setDelegate:nil];
-    [_rowViews release]; [_reuse release]; [_nibs release]; [_cols release]; [_sel release]; [_headerView release]; [_cornerView release]; [_backgroundColor release]; [_gridColor release]; [_autosaveName release]; [_sortDescriptors release]; [super dealloc]; }
+    [_rowViews release]; [_reuse release]; [_nibs release]; for (NSTableColumn *c in _cols) if (c.tableView == self) c.tableView = nil; [_cols release]; [_sel release]; [_selectedCols release]; [_headerView release]; [_cornerView release]; [_backgroundColor release]; [_gridColor release]; [_autosaveName release]; [_sortDescriptors release]; [super dealloc]; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (NSArray *)tableColumns { return [[_cols copy] autorelease]; }
 - (NSInteger)numberOfColumns { return (NSInteger)[_cols count]; }
-- (void)addTableColumn:(NSTableColumn *)c { if (!c || [_cols containsObject:c]) return; [_cols addObject:c]; c.tableView = self; [self tile]; }
-- (void)removeTableColumn:(NSTableColumn *)c { [_cols removeObjectIdenticalTo:c]; [self tile]; }
-- (void)moveColumn:(NSInteger)from toColumn:(NSInteger)to { id c = [[_cols[(NSUInteger)from] retain] autorelease]; [_cols removeObjectAtIndex:(NSUInteger)from]; [_cols insertObject:c atIndex:(NSUInteger)to]; [self tile]; }
+- (void)addTableColumn:(NSTableColumn *)c { if (!c || [_cols containsObject:c]) return; [_cols addObject:c]; c.tableView = self; _viewsDirty = YES; [self tile]; }
+- (void)removeTableColumn:(NSTableColumn *)c {
+    NSUInteger removed = [_cols indexOfObjectIdenticalTo:c];
+    if (removed == NSNotFound) return;
+    [self retain];
+    NSIndexSet *before = [[_selectedCols copy] autorelease];
+    NSInteger oldLast = _lastSelectedColumn;
+    [_selectedCols removeIndex:removed];
+    if (oldLast == (NSInteger)removed) oldLast = mw_nearest_selected_index(_selectedCols,oldLast);
+    NSMutableIndexSet *mapped = [NSMutableIndexSet indexSet];
+    [_selectedCols enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
+        ptrdiff_t dest = mw_table_index_after_remove((ptrdiff_t)i,(ptrdiff_t)removed);
+        if (dest >= 0) [mapped addIndex:(NSUInteger)dest];
+    }];
+    [_selectedCols removeAllIndexes]; [_selectedCols addIndexes:mapped];
+    _lastSelectedColumn = mw_table_index_after_remove(oldLast,(ptrdiff_t)removed);
+    if (c.tableView == self) c.tableView = nil;
+    [_cols removeObjectAtIndex:removed];
+    _viewsDirty = YES; [self tile];
+    if (![before isEqualToIndexSet:_selectedCols] || [before containsIndex:removed]) [self _mwSelectionChanged];
+    [self release];
+}
+- (void)moveColumn:(NSInteger)from toColumn:(NSInteger)to {
+    if (from < 0 || to < 0 || from >= self.numberOfColumns || to >= self.numberOfColumns || from == to) return;
+    [self retain];
+    NSIndexSet *before = [[_selectedCols copy] autorelease];
+    NSMutableIndexSet *mapped = [NSMutableIndexSet indexSet];
+    [_selectedCols enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
+        [mapped addIndex:(NSUInteger)mw_table_index_after_move((ptrdiff_t)i,from,to)];
+    }];
+    [_selectedCols removeAllIndexes]; [_selectedCols addIndexes:mapped];
+    _lastSelectedColumn = mw_table_index_after_move(_lastSelectedColumn,from,to);
+    id c = [_cols[(NSUInteger)from] retain];
+    [_cols removeObjectAtIndex:(NSUInteger)from]; [_cols insertObject:c atIndex:(NSUInteger)to]; [c release];
+    _viewsDirty = YES; [self tile];
+    if (![before isEqualToIndexSet:_selectedCols]) [self _mwSelectionChanged];
+    [self release];
+}
 - (NSInteger)columnWithIdentifier:(NSString *)i { for (NSUInteger k = 0; k < [_cols count]; k++) if ([[_cols[k] identifier] isEqualToString:i]) return (NSInteger)k; return -1; }
 - (NSTableColumn *)tableColumnWithIdentifier:(NSString *)i { NSInteger k = [self columnWithIdentifier:i]; return k < 0 ? nil : _cols[(NSUInteger)k]; }
 - (void)setDataSource:(id)d { _dataSource = d; _rowsValid = NO; [self tile]; }
@@ -311,42 +420,71 @@
 - (CGFloat)_mwHeightOfRow:(NSInteger)r { return [_delegate respondsToSelector:@selector(tableView:heightOfRow:)] ? [_delegate tableView:self heightOfRow:r] : _rowHeight; }
 - (BOOL)_mwVariableHeights { return [_delegate respondsToSelector:@selector(tableView:heightOfRow:)]; }
 - (NSRect)rectOfRow:(NSInteger)r {
+    if (r < 0 || r >= self.numberOfRows) return NSZeroRect;
     CGFloat y = 0, sp = _intercellSpacing.height;
     if ([self _mwVariableHeights]) for (NSInteger i = 0; i < r; i++) y += [self _mwHeightOfRow:i] + sp;
     else y = r * (_rowHeight + sp);
     return NSMakeRect(0, y, self.bounds.size.width, [self _mwHeightOfRow:r] + sp);
 }
 - (NSRect)rectOfColumn:(NSInteger)c {
+    if (c < 0 || c >= self.numberOfColumns) return NSZeroRect;
     CGFloat x = 0;
-    for (NSInteger i = 0; i < c && i < (NSInteger)[_cols count]; i++) if (![_cols[(NSUInteger)i] isHidden]) x += [(NSTableColumn *)_cols[(NSUInteger)i] width] + _intercellSpacing.width;
-    CGFloat w = c < (NSInteger)[_cols count] && ![_cols[(NSUInteger)c] isHidden] ? [(NSTableColumn *)_cols[(NSUInteger)c] width] + _intercellSpacing.width : 0;
+    for (NSInteger i = 0; i < c; i++) if (![_cols[(NSUInteger)i] isHidden]) x += [(NSTableColumn *)_cols[(NSUInteger)i] width] + _intercellSpacing.width;
+    CGFloat w = ![_cols[(NSUInteger)c] isHidden] ? [(NSTableColumn *)_cols[(NSUInteger)c] width] + _intercellSpacing.width : 0;
     return NSMakeRect(x, 0, w, self.bounds.size.height);
 }
 - (NSRect)frameOfCellAtColumn:(NSInteger)c row:(NSInteger)r {
+    if (c < 0 || c >= self.numberOfColumns || r < 0 || r >= self.numberOfRows || [_cols[(NSUInteger)c] isHidden]) return NSZeroRect;
     NSRect cr = [self rectOfColumn:c], rr = [self rectOfRow:r];
     return NSMakeRect(cr.origin.x + _intercellSpacing.width / 2, rr.origin.y + _intercellSpacing.height / 2, cr.size.width - _intercellSpacing.width, rr.size.height - _intercellSpacing.height);
 }
 - (NSInteger)rowAtPoint:(NSPoint)p {
-    NSInteger n = [self numberOfRows];
-    if (p.y < 0) return -1;
-    if (![self _mwVariableHeights]) { NSInteger r = (NSInteger)(p.y / (_rowHeight + _intercellSpacing.height)); return r < n ? r : -1; }
+    NSRect b = self.bounds;
+    NSInteger n = self.numberOfRows;
+    if (!(p.x >= NSMinX(b) && p.x < NSMaxX(b) && p.y >= NSMinY(b) && p.y < NSMaxY(b)) || p.y < 0 || n <= 0) return -1;
+    if (![self _mwVariableHeights]) {
+        CGFloat stride = _rowHeight + _intercellSpacing.height;
+        if (!(stride > 0)) return -1;
+        size_t idx = mw_table_first_end_after((size_t)n, stride, p.y);
+        return idx < (size_t)n && (CGFloat)idx * stride <= p.y ? (NSInteger)idx : -1;
+    }
     CGFloat y = 0;
-    for (NSInteger i = 0; i < n; i++) { y += [self _mwHeightOfRow:i] + _intercellSpacing.height; if (p.y < y) return i; }
+    for (NSInteger i = 0; i < n; i++) {
+        CGFloat end = y + ([self _mwHeightOfRow:i] + _intercellSpacing.height);
+        if (p.y >= y && p.y < end) return i;
+        y = end;
+    }
     return -1;
 }
 - (NSInteger)columnAtPoint:(NSPoint)p {
+    NSRect b = self.bounds;
+    if (!(p.x >= NSMinX(b) && p.x < NSMaxX(b) && p.y >= NSMinY(b) && p.y < NSMaxY(b))) return -1;
     for (NSInteger i = 0; i < (NSInteger)[_cols count]; i++) { NSRect r = [self rectOfColumn:i]; if (r.size.width > 0 && p.x >= r.origin.x && p.x < NSMaxX(r)) return i; }
     return -1;
 }
 - (NSRange)rowsInRect:(NSRect)r {
-    NSInteger a = [self rowAtPoint:NSMakePoint(0, fmax(0, r.origin.y))], b = [self rowAtPoint:NSMakePoint(0, NSMaxY(r) - 0.01)];
-    if (a < 0) return NSMakeRange(0, 0);
-    if (b < 0) b = [self numberOfRows] - 1;
-    return NSMakeRange((NSUInteger)a, (NSUInteger)(b - a + 1));
+    /* The rectangle's vertical interval selects rows. Zero area selects
+       none, and exact boundaries must not include the adjacent row. */
+    CGFloat lo = NSMinY(r), hi = NSMaxY(r);
+    NSInteger n = self.numberOfRows;
+    if (n <= 0 || !(r.size.width > 0) || !(r.size.height > 0) || !(hi > lo)) return NSMakeRange(0, 0);
+    if (![self _mwVariableHeights]) {
+        MWTableRowRange range = mw_table_fixed_rows((size_t)n, _rowHeight + _intercellSpacing.height, lo, hi);
+        return NSMakeRange(range.location, range.length);
+    }
+    NSInteger first = -1, last = -1;
+    CGFloat y = 0;
+    for (NSInteger i = 0; i < n && y < hi; ++i) {
+        CGFloat end = y + ([self _mwHeightOfRow:i] + _intercellSpacing.height);
+        if (end > y && end > lo) { if (first < 0) first = i; last = i; }
+        y = end;
+    }
+    return first < 0 ? NSMakeRange(0, 0) : NSMakeRange((NSUInteger)first, (NSUInteger)(last - first + 1));
 }
 - (NSIndexSet *)columnIndexesInRect:(NSRect)r {
     NSMutableIndexSet *s = [NSMutableIndexSet indexSet];
-    for (NSInteger i = 0; i < (NSInteger)[_cols count]; i++) if (NSIntersectsRect([self rectOfColumn:i], r)) [s addIndex:(NSUInteger)i];
+    if (r.size.width > 0 && r.size.height > 0)
+        for (NSInteger i = 0; i < (NSInteger)[_cols count]; i++) if (![_cols[(NSUInteger)i] isHidden] && NSIntersectsRect([self rectOfColumn:i], r)) [s addIndex:(NSUInteger)i];
     return s;
 }
 /* size to the rows and columns (at least the clip view) */
@@ -376,6 +514,8 @@
     _rowsValid = NO; _viewsDirty = YES;
     NSInteger n = [self numberOfRows];
     [_sel removeIndexesInRange:NSMakeRange((NSUInteger)MAX(n, 0), NSNotFound - (NSUInteger)MAX(n, 0))];
+    _lastSelectedRow = mw_nearest_selected_index(_sel,_lastSelectedRow);
+    if (_anchor < 0 || ![_sel containsIndex:(NSUInteger)_anchor]) _anchor = _lastSelectedRow;
     [self tile];
 }
 - (void)reloadDataForRowIndexes:(NSIndexSet *)r columnIndexes:(NSIndexSet *)c { if ([self _mwViewBased]) { _viewsDirty = YES; [self _mwLayoutViews]; } self.needsDisplay = YES; }
@@ -385,31 +525,77 @@
 - (void)insertRowsAtIndexes:(NSIndexSet *)i withAnimation:(NSTableViewAnimationOptions)a { [self reloadData]; }
 - (void)removeRowsAtIndexes:(NSIndexSet *)i withAnimation:(NSTableViewAnimationOptions)a { [self reloadData]; }
 - (void)moveRowAtIndex:(NSInteger)a toIndex:(NSInteger)b { [self reloadData]; }
-/* selection */
+/* Programmatic selection is not restricted by the user-interaction
+ * allowsMultipleSelection/allowsColumnSelection/empty-selection settings. */
 - (NSIndexSet *)selectedRowIndexes { return [[_sel copy] autorelease]; }
-- (NSInteger)selectedRow { return [_sel count] ? (NSInteger)[_sel lastIndex] : -1; }
+- (NSInteger)selectedRow { return mw_nearest_selected_index(_sel,_lastSelectedRow); }
 - (NSInteger)numberOfSelectedRows { return (NSInteger)[_sel count]; }
 - (BOOL)isRowSelected:(NSInteger)r { return r >= 0 && [_sel containsIndex:(NSUInteger)r]; }
-- (NSIndexSet *)selectedColumnIndexes { return [NSIndexSet indexSet]; }
-- (NSInteger)selectedColumn { return -1; }
-- (void)selectRowIndexes:(NSIndexSet *)i byExtendingSelection:(BOOL)ext {
-    NSMutableIndexSet *n = ext ? [[_sel mutableCopy] autorelease] : [NSMutableIndexSet indexSet];
-    [n addIndexes:i];
-    NSInteger rows = [self numberOfRows];
-    [n removeIndexesInRange:NSMakeRange((NSUInteger)MAX(rows, 0), NSNotFound - (NSUInteger)MAX(rows, 0))];
-    if ([n isEqualToIndexSet:_sel]) return;
-    [_sel removeAllIndexes]; [_sel addIndexes:n];
-    if ([n count]) _anchor = (NSInteger)[n lastIndex];
-    self.needsDisplay = YES;
+- (NSIndexSet *)selectedColumnIndexes { return [[_selectedCols copy] autorelease]; }
+- (NSInteger)selectedColumn { return mw_nearest_selected_index(_selectedCols,_lastSelectedColumn); }
+- (NSInteger)numberOfSelectedColumns { return (NSInteger)[_selectedCols count]; }
+- (BOOL)isColumnSelected:(NSInteger)c { return c >= 0 && [_selectedCols containsIndex:(NSUInteger)c]; }
+- (void)_mwSelectionChanged {
+    self.needsDisplay = YES; _headerView.needsDisplay = YES;
     [self _mwUpdateSelectedRowViews];
     [[NSNotificationCenter defaultCenter] postNotificationName:NSTableViewSelectionDidChangeNotification object:self];
 }
-- (void)selectRow:(NSInteger)r byExtendingSelection:(BOOL)e { [self selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)r] byExtendingSelection:e]; }
-- (void)deselectRow:(NSInteger)r { if (![self isRowSelected:r]) return; NSMutableIndexSet *n = [[_sel mutableCopy] autorelease]; [n removeIndex:(NSUInteger)r]; [self selectRowIndexes:n byExtendingSelection:NO]; }
-- (void)deselectAll:(id)s { if ([_sel count]) [self selectRowIndexes:[NSIndexSet indexSet] byExtendingSelection:NO]; }
-- (void)selectAll:(id)s { if (_allowsMultipleSelection) [self selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, (NSUInteger)[self numberOfRows])] byExtendingSelection:NO]; }
-- (void)selectColumnIndexes:(NSIndexSet *)i byExtendingSelection:(BOOL)e {}
-- (void)deselectColumn:(NSInteger)c {}
+- (void)selectRowIndexes:(NSIndexSet *)i byExtendingSelection:(BOOL)ext {
+    NSMutableIndexSet *n = mw_valid_table_indexes(i,self.numberOfRows);
+    if (ext && !n.count) return;
+    if (ext) [n addIndexes:_sel];
+    if ([n isEqualToIndexSet:_sel] && !_selectedCols.count) return;
+    _lastSelectedRow = mw_last_table_selection(_sel,n,ext,_lastSelectedRow);
+    _anchor = _lastSelectedRow;
+    [_sel removeAllIndexes]; [_sel addIndexes:n];
+    [_selectedCols removeAllIndexes]; _lastSelectedColumn = -1;
+    if (n.count) _columnSelectionMode = NO;
+    [self _mwSelectionChanged];
+}
+- (void)selectRow:(NSInteger)r byExtendingSelection:(BOOL)e {
+    if (r >= 0 && r < self.numberOfRows) [self selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)r] byExtendingSelection:e];
+}
+- (void)deselectRow:(NSInteger)r {
+    if (![self isRowSelected:r]) return;
+    [_sel removeIndex:(NSUInteger)r];
+    _lastSelectedRow = mw_nearest_selected_index(_sel,_lastSelectedRow);
+    if (_anchor == r) _anchor = _lastSelectedRow;
+    [self _mwSelectionChanged];
+}
+- (void)selectColumnIndexes:(NSIndexSet *)i byExtendingSelection:(BOOL)ext {
+    NSMutableIndexSet *n = mw_valid_table_indexes(i,self.numberOfColumns);
+    if (ext && !n.count) return;
+    if (ext) [n addIndexes:_selectedCols];
+    if ([n isEqualToIndexSet:_selectedCols] && !_sel.count) return;
+    _lastSelectedColumn = mw_last_table_selection(_selectedCols,n,ext,_lastSelectedColumn);
+    [_selectedCols removeAllIndexes]; [_selectedCols addIndexes:n];
+    [_sel removeAllIndexes]; _lastSelectedRow = _anchor = -1;
+    if (n.count) _columnSelectionMode = YES;
+    [self _mwSelectionChanged];
+}
+- (void)selectColumn:(NSInteger)c byExtendingSelection:(BOOL)e {
+    if (c >= 0 && c < self.numberOfColumns) [self selectColumnIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)c] byExtendingSelection:e];
+}
+- (void)deselectColumn:(NSInteger)c {
+    if (![self isColumnSelected:c]) return;
+    [_selectedCols removeIndex:(NSUInteger)c];
+    _lastSelectedColumn = mw_nearest_selected_index(_selectedCols,_lastSelectedColumn);
+    [self _mwSelectionChanged];
+}
+- (void)deselectAll:(id)s {
+    if (!_allowsEmptySelection || (!_sel.count && !_selectedCols.count)) return;
+    if ([_delegate respondsToSelector:@selector(selectionShouldChangeInTableView:)] && ![_delegate selectionShouldChangeInTableView:self]) return;
+    if (_columnSelectionMode) [self selectColumnIndexes:[NSIndexSet indexSet] byExtendingSelection:NO];
+    else [self selectRowIndexes:[NSIndexSet indexSet] byExtendingSelection:NO];
+}
+- (void)selectAll:(id)s {
+    if (!_allowsMultipleSelection) return;
+    if ([_delegate respondsToSelector:@selector(selectionShouldChangeInTableView:)] && ![_delegate selectionShouldChangeInTableView:self]) return;
+    NSInteger count = _columnSelectionMode ? self.numberOfColumns : self.numberOfRows;
+    NSIndexSet *all = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,(NSUInteger)MAX(count,0))];
+    if (_columnSelectionMode) [self selectColumnIndexes:all byExtendingSelection:NO];
+    else [self selectRowIndexes:all byExtendingSelection:NO];
+}
 - (BOOL)_mwShouldSelect:(NSInteger)r { return ![_delegate respondsToSelector:@selector(tableView:shouldSelectRow:)] || [_delegate tableView:self shouldSelectRow:r]; }
 - (NSInteger)clickedRow { return _clickedRow; }
 - (NSInteger)clickedColumn { return _clickedCol; }

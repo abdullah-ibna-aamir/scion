@@ -1,0 +1,7 @@
+# Progress indicator sizing and determinate geometry
+
+Bar style has no intrinsic width; width must survive `sizeToFit`, which applies the recommended bar height. Spinner style adopts both dimensions from its intrinsic size, and changes to control size/style invalidate the intrinsic size. The documented stopped-visibility default is true. In the existing bar renderer, keep the determinate fill proportional to the configured progress interval, including narrow views, prevent filling beyond the track, and avoid overflow in large finite intervals.
+
+Sources: Apple's [sizeToFit](https://developer.apple.com/documentation/appkit/nsprogressindicator/sizetofit()), [doubleValue](https://developer.apple.com/documentation/appkit/nsprogressindicator/doublevalue), [displayedWhenStopped](https://developer.apple.com/documentation/appkit/nsprogressindicator/isdisplayedwhenstopped), and [AppKit older release notes, NSProgressIndicator](https://developer.apple.com/library/archive/releasenotes/AppKit/RN-AppKitOlderNotes/index.html).
+
+Host scalar regression (same geometry used by drawing): `cc -x c -std=c11 -Wall -Wextra -Werror -O2 tests/windows-arm64/progress-indicator-sizing.m -lm -o progress-host && ./progress-host`. Marker `PROGRESS GEOMETRY HOST OK`. Apple ARM64 MRC guest uses the public detached view and same scalar checks, expects exit 0 with `PROGRESS INDICATOR SIZING OK`. No window rendering, animation, actual target app, native device, system theme or pixel parity tested. Determinate spinning appearance not changed.

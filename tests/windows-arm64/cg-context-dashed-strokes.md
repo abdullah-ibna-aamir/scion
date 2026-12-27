@@ -1,0 +1,5 @@
+# Ordinary software dashed strokes
+Apple reference: [CGContextSetLineDash](https://developer.apple.com/documentation/coregraphics/cgcontext/setlinedash%28phase%3Alengths%3A%29), [Quartz Paths](https://developer.apple.com/library/archive/documentation/GraphicsImaging/Conceptual/drawingwithquartz2d/dq_paths/dq_paths.html).
+The guest draws into a caller-owned blank synthetic RGBA bitmap. Checks painted/gap samples, phase shift, copied pattern, saved/restored graphics state, solid reset, nonuniform CTM user-unit lengths, connected vertices, subpath restart, odd pattern repetition and closed seam miter.
+Existing flattened-curve approximation and scalar stroke-width model remain. Exact native curve flattening, zero-length cap edge cases and singular CTMs are not asserted. Extreme microscopic patterns exceeding the software fragment budget of 100,000 produce no stroke rather than an unbounded subdivision. No real-window or native application test.
+Expected: exit 0 and `PASS cg-context-dashed-strokes: phase, copy/save/restore, user-space scale, joins and repeated runs`.

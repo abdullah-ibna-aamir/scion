@@ -1,0 +1,4 @@
+# Image rendering-intent metadata
+Apple reference: [CGImageGetRenderingIntent](https://developer.apple.com/documentation/coregraphics/cgimage/renderingintent?language=objc), [CGColorRenderingIntent](https://developer.apple.com/documentation/coregraphics/cgcolorrenderingintent), [CGImageCreateCopyWithColorSpace](https://developer.apple.com/documentation/coregraphics/cgimage/copy%28colorspace%3A%29?language=objc).
+The guest constructs five explicit intent variants using local raw samples, checks public enum values and metadata through independently retained full copies, crop and color-space replacement, and default intent of image masks. Metadata only, no ICC/gamut-remapping implementation.
+Expected: exit 0 and `PASS cg-image-rendering-intent: explicit intents, cropped/copied/relabelled images, mask default`.

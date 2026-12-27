@@ -102,10 +102,15 @@ void CFRelease(CFTypeRef cf);
 CFTypeID CFGetTypeID(CFTypeRef cf);
 CFTypeID CFStringGetTypeID(void);
 CFIndex CFStringGetLength(CFStringRef s);
+UniChar CFStringGetCharacterAtIndex(CFStringRef s, CFIndex index);
+void CFStringGetCharacters(CFStringRef s, CFRange range, UniChar *buffer);
+void CFStringGetLineBounds(CFStringRef s, CFRange range, CFIndex *_Nullable begin, CFIndex *_Nullable end, CFIndex *_Nullable contentsEnd);
+void CFStringGetParagraphBounds(CFStringRef s, CFRange range, CFIndex *_Nullable begin, CFIndex *_Nullable end, CFIndex *_Nullable contentsEnd);
 extern const CFAllocatorRef kCFAllocatorSystemDefault, kCFAllocatorMalloc, kCFAllocatorNull;
 CF_IMPLICIT_BRIDGING_ENABLED
 CFStringRef CFStringCreateWithBytes(CFAllocatorRef alloc, const UInt8 *bytes, CFIndex numBytes, CFStringEncoding encoding, Boolean isExternalRepresentation);
 CFStringRef CFStringCreateWithCString(CFAllocatorRef alloc, const char *cStr, CFStringEncoding encoding);
+CFStringRef CFStringCreateWithSubstring(CFAllocatorRef _Nullable alloc, CFStringRef s, CFRange range);
 CF_IMPLICIT_BRIDGING_DISABLED
 const char *CFStringGetCStringPtr(CFStringRef s, CFStringEncoding encoding);
 CFHashCode CFHash(CFTypeRef cf);
@@ -130,7 +135,18 @@ CFArrayRef CFArrayCreateCopy(CFAllocatorRef _Nullable allocator, CFArrayRef theA
 CFDictionaryRef CFDictionaryCreateCopy(CFAllocatorRef _Nullable allocator, CFDictionaryRef theDict);
 CFIndex CFArrayGetCount(CFArrayRef theArray);
 const void *CFArrayGetValueAtIndex(CFArrayRef theArray, CFIndex idx);
+Boolean CFArrayContainsValue(CFArrayRef theArray, CFRange range, const void *value);
+CFIndex CFArrayGetFirstIndexOfValue(CFArrayRef theArray, CFRange range, const void *value);
+CFIndex CFArrayGetLastIndexOfValue(CFArrayRef theArray, CFRange range, const void *value);
+CFIndex CFArrayGetCountOfValue(CFArrayRef theArray, CFRange range, const void *value);
 CFIndex CFDictionaryGetCount(CFDictionaryRef theDict);
+/* Binary range searching on toll-free bridged NSData values. */
+typedef CF_OPTIONS(CFOptionFlags, CFDataSearchFlags) {
+    kCFDataSearchBackwards = 1UL << 0,
+    kCFDataSearchAnchored = 1UL << 1,
+};
+CFRange CFDataFind(CFDataRef data, CFDataRef dataToFind, CFRange searchRange, CFDataSearchFlags options);
+
 CFStringRef CFCopyDescription(CFTypeRef cf);
 typedef uint32_t UTF32Char;
 CFMutableCharacterSetRef CFCharacterSetCreateMutable(CFAllocatorRef _Nullable alloc);
@@ -162,6 +178,25 @@ CFErrorDomain CFErrorGetDomain(CFErrorRef err);
 CFIndex CFErrorGetCode(CFErrorRef err);
 CFDictionaryRef CFErrorCopyUserInfo(CFErrorRef err);
 CFStringRef CFErrorCopyDescription(CFErrorRef err);
+/* Property-list objects are the toll-free bridged Foundation values. */
+typedef CFTypeRef CFPropertyListRef;
+typedef CFIndex CFPropertyListFormat;
+typedef CFOptionFlags CFPropertyListMutabilityOptions;
+enum {
+    kCFPropertyListOpenStepFormat = 1,
+    kCFPropertyListXMLFormat_v1_0 = 100,
+    kCFPropertyListBinaryFormat_v1_0 = 200,
+};
+enum {
+    kCFPropertyListImmutable = 0,
+    kCFPropertyListMutableContainers = 1,
+    kCFPropertyListMutableContainersAndLeaves = 2,
+};
+Boolean CFPropertyListIsValid(CFPropertyListRef propertyList, CFPropertyListFormat format);
+CFPropertyListRef _Nullable CFPropertyListCreateWithData(CFAllocatorRef _Nullable allocator, CFDataRef data, CFOptionFlags options, CFPropertyListFormat *_Nullable format, CFErrorRef _Nullable *_Nullable error);
+CFDataRef _Nullable CFPropertyListCreateData(CFAllocatorRef _Nullable allocator, CFPropertyListRef propertyList, CFPropertyListFormat format, CFOptionFlags options, CFErrorRef _Nullable *_Nullable error);
+CFDataRef _Nullable CFPropertyListCreateXMLData(CFAllocatorRef _Nullable allocator, CFPropertyListRef propertyList);
+CFPropertyListRef _Nullable CFPropertyListCreateDeepCopy(CFAllocatorRef _Nullable allocator, CFPropertyListRef propertyList, CFOptionFlags mutabilityOption);
 CF_IMPLICIT_BRIDGING_DISABLED
 /* a CFURLRef is an NSURL */
 CFURLRef CFURLCreateFromFileSystemRepresentation(CFAllocatorRef a, const unsigned char *buffer, CFIndex length, Boolean isDirectory);

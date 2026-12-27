@@ -1,5 +1,10 @@
 /* NSString.m — scion Foundation: strings (UTF-16 storage), constant strings, character sets. MRC. */
 #import "internal.h"
+#include "replacewindow.h"
+#include "utf8text.h"
+#include "widetext.h"
+#include "scalartext.h"
+#include "boundedtext.h"
 
 /* ---------------- UTF-8 <-> UTF-16 ---------------- */
 unichar *mw_utf8_to_utf16(const char *s, size_t n, NSUInteger *outn) {
@@ -39,6 +44,66 @@ unichar *mw_chars(NSString *s, NSUInteger *n) {
 NSString *mw_str_take(unichar *u, NSUInteger n) { return [[[__NSStringImpl alloc] _initTakingUTF16:u length:n] autorelease]; }
 NSString *mw_str_utf8(const char *s) { return [NSString stringWithUTF8String:s]; }
 static int fold(int c) { return c < 128 ? tolower(c) : c; }
+/* NSData representations need every UTF-16 code unit, even U+0000.
+ * Do not derive their lengths from the null-terminated UTF8String view. */
+static NSData *mw_utf8_text_data(NSString *text, BOOL lossy) {
+    NSUInteger n; unichar *units=mw_chars(text,&n);
+    size_t count;
+    if(!mw_text_utf8_encode(units,n,lossy,NULL,NSIntegerMax,&count)) {
+        free(units);return nil;
+    }
+    unsigned char *bytes=malloc(count?count:1);
+    if(!bytes){free(units);mw_raise("NSMallocException","UTF8 text conversion allocation failed");}
+    size_t written;
+    BOOL ok=mw_text_utf8_encode(units,n,lossy,bytes,count,&written);
+    free(units);
+    if(!ok){free(bytes);return nil;}
+    return [NSData dataWithBytesNoCopy:bytes length:written freeWhenDone:YES];
+}
+
+/* Unicode encoding variants describe serialized bytes, not native unichar arrays. */
+static unsigned mw_wide_encoding(NSStringEncoding encoding,enum MWTextEndian *order) {
+    switch(encoding) {
+        case NSUTF16StringEncoding:*order=MWTextAuto;return 2;
+        case NSUTF16BigEndianStringEncoding:*order=MWTextBig;return 2;
+        case NSUTF16LittleEndianStringEncoding:*order=MWTextLittle;return 2;
+        case NSUTF32StringEncoding:*order=MWTextAuto;return 4;
+        case NSUTF32BigEndianStringEncoding:*order=MWTextBig;return 4;
+        case NSUTF32LittleEndianStringEncoding:*order=MWTextLittle;return 4;
+        default:return 0;
+    }
+}
+static NSData *mw_wide_text_data(NSString *text,unsigned width,enum MWTextEndian order,BOOL lossy) {
+    NSUInteger n;unichar *units=mw_chars(text,&n);size_t count;
+    if(!mw_wide_encode(units,n,width,order,true,lossy,NULL,NSIntegerMax,&count)) {
+        free(units);return nil;
+    }
+    unsigned char *bytes=malloc(count?count:1);
+    if(!bytes){free(units);mw_raise("NSMallocException","Unicode text conversion allocation failed");}
+    size_t written;
+    BOOL ok=mw_wide_encode(units,n,width,order,true,lossy,bytes,count,&written);
+    free(units);
+    if(!ok){free(bytes);return nil;}
+    return [NSData dataWithBytesNoCopy:bytes length:written freeWhenDone:YES];
+}
+
+static uint16_t mw_string_scalar_unit(void *context,size_t index) {
+    return [(NSString *)context characterAtIndex:index];
+}
+static bool mw_string_scalar_member(void *context,uint32_t c) {
+    NSCharacterSet *set=(NSCharacterSet *)context;
+    return c<=0xffff?[set characterIsMember:(unichar)c]!=NO:[set longCharacterIsMember:c]!=NO;
+}
+static MWScalarView mw_string_scalar_view(NSString *text,NSCharacterSet *set) {
+    if(!set)mw_raise("NSInvalidArgumentException","character set must not be nil");
+    return (MWScalarView){text,mw_string_scalar_unit,set,mw_string_scalar_member};
+}
+typedef struct {NSString *source;NSMutableArray *parts;} MWStringSplit;
+static void mw_string_emit_component(void *context,size_t lo,size_t n) {
+    MWStringSplit *out=context;
+    [out->parts addObject:[out->source substringWithRange:NSMakeRange(lo,n)]];
+}
+
 
 /* ================================================================ NSString (abstract: primitives only) */
 @implementation NSString
@@ -58,18 +123,31 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
 + (instancetype)stringWithContentsOfFile:(NSString *)p usedEncoding:(NSStringEncoding *)e error:(NSError **)err { if (e) *e = NSUTF8StringEncoding; return [self stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:err]; }
 - (instancetype)_initTakingUTF16:(unichar *)u length:(NSUInteger)n { [self doesNotRecognizeSelector:_cmd]; return nil; }
 - (instancetype)init { return [self _initTakingUTF16:malloc(2) length:0]; }
-- (instancetype)initWithUTF8String:(const char *)s { NSUInteger n; unichar *u = mw_utf8_to_utf16(s, strlen(s), &n); return [self _initTakingUTF16:u length:n]; }
+- (instancetype)initWithUTF8String:(const char *)s {
+    if (!s) { [self release]; return nil; }
+    size_t length=strlen(s);
+    if(!mw_text_utf8_valid((const unsigned char *)s,length)) { [self release]; return nil; }
+    NSUInteger n; unichar *u = mw_utf8_to_utf16(s, length, &n);
+    return [self _initTakingUTF16:u length:n];
+}
 - (instancetype)initWithString:(NSString *)s { NSUInteger n; unichar *u = mw_chars(s, &n); return [self _initTakingUTF16:u length:n]; }
 - (instancetype)initWithCharacters:(const unichar *)c length:(NSUInteger)n { unichar *u = malloc((n + 1) * 2); memcpy(u, c, n * 2); return [self _initTakingUTF16:u length:n]; }
 - (instancetype)initWithCharactersNoCopy:(unichar *)c length:(NSUInteger)n freeWhenDone:(BOOL)f { id r = [self initWithCharacters:c length:n]; if (f) free(c); return r; }
 - (instancetype)initWithBytes:(const void *)b length:(NSUInteger)n encoding:(NSStringEncoding)e {
     const unsigned char *p = b; NSUInteger k = 0; unichar *u;
-    if (e == NSUTF16StringEncoding || e == NSUTF16LittleEndianStringEncoding || e == 0x90000100 /* UTF16BE */) {
-        int be = e == 0x90000100;
-        if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) { p += 2; n -= 2; be = 0; }
-        else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) { p += 2; n -= 2; be = 1; }
-        u = malloc(n + 2); k = n / 2;
-        for (NSUInteger i = 0; i < k; i++) u[i] = be ? (unichar)(p[2 * i] << 8 | p[2 * i + 1]) : (unichar)(p[2 * i] | p[2 * i + 1] << 8);
+    if(e==NSUTF8StringEncoding && ((n&&!p)||!mw_text_utf8_valid(p,n))) {
+        [self release];return nil;
+    }
+    enum MWTextEndian order;unsigned width=mw_wide_encoding(e,&order);
+    if(width) {
+        if(!mw_wide_decode(p,n,width,order,NULL,NSIntegerMax/sizeof(unichar),&k)) {
+            [self release];return nil;
+        }
+        u=malloc((k?k:1)*sizeof *u);
+        if(!u){[self release];mw_raise("NSMallocException","Unicode text conversion allocation failed");}
+        if(!mw_wide_decode(p,n,width,order,u,k,&k)) {
+            free(u);[self release];return nil;
+        }
     } else if (e == NSISOLatin1StringEncoding || e == 12 /* WindowsCP1252 */ || e == 30 /* MacRoman approx */) {
         u = malloc((n + 1) * 2); for (k = 0; k < n; k++) u[k] = p[k];
     } else {
@@ -106,15 +184,58 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
     if (l + 1 > n) return NO;
     memcpy(buf, s, l + 1); return YES;
 }
-- (NSUInteger)lengthOfBytesUsingEncoding:(NSStringEncoding)e { return e == NSUTF16StringEncoding ? [self length] * 2 : strlen([self UTF8String]); }
-- (NSUInteger)maximumLengthOfBytesUsingEncoding:(NSStringEncoding)e { return [self length] * 3; }
-- (NSData *)dataUsingEncoding:(NSStringEncoding)e {
-    if (e == NSUTF16StringEncoding || e == NSUTF16LittleEndianStringEncoding) {
-        NSUInteger n; unichar *u = mw_chars(self, &n);
-        NSMutableData *d = [NSMutableData data];
-        if (e == NSUTF16StringEncoding) { unichar bom = 0xFEFF; [d appendBytes:&bom length:2]; }
-        [d appendBytes:u length:n * 2]; free(u); return d;
+- (NSUInteger)lengthOfBytesUsingEncoding:(NSStringEncoding)e {
+    if(e==NSUTF8StringEncoding) {
+        NSUInteger n;unichar *units=mw_chars(self,&n);size_t count;
+        BOOL ok=mw_text_utf8_encode(units,n,NO,NULL,NSIntegerMax,&count);
+        free(units);return ok?count:0;
     }
+    if(e==NSASCIIStringEncoding || e==NSISOLatin1StringEncoding) {
+        NSUInteger n=[self length],limit=e==NSASCIIStringEncoding?127:255;
+        if(n>NSIntegerMax)return 0;
+        for(NSUInteger i=0;i<n;++i)if([self characterAtIndex:i]>limit)return 0;
+        return n;
+    }
+    enum MWTextEndian order;unsigned width=mw_wide_encoding(e,&order);
+    if(width) {
+        NSUInteger n;unichar *units=mw_chars(self,&n);size_t count;
+        BOOL ok=mw_wide_encode(units,n,width,order,false,false,NULL,NSIntegerMax,&count);
+        free(units);return ok?count:0;
+    }
+    return strlen([self UTF8String]);
+}
+- (NSUInteger)maximumLengthOfBytesUsingEncoding:(NSStringEncoding)e {
+    enum MWTextEndian order;unsigned width=mw_wide_encoding(e,&order);
+    NSUInteger n=[self length];
+    if(width)return n<=(NSUInteger)NSIntegerMax/width?n*width:0;
+    return n*3;
+}
+- (BOOL)getBytes:(void *)out maxLength:(NSUInteger)capacity usedLength:(NSUInteger *)used
+          encoding:(NSStringEncoding)e options:(NSStringEncodingConversionOptions)options
+             range:(NSRange)range remainingRange:(NSRangePointer)remaining {
+    NSUInteger n=[self length];
+    if(range.location>n || range.length>n-range.location)
+        mw_raise("NSRangeException","getBytes: invalid character range");
+    enum MWTextEndian order=MWTextAuto;
+    unsigned width=mw_wide_encoding(e,&order);
+    enum MWBoundedEncoding enc;
+    if(width)enc=width==2?MWUtf16:MWUtf32;
+    else if(e==NSUTF8StringEncoding)enc=MWUtf8;
+    else if(e==NSISOLatin1StringEncoding)enc=MWLatin1;
+    else if(e==NSASCIIStringEncoding)enc=MWAscii;
+    else { if(used)*used=0;if(remaining)*remaining=range;return NO; }
+    MWEncodedPrefix prefix=mw_encode_prefix(self,mw_string_scalar_unit,range.location,range.length,
+        enc,order,(options&NSStringEncodingConversionExternalRepresentation)!=0,
+        (options&NSStringEncodingConversionAllowLossy)!=0,out,capacity);
+    if(used)*used=prefix.bytes;
+    if(remaining)*remaining=NSMakeRange(range.location+prefix.units,range.length-prefix.units);
+    return prefix.units!=0;
+}
+
+- (NSData *)dataUsingEncoding:(NSStringEncoding)e {
+    if (e==NSUTF8StringEncoding) return mw_utf8_text_data(self,NO);
+    enum MWTextEndian order;unsigned width=mw_wide_encoding(e,&order);
+    if(width)return mw_wide_text_data(self,width,order,NO);
     if (e == NSISOLatin1StringEncoding || e == NSASCIIStringEncoding) {
         NSUInteger n; unichar *u = mw_chars(self, &n); char *b = malloc(n + 1);
         for (NSUInteger i = 0; i < n; i++) { if (u[i] > (e == NSASCIIStringEncoding ? 127 : 255)) { free(u); free(b); return nil; } b[i] = (char)u[i]; }
@@ -123,7 +244,12 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
     const char *s = [self UTF8String];
     return [NSData dataWithBytes:s length:strlen(s)];
 }
-- (NSData *)dataUsingEncoding:(NSStringEncoding)e allowLossyConversion:(BOOL)l { return [self dataUsingEncoding:e]; }
+- (NSData *)dataUsingEncoding:(NSStringEncoding)e allowLossyConversion:(BOOL)l {
+    if(e==NSUTF8StringEncoding && l)return mw_utf8_text_data(self,YES);
+    enum MWTextEndian order;unsigned width=mw_wide_encoding(e,&order);
+    if(width&&l)return mw_wide_text_data(self,width,order,YES);
+    return [self dataUsingEncoding:e];
+}
 
 /* identity */
 /* hash and equality read the characters in chunks on the stack: no copy of the whole string on the heap */
@@ -191,6 +317,9 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
 
 /* searching */
 - (NSRange)rangeOfString:(NSString *)s options:(NSStringCompareOptions)o range:(NSRange)r {
+    NSUInteger length = [self length];
+    if (r.location > length || r.length > length-r.location)
+        mw_raise("NSRangeException", "rangeOfString: range out of bounds");
     if (o & NSRegularExpressionSearch) { extern NSRange mw_regex_range(NSString *, NSString *, NSUInteger, NSRange); return mw_regex_range(self, s, o, r); }
     NSUInteger n1, n2; unichar *a = mw_chars(self, &n1), *b = mw_chars(s, &n2);
     NSRange res = {NSNotFound, 0};
@@ -209,17 +338,13 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
 - (NSRange)rangeOfString:(NSString *)s options:(NSStringCompareOptions)o { return [self rangeOfString:s options:o range:NSMakeRange(0, [self length])]; }
 - (NSRange)rangeOfString:(NSString *)s { return [self rangeOfString:s options:0]; }
 - (NSRange)rangeOfCharacterFromSet:(NSCharacterSet *)set options:(NSStringCompareOptions)o range:(NSRange)r {
-    NSUInteger n = [self length];
-    if (r.location > n || r.length > n - r.location) mw_raise("NSRangeException", "rangeOfCharacterFromSet: range out of bounds");
-    BOOL backwards = (o & NSBackwardsSearch) != 0;
-    // Anchored searches inspect only the chosen boundary of this range.
-    // Keep this existing method's UTF-16/BMP character-set behavior.
-    NSUInteger limit = (o & NSAnchoredSearch) && r.length ? 1 : r.length;
-    for (NSUInteger k = 0; k < limit; k++) {
-        NSUInteger i = backwards ? r.location + r.length - 1 - k : r.location + k;
-        if ([set characterIsMember:[self characterAtIndex:i]]) return NSMakeRange(i, 1);
-    }
-    return NSMakeRange(NSNotFound, 0);
+    MWScalarView view=mw_string_scalar_view(self,set);
+    NSUInteger n=[self length];
+    if(r.location>n||r.length>n-r.location)
+        mw_raise("NSRangeException","rangeOfCharacterFromSet: range out of bounds");
+    MWScalarSpan result=mw_scalar_find(view,r.location,r.location+r.length,
+                                        (o&NSBackwardsSearch)!=0,(o&NSAnchoredSearch)!=0);
+    return result.location==SIZE_MAX?NSMakeRange(NSNotFound,0):NSMakeRange(result.location,result.length);
 }
 - (NSRange)rangeOfCharacterFromSet:(NSCharacterSet *)set { return [self rangeOfCharacterFromSet:set options:0 range:NSMakeRange(0, [self length])]; }
 - (NSRange)rangeOfCharacterFromSet:(NSCharacterSet *)set options:(NSStringCompareOptions)o { return [self rangeOfCharacterFromSet:set options:o range:NSMakeRange(0, [self length])]; }
@@ -249,11 +374,9 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
 - (NSString *)stringByReplacingOccurrencesOfString:(NSString *)a withString:(NSString *)b { return [self stringByReplacingOccurrencesOfString:a withString:b options:0 range:NSMakeRange(0, [self length])]; }
 - (NSString *)stringByReplacingCharactersInRange:(NSRange)r withString:(NSString *)s { NSMutableString *m = [[self mutableCopy] autorelease]; [m replaceCharactersInRange:r withString:s]; return [NSString stringWithString:m]; }
 - (NSString *)stringByTrimmingCharactersInSet:(NSCharacterSet *)set {
-    NSUInteger n; unichar *u = mw_chars(self, &n), b = 0, e = 0; (void)b; (void)e;
-    NSUInteger s = 0, t = n;
-    while (s < t && [set characterIsMember:u[s]]) s++;
-    while (t > s && [set characterIsMember:u[t - 1]]) t--;
-    free(u); return [self substringWithRange:NSMakeRange(s, t - s)];
+    MWScalarView view=mw_string_scalar_view(self,set);
+    MWScalarSpan remaining=mw_scalar_trim(view,0,[self length]);
+    return [self substringWithRange:NSMakeRange(remaining.location,remaining.length)];
 }
 - (NSString *)stringByPaddingToLength:(NSUInteger)len withString:(NSString *)pad startingAtIndex:(NSUInteger)i {
     NSMutableString *m = [NSMutableString string]; NSUInteger n = [self length];
@@ -273,9 +396,10 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
     return a;
 }
 - (NSArray *)componentsSeparatedByCharactersInSet:(NSCharacterSet *)set {
-    NSMutableArray *a = [NSMutableArray array]; NSUInteger n; unichar *u = mw_chars(self, &n), st = 0; NSUInteger s = 0; (void)st;
-    for (NSUInteger i = 0; i <= n; i++) if (i == n || [set characterIsMember:u[i]]) { [a addObject:mw_str_take(memcpy(malloc((i - s + 1) * 2), u + s, (i - s) * 2), i - s)]; s = i + 1; }
-    free(u); return a;
+    MWScalarView view=mw_string_scalar_view(self,set);
+    MWStringSplit result={self,[NSMutableArray array]};
+    mw_scalar_split(view,0,[self length],&result,mw_string_emit_component);
+    return [NSArray arrayWithArray:result.parts];
 }
 - (NSString *)_mapCase:(int)mode {
     NSUInteger n; unichar *u = mw_chars(self, &n); BOOL word = YES;
@@ -302,10 +426,10 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
     return *s == 'Y' || *s == 'y' || *s == 'T' || *s == 't' || (*s >= '1' && *s <= '9');
 }
 - (void)enumerateLinesUsingBlock:(void (^)(NSString *, BOOL *))b {
-    NSArray *lines = [[self stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"] componentsSeparatedByString:@"\n"];
-    BOOL stop = NO; NSUInteger n = [lines count];
-    if (n && ![[lines lastObject] length]) n--;
-    for (NSUInteger i = 0; i < n && !stop; i++) b([lines objectAtIndex:i], &stop);
+    [self enumerateSubstringsInRange:NSMakeRange(0, [self length]) options:NSStringEnumerationByLines
+                          usingBlock:^(NSString *line, NSRange sub, NSRange enclosing, BOOL *stop) {
+        b(line, stop);
+    }];
 }
 - (NSUInteger)_firstNonWS { return 0; }
 
@@ -336,6 +460,17 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
     if (![self length]) return c;
     if (![c length]) return self;
     return [([self hasSuffix:@"/"] ? self : [self stringByAppendingString:@"/"]) stringByAppendingString:([c hasPrefix:@"/"] ? [c substringFromIndex:1] : c)];
+}
+- (NSArray *)stringsByAppendingPaths:(NSArray *)paths {
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:[paths count]];
+    for (NSString *path in paths) {
+        if (![path isKindOfClass:[NSString class]]) {
+            mw_raise("NSInvalidArgumentException", "stringsByAppendingPaths: requires pathname strings");
+            return nil;
+        }
+        [result addObject:[NSString stringWithString:[self stringByAppendingPathComponent:path]]];
+    }
+    return [NSArray arrayWithArray:result];
 }
 - (NSString *)pathExtension {
     NSString *l = [self lastPathComponent]; NSRange r = [l rangeOfString:@"." options:NSBackwardsSearch];
@@ -397,14 +532,28 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
 - (void)deleteCharactersInRange:(NSRange)r { [self replaceCharactersInRange:r withString:@""]; }
 - (void)setString:(NSString *)s { [self replaceCharactersInRange:NSMakeRange(0, _n) withString:s]; }
 - (NSUInteger)replaceOccurrencesOfString:(NSString *)a withString:(NSString *)b options:(NSStringCompareOptions)o range:(NSRange)r {
+    if (!a || !b) mw_raise("NSInvalidArgumentException", "replaceOccurrences: nil string");
+    NSUInteger length = [self length];
+    if (r.location > length || r.length > length-r.location)
+        mw_raise("NSRangeException", "replaceOccurrences: range out of bounds");
     if (o & NSRegularExpressionSearch) { extern NSUInteger mw_regex_replace(NSMutableString *, NSString *, NSString *, NSUInteger, NSRange); return mw_regex_replace(self, a, b, o, r); }
-    NSUInteger count = 0, pos = r.location, end = NSMaxRange(r), la = [a length], lb = [b length];
-    if (!la) return 0;
-    while (pos + la <= end) {
-        NSRange f = [self rangeOfString:a options:o & ~NSBackwardsSearch range:NSMakeRange(pos, end - pos)];
-        if (f.location == NSNotFound) break;
-        [self replaceCharactersInRange:f withString:b];
-        pos = f.location + lb; end = end - la + lb; count++;
+    if (![a length]) return 0;
+    // Snapshot both operands; a mutable argument can alias the receiver.
+    NSString *target = [[a copy] autorelease], *replacement = [[b copy] autorelease];
+    const NSUInteger inserted = [replacement length];
+    const BOOL backwards = (o & NSBackwardsSearch) != 0;
+    MWReplaceWindow window = {r.location, NSMaxRange(r)};
+    NSUInteger count = 0;
+    while (window.low < window.high) {
+        NSRange match = [self rangeOfString:target options:o
+                         range:NSMakeRange(window.low, window.high-window.low)];
+        if (match.location == NSNotFound) break;
+        MWReplaceWindow next;
+        if (!mw_replace_advance(window, match.location, match.length, inserted, backwards, &next))
+            mw_raise("NSRangeException", "replaceOccurrences: invalid search match");
+        [self replaceCharactersInRange:match withString:replacement];
+        window = next;
+        ++count;
     }
     return count;
 }

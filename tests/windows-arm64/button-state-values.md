@@ -1,0 +1,5 @@
+# Ordinary button state values
+
+Apple documents binary and mixed-state normalization, conversion of ordinary numeric/object values to integer state, and the three-state cycle. Test programmatic assignment only, including numeric representations, mixed transitions, nil/non-numeric objects, title independence and preserving the specialized pop-up's existing representation. The model does not emulate pressure/accelerator behavior, button-cell value bridging, radio interaction, or input events.
+
+Sources: [state](https://developer.apple.com/documentation/appkit/nsbutton/state), [allowsMixedState](https://developer.apple.com/documentation/appkit/nsbutton/allowsmixedstate), [setNextState](https://developer.apple.com/documentation/appkit/nsbutton/setnextstate()), [NSButtonCell value representations](https://developer.apple.com/documentation/appkit/nsbuttoncell). The exact scalar helper executes as host C; detached AppKit guest compiles/links to ARM64 and should exit 0 with BUTTON STATE VALUES OK. No guest execution claimed.

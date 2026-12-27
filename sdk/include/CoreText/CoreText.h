@@ -46,11 +46,15 @@ extern const CFStringRef kCTFontNameAttribute, kCTFontDisplayNameAttribute, kCTF
     kCTFontTraitsAttribute, kCTFontSizeAttribute, kCTFontMatrixAttribute, kCTFontURLAttribute, kCTFontFeatureSettingsAttribute,
     kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSlantTrait,
     kCTFontCopyrightNameKey, kCTFontFamilyNameKey, kCTFontSubFamilyNameKey, kCTFontStyleNameKey, kCTFontUniqueNameKey,
-    kCTFontFullNameKey, kCTFontVersionNameKey, kCTFontPostScriptNameKey;
+    kCTFontFullNameKey, kCTFontVersionNameKey, kCTFontPostScriptNameKey,
+    kCTFontTrademarkNameKey, kCTFontManufacturerNameKey, kCTFontDesignerNameKey,
+    kCTFontDescriptionNameKey, kCTFontVendorURLNameKey, kCTFontDesignerURLNameKey,
+    kCTFontLicenseNameKey, kCTFontLicenseURLNameKey;
 extern const CFStringRef kCTFontEnabledAttribute, kCTFontCollectionRemoveDuplicatesOption;
 CTFontRef CTFontCreateWithName(CFStringRef _Nullable name, CGFloat size, const CGAffineTransform *_Nullable matrix);
 CTFontRef CTFontCreateWithNameAndOptions(CFStringRef name, CGFloat size, const CGAffineTransform *_Nullable matrix, CFOptionFlags options);
 CTFontRef CTFontCreateWithFontDescriptor(CTFontDescriptorRef d, CGFloat size, const CGAffineTransform *_Nullable matrix);
+CTFontRef CTFontCreateWithGraphicsFont(CGFontRef f, CGFloat size, const CGAffineTransform *_Nullable matrix, CTFontDescriptorRef _Nullable attributes);
 CTFontRef _Nullable CTFontCreateUIFontForLanguage(CTFontUIFontType type, CGFloat size, CFStringRef _Nullable language);
 CTFontRef CTFontCreateCopyWithAttributes(CTFontRef f, CGFloat size, const CGAffineTransform *_Nullable matrix, CTFontDescriptorRef _Nullable attributes);
 CTFontRef _Nullable CTFontCreateCopyWithSymbolicTraits(CTFontRef f, CGFloat size, const CGAffineTransform *_Nullable matrix, CTFontSymbolicTraits value, CTFontSymbolicTraits mask);
@@ -67,6 +71,8 @@ CFStringRef CTFontCopyFamilyName(CTFontRef f);
 CFStringRef CTFontCopyFullName(CTFontRef f);
 CFStringRef CTFontCopyDisplayName(CTFontRef f);
 CFStringRef _Nullable CTFontCopyName(CTFontRef f, CFStringRef nameKey);
+CFStringRef _Nullable CTFontCopyLocalizedName(CTFontRef f, CFStringRef key, CFStringRef _Nullable *_Nullable language);
+CFDataRef _Nullable CTFontCopyTable(CTFontRef f, uint32_t tag, uint32_t options);
 CFCharacterSetRef CTFontCopyCharacterSet(CTFontRef f);
 CGFloat CTFontGetAscent(CTFontRef f); CGFloat CTFontGetDescent(CTFontRef f); CGFloat CTFontGetLeading(CTFontRef f);
 unsigned CTFontGetUnitsPerEm(CTFontRef f); CFIndex CTFontGetGlyphCount(CTFontRef f);
@@ -76,6 +82,7 @@ CGFloat CTFontGetSlantAngle(CTFontRef f); CGFloat CTFontGetCapHeight(CTFontRef f
 CGGlyph CTFontGetGlyphWithName(CTFontRef f, CFStringRef glyphName);
 bool CTFontGetGlyphsForCharacters(CTFontRef f, const UniChar characters[], CGGlyph glyphs[], CFIndex count);
 CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef f, CTFontOrientation o, const CGGlyph glyphs[], CGRect *_Nullable rects, CFIndex count);
+CGRect CTFontGetOpticalBoundsForGlyphs(CTFontRef f, const CGGlyph glyphs[], CGRect *_Nullable rects, CFIndex count, CFOptionFlags options);
 double CTFontGetAdvancesForGlyphs(CTFontRef f, CTFontOrientation o, const CGGlyph glyphs[], CGSize *_Nullable advances, CFIndex count);
 CGPathRef _Nullable CTFontCreatePathForGlyph(CTFontRef f, CGGlyph glyph, const CGAffineTransform *_Nullable matrix);
 void CTFontDrawGlyphs(CTFontRef f, const CGGlyph glyphs[], const CGPoint positions[], size_t count, CGContextRef c);
@@ -112,6 +119,10 @@ CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void);
 /* ---------------------------------------------------------------- paragraph styles (an NSParagraphStyle) */
 typedef CF_ENUM(uint8_t, CTTextAlignment) { kCTTextAlignmentLeft = 0, kCTTextAlignmentRight = 1, kCTTextAlignmentCenter = 2,
     kCTTextAlignmentJustified = 3, kCTTextAlignmentNatural = 4 };
+CTTextTabRef CTTextTabCreate(CTTextAlignment alignment, double location, CFDictionaryRef _Nullable options);
+CTTextAlignment CTTextTabGetAlignment(CTTextTabRef tab);
+double CTTextTabGetLocation(CTTextTabRef tab);
+CFDictionaryRef _Nullable CTTextTabGetOptions(CTTextTabRef tab);
 typedef CF_ENUM(uint8_t, CTLineBreakMode) { kCTLineBreakByWordWrapping = 0, kCTLineBreakByCharWrapping = 1, kCTLineBreakByClipping = 2,
     kCTLineBreakByTruncatingHead = 3, kCTLineBreakByTruncatingTail = 4, kCTLineBreakByTruncatingMiddle = 5 };
 typedef CF_ENUM(int8_t, CTWritingDirection) { kCTWritingDirectionNatural = -1, kCTWritingDirectionLeftToRight = 0, kCTWritingDirectionRightToLeft = 1 };

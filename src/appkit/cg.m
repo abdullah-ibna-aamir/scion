@@ -1,6 +1,8 @@
 /* cg.m — CoreGraphics (geometry, CGColor, displays, cursor), CoreVideo (CVDisplayLink) and MetalKit (MTKView), all in
  * AppKit.dylib (dyld maps those frameworks onto it). */
 #import "internal.h"
+#include "cgcolorvalues.h"
+#include "cggeometrymodel.h"
 #import <MetalKit/MetalKit.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -27,6 +29,9 @@ CGFloat CGRectGetMidY(CGRect r) { r = CGRectStandardize(r); return r.origin.y + 
 CGFloat CGRectGetWidth(CGRect r) { return fabs(r.size.width); }
 CGFloat CGRectGetHeight(CGRect r) { return fabs(r.size.height); }
 bool CGRectIsNull(CGRect r) { return isinf(r.origin.x) || isinf(r.origin.y); }
+bool CGRectIsInfinite(CGRect r) {
+    return mw_cg_rect_is_unbounded(r.origin.x,r.origin.y,r.size.width,r.size.height);
+}
 bool CGRectIsEmpty(CGRect r) { return CGRectIsNull(r) || r.size.width == 0 || r.size.height == 0; }
 bool CGRectEqualToRect(CGRect a, CGRect b) {
     if (CGRectIsNull(a) || CGRectIsNull(b)) return CGRectIsNull(a) && CGRectIsNull(b);
@@ -42,21 +47,29 @@ CGRect CGRectStandardize(CGRect r) {
     return r;
 }
 bool CGRectContainsPoint(CGRect r, CGPoint p) {
+    if (CGRectIsInfinite(r)) return isfinite(p.x) && isfinite(p.y);
     r = CGRectStandardize(r);
     return !CGRectIsNull(r) && p.x >= r.origin.x && p.y >= r.origin.y && p.x < r.origin.x + r.size.width && p.y < r.origin.y + r.size.height;
 }
 CGRect CGRectIntersection(CGRect a, CGRect b) {
     if (CGRectIsNull(a) || CGRectIsNull(b)) return CGRectNull;
+    /* The infinite sentinel denotes an unbounded region, not its raw
+     * finite numerical extent. Preserve the finite operand exactly. */
+    if (CGRectIsInfinite(a)) return CGRectStandardize(b);
+    if (CGRectIsInfinite(b)) return CGRectStandardize(a);
     a = CGRectStandardize(a); b = CGRectStandardize(b);
     CGFloat x0 = fmax(a.origin.x, b.origin.x), y0 = fmax(a.origin.y, b.origin.y);
     CGFloat x1 = fmin(a.origin.x + a.size.width, b.origin.x + b.size.width), y1 = fmin(a.origin.y + a.size.height, b.origin.y + b.size.height);
     return x1 < x0 || y1 < y0 ? CGRectNull : CGRectMake(x0, y0, x1 - x0, y1 - y0);
 }
-bool CGRectIntersectsRect(CGRect a, CGRect b) { CGRect i = CGRectIntersection(a, b); return !CGRectIsNull(i) && i.size.width > 0 && i.size.height > 0; }
+/* Quartz defines intersection by the non-null result, even when the
+ * rectangles meet along an edge or at a point. */
+bool CGRectIntersectsRect(CGRect a, CGRect b) { return !CGRectIsNull(CGRectIntersection(a,b)); }
 bool CGRectContainsRect(CGRect a, CGRect b) { return CGRectEqualToRect(CGRectUnion(a, b), CGRectStandardize(a)); }
 CGRect CGRectUnion(CGRect a, CGRect b) {
     if (CGRectIsNull(a)) return CGRectStandardize(b);
     if (CGRectIsNull(b)) return CGRectStandardize(a);
+    if (CGRectIsInfinite(a) || CGRectIsInfinite(b)) return CGRectInfinite;
     a = CGRectStandardize(a); b = CGRectStandardize(b);
     CGFloat x0 = fmin(a.origin.x, b.origin.x), y0 = fmin(a.origin.y, b.origin.y);
     return CGRectMake(x0, y0, fmax(a.origin.x + a.size.width, b.origin.x + b.size.width) - x0, fmax(a.origin.y + a.size.height, b.origin.y + b.size.height) - y0);
@@ -92,9 +105,25 @@ static CGColorRef color(size_t n, CGFloat a, CGFloat b, CGFloat c, CGFloat d) {
     x->_n = n; x->_c[0] = a; x->_c[1] = b; x->_c[2] = c; x->_c[3] = d;
     return (CGColorRef)x;
 }
-CGColorRef CGColorCreateGenericRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) { return color(4, r, g, b, a); }
-CGColorRef CGColorCreateSRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) { return color(4, r, g, b, a); }
-CGColorRef CGColorCreateGenericGray(CGFloat w, CGFloat a) { return color(2, w, a, 0, 0); }
+/* A convenient factory names its space explicitly: Generic RGB is not
+ * the same represented space as sRGB, even when its numerical components
+ * are the same. CGColorCreate retains the supplied space. */
+static CGColorRef color_named(CFStringRef name, const CGFloat *components) {
+    CGColorSpaceRef s = CGColorSpaceCreateWithName(name);
+    if (!s) return NULL;
+    CGColorRef c = CGColorCreate(s, components);
+    CGColorSpaceRelease(s);
+    return c;
+}
+CGColorRef CGColorCreateGenericRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+    const CGFloat v[] = {r,g,b,a}; return color_named(kCGColorSpaceGenericRGB,v);
+}
+CGColorRef CGColorCreateSRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+    const CGFloat v[] = {r,g,b,a}; return color_named(kCGColorSpaceSRGB,v);
+}
+CGColorRef CGColorCreateGenericGray(CGFloat w, CGFloat a) {
+    const CGFloat v[] = {w,a}; return color_named(kCGColorSpaceGenericGray,v);
+}
 CGColorRef CGColorCreate(CGColorSpaceRef s, const CGFloat *c) {
     if (!c || !s) return NULL;
     size_t n = CGColorSpaceGetNumberOfComponents(s);
@@ -122,21 +151,48 @@ const CFStringRef kCGColorSpaceExtendedSRGB = (CFStringRef)@"kCGColorSpaceExtend
     kCGColorSpaceITUR_2100_PQ = (CFStringRef)@"kCGColorSpaceITUR_2100_PQ";
 CGColorRef CGColorGetConstantColor(CFStringRef name) {
     static CGColorRef black, white, clear;
-    if (!black) { black = color(2, 0, 1, 0, 0); white = color(2, 1, 1, 0, 0); clear = color(2, 0, 0, 0, 0); }
+    if (!black) {
+        black = CGColorCreateGenericGray(0, 1);
+        white = CGColorCreateGenericGray(1, 1);
+        clear = CGColorCreateGenericGray(0, 0);
+    }
     NSString *n = (NSString *)name;
     return [n isEqualToString:@"kCGColorWhite"] ? white : [n isEqualToString:@"kCGColorClear"] ? clear : black;
 }
 CGColorRef CGColorRetain(CGColorRef c) { if (c) [(id)c retain]; return c; }
 void CGColorRelease(CGColorRef c) { if (c) [(id)c release]; }
+/* The current software color objects represent a named color space or an
+ * unnamed device model. Compare space identity by that representation,
+ * rather than allocation identity or a color-conversion approximation. */
+static BOOL represented_spaces_equal(CGColorSpaceRef a, CGColorSpaceRef b) {
+    if (a == b) return a != NULL;
+    if (!a || !b) return NO;
+    _MWCGColorSpace *x = (_MWCGColorSpace *)a, *y = (_MWCGColorSpace *)b;
+    if (x->_n != y->_n) return NO;
+    if (x->_name == y->_name) return YES; /* includes the same unnamed device model */
+    return x->_name && y->_name && [x->_name isEqualToString:y->_name];
+}
+bool CGColorEqualToColor(CGColorRef a, CGColorRef b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    const _MWCGColor *x = (_MWCGColor *)a, *y = (_MWCGColor *)b;
+    if (x->_n != y->_n) return false;
+    for (size_t i = 0; i < x->_n; ++i)
+        if (x->_c[i] != y->_c[i]) return false; /* numerical comparison, including alpha */
+    return represented_spaces_equal(CGColorGetColorSpace(a), CGColorGetColorSpace(b));
+}
 size_t CGColorGetNumberOfComponents(CGColorRef c) { return c ? ((_MWCGColor *)c)->_n : 0; }
 const CGFloat *CGColorGetComponents(CGColorRef c) { return c ? ((_MWCGColor *)c)->_c : NULL; }
 CGFloat CGColorGetAlpha(CGColorRef c) { if (!c) return 0; _MWCGColor *x = (_MWCGColor *)c; return x->_c[x->_n - 1]; }
+/* Represented color objects are immutable; returning another owned
+ * reference is a valid copy and preserves all space/component information. */
+CGColorRef CGColorCreateCopy(CGColorRef c) { return CGColorRetain(c); }
 CGColorRef CGColorCreateCopyWithAlpha(CGColorRef c, CGFloat a) {
     if (!c) return NULL;
     _MWCGColor *x = (_MWCGColor *)c;
     CGFloat values[4];
     memcpy(values,x->_c,sizeof values);
-    values[x->_n-1] = a;
+    values[x->_n-1] = mw_cg_copy_alpha(a);
     return CGColorCreate(CGColorGetColorSpace(c),values);
 }
 static CGColorSpaceRef space(size_t n) { _MWCGColorSpace *s = [[_MWCGColorSpace alloc] init]; s->_n = n; return (CGColorSpaceRef)s; }
@@ -157,6 +213,13 @@ CFStringRef CGColorSpaceCopyName(CGColorSpaceRef s) {
 // Named spaces describe the renderer's working colors, without an embedded profile.
 CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef s) { return NULL; }
 size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef s) { return s ? ((_MWCGColorSpace *)s)->_n : 0; }
+CGColorSpaceModel CGColorSpaceGetModel(CGColorSpaceRef s) {
+    /* The renderer currently represents only monochrome and RGB spaces.
+     * This reports their component model, not an ICC/profile capability. */
+    size_t n = CGColorSpaceGetNumberOfComponents(s);
+    return n == 1 ? kCGColorSpaceModelMonochrome :
+           n == 3 ? kCGColorSpaceModelRGB : kCGColorSpaceModelUnknown;
+}
 CGColorSpaceRef CGColorSpaceRetain(CGColorSpaceRef s) { if (s) [(id)s retain]; return s; }
 void CGColorSpaceRelease(CGColorSpaceRef s) { if (s) [(id)s release]; }
 

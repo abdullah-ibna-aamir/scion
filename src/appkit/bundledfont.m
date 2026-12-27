@@ -162,3 +162,72 @@ void mw_bfont_draw_text(NSFont *f,CGContextRef c,NSString *s,CGColorRef col,CGPo
     size_t k=0;for(NSUInteger i=0;i<n;i++){g[k]=mw_bfont_glyph(f,codepoint_at(s,&i));pos[k]=p;p.x+=mw_bfont_advance(f,g[k]);k++;}
     CGContextSaveGState(c);CGContextSetTextMatrix(c,CGAffineTransformIdentity);if(col)CGContextSetFillColorWithColor(c,col);mw_bfont_draw(f,c,g,pos,k);CGContextRestoreGState(c);free(g);free(pos);
 }
+
+#include "fonts/design_metrics.h"
+/* CGFont metrics are in design space. Bundled face identity is resolved
+ * from the same logical NSFont as the existing glyph lookup. */
+static const struct Face *design_face(CGFontRef f) {
+    return f && mw_bfont_enabled()?select_face((NSFont *)f):NULL;
+}
+static CGFloat design_scale(CGFontRef f) {
+    CGFloat s=f?CTFontGetSize((CTFontRef)f):0;
+    return s>0?CGFontGetUnitsPerEm(f)/s:0;
+}
+static int vertical(CGFontRef f,int which) {
+    if (!f) return 0;
+    const struct Face *face=design_face(f);
+    if (face) { int a,d,l;stbtt_GetFontVMetrics(&face->info,&a,&d,&l);return which==0?a:which==1?d:l; }
+    CTFontRef c=(CTFontRef)f;
+    return (int)round((which==0?CTFontGetAscent(c):which==1?-CTFontGetDescent(c):CTFontGetLeading(c))*design_scale(f));
+}
+int CGFontGetAscent(CGFontRef f){return vertical(f,0);}
+int CGFontGetDescent(CGFontRef f){return vertical(f,1);}
+int CGFontGetLeading(CGFontRef f){return vertical(f,2);}
+static int font_height(CGFontRef f,int cap){
+    if (!f) return 0;
+    const struct Face *face=design_face(f);
+    if(face){
+        size_t n=0;const unsigned char *p=table(face,0x4f532f32,&n);
+        int a=0,b=0,c=0,d=0;stbtt_GetCodepointBox(&face->info,cap?'H':'x',&a,&b,&c,&d);
+        return mw_font_os2_height(p,n,cap,d);
+    }
+    return (int)round((cap?CTFontGetCapHeight((CTFontRef)f):CTFontGetXHeight((CTFontRef)f))*design_scale(f));
+}
+int CGFontGetCapHeight(CGFontRef f){return font_height(f,1);}
+int CGFontGetXHeight(CGFontRef f){return font_height(f,0);}
+static CGRect design_rect(CGRect r,CGFloat s) {
+    return CGRectMake(r.origin.x*s,r.origin.y*s,r.size.width*s,r.size.height*s);
+}
+CGRect CGFontGetFontBBox(CGFontRef f){
+    if (!f) return CGRectZero;
+    const struct Face *face=design_face(f);
+    if(face){int a,b,c,d;stbtt_GetFontBoundingBox(&face->info,&a,&b,&c,&d);return CGRectMake(a,b,c-a,d-b);}
+    return design_rect(CTFontGetBoundingBox((CTFontRef)f),design_scale(f));
+}
+static bool glyph_range(CGFontRef f,const CGGlyph *gs,size_t n,const void *out) {
+    if (!f || (n && (!gs || !out))) return false;
+    size_t limit=CGFontGetNumberOfGlyphs(f);
+    for(size_t i=0;i<n;i++) if(gs[i]>=limit)return false;
+    return true;
+}
+bool CGFontGetGlyphAdvances(CGFontRef f,const CGGlyph *gs,size_t n,int *out){
+    if(!glyph_range(f,gs,n,out))return false;
+    const struct Face *face=design_face(f); CGFloat s=face?0:design_scale(f);
+    for(size_t i=0;i<n;i++) {
+        if(face){stbtt_GetGlyphHMetrics(&face->info,gs[i],out+i,NULL);}
+        else {CGSize a={0}; CTFontGetAdvancesForGlyphs((CTFontRef)f,0,gs+i,&a,1);out[i]=(int)round(a.width*s);}
+    }return true;
+}
+bool CGFontGetGlyphBBoxes(CGFontRef f,const CGGlyph *gs,size_t n,CGRect *out){
+    if(!glyph_range(f,gs,n,out))return false;
+    const struct Face *face=design_face(f);CGFloat s=face?0:design_scale(f);
+    for(size_t i=0;i<n;i++) {
+        if(face){int a,b,c,d;out[i]=stbtt_GetGlyphBox(&face->info,gs[i],&a,&b,&c,&d)?CGRectMake(a,b,c-a,d-b):CGRectZero;}
+        else {CGRect r=CGRectZero;CTFontGetBoundingRectsForGlyphs((CTFontRef)f,0,gs+i,&r,1);out[i]=design_rect(r,s);}
+    }return true;
+}
+BOOL mw_bfont_underline(NSFont *f,BOOL thickness,CGFloat *out) {
+    const struct Face *face=select_face(f);if(!face)return NO;
+    size_t n=0;const uint8_t *p=table(face,0x706f7374,&n);
+    return mw_font_post_line(p,n,face->upem,f.pointSize,thickness,out);
+}

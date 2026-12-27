@@ -2,6 +2,7 @@
  * Windows, views, events, menus, screens, cursors and the common controls. Controls keep their state but are not drawn
  * yet: windows show what Metal (CAMetalLayer / MTKView) draws. Values of every enum and constant are Apple's. */
 #pragma once
+#include <float.h>
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -213,6 +214,8 @@ typedef NS_ENUM(NSUInteger, NSCellImagePosition) { NSNoImage = 0, NSImageOnly, N
 typedef NSPoint *NSPointArray;
 typedef NS_ENUM(NSUInteger, NSImageScaling) { NSImageScaleProportionallyDown = 0, NSImageScaleAxesIndependently, NSImageScaleNone,
     NSImageScaleProportionallyUpOrDown };
+typedef NS_ENUM(NSUInteger, NSImageAlignment) { NSImageAlignCenter = 0, NSImageAlignTop, NSImageAlignTopLeft,
+    NSImageAlignTopRight, NSImageAlignLeft, NSImageAlignBottom, NSImageAlignBottomLeft, NSImageAlignBottomRight, NSImageAlignRight };
 typedef NS_ENUM(NSUInteger, NSFocusRingType) { NSFocusRingTypeDefault = 0, NSFocusRingTypeNone = 1, NSFocusRingTypeExterior = 2 };
 typedef NS_ENUM(NSUInteger, NSWindowNumberListOptions) { NSWindowNumberListAllApplications = 1 << 0 };
 typedef NS_OPTIONS(NSUInteger, NSDragOperation) { NSDragOperationNone = 0, NSDragOperationCopy = 1, NSDragOperationLink = 2, NSDragOperationGeneric = 4,
@@ -947,7 +950,7 @@ APPKIT_EXTERN NSFontTextStyle const NSFontTextStyleLargeTitle, NSFontTextStyleTi
 + (nullable NSFont *)fontWithDescriptor:(NSFontDescriptor *)d size:(CGFloat)s;
 + (CGFloat)systemFontSize; + (CGFloat)smallSystemFontSize; + (CGFloat)labelFontSize;
 + (CGFloat)systemFontSizeForControlSize:(NSControlSize)c;
-@property(readonly) CGFloat pointSize, ascender, descender, capHeight, xHeight, leading, underlinePosition;
+@property(readonly) CGFloat pointSize, ascender, descender, capHeight, xHeight, leading, underlinePosition, underlineThickness;
 @property(readonly) NSFontWeight weight;
 @property(readonly, copy) NSString *fontName, *familyName, *displayName;
 @property(readonly) NSFontDescriptor *fontDescriptor;
@@ -1086,6 +1089,7 @@ APPKIT_EXTERN NSString *const NSImageCompressionFactor;
     NSTextAlignment _alignment; NSLineBreakMode _lineBreakMode; NSInteger _baseWritingDirection, _lineBreakStrategy;
     CGFloat _lineSpacing, _paragraphSpacing, _paragraphSpacingBefore, _headIndent, _tailIndent, _firstLineHeadIndent,
         _minimumLineHeight, _maximumLineHeight, _lineHeightMultiple, _hyphenationFactor, _defaultTabInterval;
+    CGFloat _ctMinimumLineSpacing, _ctMaximumLineSpacing, _ctLineSpacingAdjustment;
     NSArray *_tabStops; BOOL _allowsDefaultTighteningForTruncation;
 }
 @property(class, readonly, copy) NSParagraphStyle *defaultParagraphStyle;
@@ -1652,6 +1656,7 @@ typedef NS_ENUM(NSUInteger, NSSaveOperationType) { NSSaveOperation = 0, NSSaveAs
 @property(getter=isBordered) BOOL bordered;
 @property(getter=isTransparent) BOOL transparent;
 @property BOOL allowsMixedState, showsBorderOnlyWhileMouseInside, hasDestructiveAction;
+@property BOOL imageHugsTitle;
 - (void)setButtonType:(NSButtonType)t;
 - (void)setNextState;
 - (void)highlight:(BOOL)f;
@@ -1719,7 +1724,45 @@ enum { NSNoCellMask = 0, NSContentsCellMask = 1, NSPushInCellMask = 2, NSChangeG
 - (void)selectText:(nullable id)s;
 @end
 @interface NSSecureTextField : NSTextField @end
-@interface NSSearchField : NSTextField @end
+APPKIT_EXTERN NSNotificationName const NSComboBoxSelectionDidChangeNotification;
+@interface NSComboBox : NSTextField
+@property(readonly) NSInteger numberOfItems, indexOfSelectedItem;
+@property(readonly, copy) NSArray *objectValues;
+@property(nullable, readonly, retain) id objectValueOfSelectedItem;
+- (void)addItemWithObjectValue:(id)value;
+- (void)addItemsWithObjectValues:(NSArray *)values;
+- (void)insertItemWithObjectValue:(id)value atIndex:(NSInteger)index;
+- (void)removeItemWithObjectValue:(id)value;
+- (void)removeItemAtIndex:(NSInteger)index;
+- (void)removeAllItems;
+- (id)itemObjectValueAtIndex:(NSInteger)index;
+- (NSInteger)indexOfItemWithObjectValue:(id)value;
+- (void)selectItemAtIndex:(NSInteger)index;
+- (void)selectItemWithObjectValue:(nullable id)value;
+- (void)deselectItemAtIndex:(NSInteger)index;
+@end
+@interface NSSearchField : NSTextField
+@property NSInteger maximumRecents;
+@property(copy) NSArray<NSString *> *recentSearches;
+@end
+typedef NS_ENUM(NSInteger, NSPathStyle) {
+    NSPathStyleStandard=0, NSPathStyleNavigationBar=1, NSPathStylePopUp=2
+};
+@interface NSPathControlItem : NSObject
+@property(copy) NSString *title;
+@property(copy) NSAttributedString *attributedTitle;
+@property(nullable, retain) NSImage *image;
+@property(nullable, readonly, copy) NSURL *URL;
+@end
+/* The existing textual AppKit implementation builds on NSTextField. */
+@interface NSPathControl : NSTextField
+@property(nullable, copy) NSURL *URL;
+@property(copy) NSArray<NSPathControlItem *> *pathItems;
+@property NSPathStyle pathStyle;
+@property(nullable, copy) NSArray<NSString *> *allowedTypes;
+@property(nullable) SEL doubleAction;
+@property(nullable, readonly) NSPathControlItem *clickedPathItem;
+@end
 @interface NSSegmentedControl : NSControl
 + (instancetype)segmentedControlWithLabels:(NSArray<NSString *> *)l trackingMode:(NSSegmentSwitchTracking)m target:(nullable id)t action:(nullable SEL)a;
 + (instancetype)segmentedControlWithImages:(NSArray<NSImage *> *)i trackingMode:(NSSegmentSwitchTracking)m target:(nullable id)t action:(nullable SEL)a;
@@ -1737,6 +1780,37 @@ enum { NSNoCellMask = 0, NSContentsCellMask = 1, NSPushInCellMask = 2, NSChangeG
 - (void)setToolTip:(NSString *)t forSegment:(NSInteger)s; - (void)setTag:(NSInteger)t forSegment:(NSInteger)s;
 - (NSInteger)tagForSegment:(NSInteger)s; - (BOOL)selectSegmentWithTag:(NSInteger)t;
 - (void)setMenu:(NSMenu *)m forSegment:(NSInteger)s;
+@end
+@interface NSToolbarItem : NSObject <NSCopying>
+- (instancetype)initWithItemIdentifier:(NSString *)identifier;
+@property(readonly, copy) NSString *itemIdentifier;
+@property(copy) NSString *label, *paletteLabel, *toolTip;
+@property(retain) NSImage *image;
+@property(retain) NSView *view;
+@property(assign) id target;
+@property SEL action;
+@property NSInteger tag;
+@property(getter=isEnabled) BOOL enabled;
+@property(getter=isBordered) BOOL bordered;
+- (void)validate;
+@end
+typedef NS_ENUM(NSInteger, NSToolbarItemGroupSelectionMode) {
+    NSToolbarItemGroupSelectionModeSelectOne=0,
+    NSToolbarItemGroupSelectionModeSelectAny=1,
+    NSToolbarItemGroupSelectionModeMomentary=2
+};
+typedef NS_ENUM(NSInteger, NSToolbarItemGroupControlRepresentation) {
+    NSToolbarItemGroupControlRepresentationAutomatic=0,
+    NSToolbarItemGroupControlRepresentationExpanded=1,
+    NSToolbarItemGroupControlRepresentationCollapsed=2
+};
+@interface NSToolbarItemGroup : NSToolbarItem
+@property(copy) NSArray<NSToolbarItem *> *subitems;
+@property NSToolbarItemGroupSelectionMode selectionMode;
+@property NSToolbarItemGroupControlRepresentation controlRepresentation;
+@property NSInteger selectedIndex;
+- (void)setSelected:(BOOL)selected atIndex:(NSInteger)index;
+- (BOOL)isSelectedAtIndex:(NSInteger)index;
 @end
 @interface NSSwitch : NSControl
 @property NSControlStateValue state;
@@ -1761,17 +1835,17 @@ enum { NSNoCellMask = 0, NSContentsCellMask = 1, NSPushInCellMask = 2, NSChangeG
 + (instancetype)popUpButtonWithMenu:(NSMenu *)m target:(nullable id)t action:(nullable SEL)a;
 + (instancetype)pullDownButtonWithTitle:(NSString *)t menu:(NSMenu *)m;
 @property(nullable, retain) NSMenu *menu;
-@property BOOL pullsDown, autoenablesItems;
+@property BOOL pullsDown, autoenablesItems, altersStateOfSelectedItem;
 @property(readonly) NSInteger numberOfItems, indexOfSelectedItem;
 @property(readonly, copy) NSArray<NSMenuItem *> *itemArray;
 @property(readonly, copy) NSArray<NSString *> *itemTitles;
-@property(readonly, retain) NSMenuItem *selectedItem, *lastItem;
-@property(readonly, copy) NSString *titleOfSelectedItem;
+@property(nullable, readonly, retain) NSMenuItem *selectedItem, *lastItem;
+@property(nullable, readonly, copy) NSString *titleOfSelectedItem;
 @property(readonly) NSInteger selectedTag;
 - (void)addItemWithTitle:(NSString *)t; - (void)addItemsWithTitles:(NSArray<NSString *> *)t;
 - (void)insertItemWithTitle:(NSString *)t atIndex:(NSInteger)i;
 - (void)removeItemWithTitle:(NSString *)t; - (void)removeItemAtIndex:(NSInteger)i; - (void)removeAllItems;
-- (void)selectItem:(NSMenuItem *)i; - (void)selectItemAtIndex:(NSInteger)i; - (void)selectItemWithTitle:(NSString *)t; - (BOOL)selectItemWithTag:(NSInteger)t;
+- (void)selectItem:(nullable NSMenuItem *)i; - (void)selectItemAtIndex:(NSInteger)i; - (void)selectItemWithTitle:(NSString *)t; - (BOOL)selectItemWithTag:(NSInteger)t;
 - (nullable NSMenuItem *)itemAtIndex:(NSInteger)i; - (nullable NSMenuItem *)itemWithTitle:(NSString *)t; - (NSString *)itemTitleAtIndex:(NSInteger)i;
 - (NSInteger)indexOfItemWithTitle:(NSString *)t; - (NSInteger)indexOfItemWithTag:(NSInteger)t; - (NSInteger)indexOfItem:(NSMenuItem *)i;
 - (NSInteger)indexOfItemWithRepresentedObject:(nullable id)object;
@@ -1797,6 +1871,7 @@ enum { NSNoCellMask = 0, NSContentsCellMask = 1, NSPushInCellMask = 2, NSChangeG
 + (instancetype)imageViewWithImage:(NSImage *)i;
 @property(nullable, retain) NSImage *image;
 @property NSImageScaling imageScaling;
+@property NSImageAlignment imageAlignment;
 @property(retain) NSColor *contentTintColor;
 @property(getter=isEditable) BOOL editable;
 @property BOOL animates;
@@ -1810,6 +1885,8 @@ enum { NSNoCellMask = 0, NSContentsCellMask = 1, NSPushInCellMask = 2, NSChangeG
 @property(getter=isTransparent) BOOL transparent;
 @property NSSize contentViewMargins;
 @property(nullable, retain) NSView *contentView;
+- (void)setFrameFromContentFrame:(NSRect)contentFrame;
+- (void)sizeToFit;
 @end
 @interface NSVisualEffectView : NSView
 @property NSVisualEffectMaterial material;
@@ -1885,13 +1962,31 @@ typedef NS_ENUM(NSUInteger, NSUsableScrollerParts) { NSNoScrollerParts = 0, NSOn
 - (NSInteger)indexOfItem:(NSMenuItem *)i; - (NSInteger)indexOfItemWithTitle:(NSString *)t; - (NSInteger)indexOfItemWithTag:(NSInteger)t;
 - (void)selectItemAtIndex:(NSInteger)i; - (void)selectItem:(nullable NSMenuItem *)i; - (void)selectItemWithTitle:(NSString *)t;
 - (void)addItemWithTitle:(NSString *)t; - (void)addItemsWithTitles:(NSArray<NSString *> *)t; - (void)removeAllItems; @end
-@interface NSSearchFieldCell : NSTextFieldCell @end
+@interface NSSearchFieldCell : NSTextFieldCell
+@property NSInteger maximumRecents;
+@property(nullable, copy) NSArray<NSString *> *recentSearches;
+@end
 @interface NSSecureTextFieldCell : NSTextFieldCell @end
 @interface NSTableHeaderCell : NSTextFieldCell @end
 @interface NSSegmentedCell : NSActionCell @end
 @interface NSImageCell : NSActionCell @property NSImageScaling imageScaling; @property NSInteger imageAlignment, imageFrameStyle; @end
 @interface NSSliderCell : NSActionCell @end
-@interface NSComboBoxCell : NSTextFieldCell @end
+@interface NSComboBoxCell : NSTextFieldCell
+@property(readonly) NSInteger numberOfItems, indexOfSelectedItem;
+@property(readonly, copy) NSArray *objectValues;
+@property(nullable, readonly, retain) id objectValueOfSelectedItem;
+- (void)addItemWithObjectValue:(id)value;
+- (void)addItemsWithObjectValues:(NSArray *)values;
+- (void)insertItemWithObjectValue:(id)value atIndex:(NSInteger)index;
+- (void)removeItemWithObjectValue:(id)value;
+- (void)removeItemAtIndex:(NSInteger)index;
+- (void)removeAllItems;
+- (id)itemObjectValueAtIndex:(NSInteger)index;
+- (NSInteger)indexOfItemWithObjectValue:(id)value;
+- (void)selectItemAtIndex:(NSInteger)index;
+- (void)selectItemWithObjectValue:(nullable id)value;
+- (void)deselectItemAtIndex:(NSInteger)index;
+@end
 @class NSTableView, NSOutlineView;
 typedef NS_OPTIONS(NSUInteger, NSTableColumnResizingOptions) { NSTableColumnNoResizing = 0, NSTableColumnAutoresizingMask = 1, NSTableColumnUserResizingMask = 2 };
 @interface NSTableColumn : NSObject
@@ -1900,6 +1995,7 @@ typedef NS_OPTIONS(NSUInteger, NSTableColumnResizingOptions) { NSTableColumnNoRe
 @property CGFloat width, minWidth, maxWidth; @property(copy) NSString *title, *headerToolTip;
 @property(retain) id headerCell, dataCell; @property(getter=isEditable) BOOL editable; @property(getter=isHidden) BOOL hidden;
 @property NSTableColumnResizingOptions resizingMask; @property(nullable, copy) NSSortDescriptor *sortDescriptorPrototype;
+- (BOOL)isResizable; - (void)setResizable:(BOOL)resizable;
 - (void)sizeToFit; - (id)dataCellForRow:(NSInteger)r;
 @end
 @interface NSTableHeaderView : NSView
@@ -1927,6 +2023,7 @@ APPKIT_EXTERN NSNotificationName const NSTableViewSelectionDidChangeNotification
 - (void)tableView:(NSTableView *)t willDisplayCell:(nullable id)cell forTableColumn:(NSTableColumn *)c row:(NSInteger)r;
 - (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)r;
 - (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)r;
+- (BOOL)selectionShouldChangeInTableView:(NSTableView *)t;
 - (void)tableView:(NSTableView *)t mouseDownInHeaderOfTableColumn:(NSTableColumn *)c;
 - (void)tableView:(NSTableView *)t didClickTableColumn:(NSTableColumn *)c;
 - (void)tableViewSelectionDidChange:(NSNotification *)n;
@@ -1974,7 +2071,7 @@ typedef NS_ENUM(NSInteger, NSBackgroundStyle) { NSBackgroundStyleNormal = 0, NSB
 @property SEL doubleAction; @property(nullable, copy) NSString *autosaveName; @property BOOL autosaveTableColumns;
 @property(copy) NSArray<NSSortDescriptor *> *sortDescriptors; @property(retain) NSTableColumn *highlightedTableColumn;
 @property(readonly, copy) NSArray<NSTableColumn *> *tableColumns; @property(readonly) NSInteger numberOfColumns, numberOfRows;
-@property(readonly) NSInteger selectedRow, selectedColumn, numberOfSelectedRows, clickedRow, clickedColumn, editedRow, editedColumn;
+@property(readonly) NSInteger selectedRow, selectedColumn, numberOfSelectedRows, numberOfSelectedColumns, clickedRow, clickedColumn, editedRow, editedColumn;
 @property(readonly, copy) NSIndexSet *selectedRowIndexes, *selectedColumnIndexes;
 - (void)addTableColumn:(NSTableColumn *)c; - (void)removeTableColumn:(NSTableColumn *)c; - (void)moveColumn:(NSInteger)from toColumn:(NSInteger)to;
 - (NSInteger)columnWithIdentifier:(NSUserInterfaceItemIdentifier)i; - (nullable NSTableColumn *)tableColumnWithIdentifier:(NSUserInterfaceItemIdentifier)i;
@@ -1987,7 +2084,9 @@ typedef NS_ENUM(NSInteger, NSBackgroundStyle) { NSBackgroundStyleNormal = 0, NSB
 - (NSInteger)rowAtPoint:(NSPoint)p; - (NSInteger)columnAtPoint:(NSPoint)p; - (NSRange)rowsInRect:(NSRect)r; - (NSIndexSet *)columnIndexesInRect:(NSRect)r;
 - (BOOL)isRowSelected:(NSInteger)r; - (void)selectRowIndexes:(NSIndexSet *)i byExtendingSelection:(BOOL)e;
 - (void)selectRow:(NSInteger)r byExtendingSelection:(BOOL)e; - (void)deselectRow:(NSInteger)r; - (void)deselectAll:(nullable id)s; - (void)selectAll:(nullable id)s;
-- (void)selectColumnIndexes:(NSIndexSet *)i byExtendingSelection:(BOOL)e; - (void)deselectColumn:(NSInteger)c;
+- (BOOL)isColumnSelected:(NSInteger)c;
+- (void)selectColumnIndexes:(NSIndexSet *)i byExtendingSelection:(BOOL)e;
+- (void)selectColumn:(NSInteger)c byExtendingSelection:(BOOL)e; - (void)deselectColumn:(NSInteger)c;
 - (void)editColumn:(NSInteger)c row:(NSInteger)r withEvent:(nullable NSEvent *)e select:(BOOL)s;
 - (void)textDidBeginEditing:(NSNotification *)n; - (void)textDidChange:(NSNotification *)n; - (void)textDidEndEditing:(NSNotification *)n;
 - (void)scrollRowToVisible:(NSInteger)r; - (void)scrollColumnToVisible:(NSInteger)c;
@@ -2074,6 +2173,8 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 - (BOOL)shouldChangeTextInRange:(NSRange)r replacementString:(nullable NSString *)s;
 - (void)didChangeText;
 @end
+/* A per-view spacing override can be cleared with this sentinel. */
+static const CGFloat NSStackViewSpacingUseDefault = FLT_MAX;
 @interface NSStackView : NSView
 + (instancetype)stackViewWithViews:(NSArray<NSView *> *)v;
 @property NSUserInterfaceLayoutOrientation orientation;
@@ -2093,6 +2194,7 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 - (void)setClippingResistancePriority:(NSLayoutPriority)p forOrientation:(NSLayoutConstraintOrientation)o;
 - (void)setVisibilityPriority:(float)p forView:(NSView *)v;
 @end
+@class NSGridView;
 @interface NSGridCell : NSObject
 @property(nullable, retain) NSView *contentView;
 @property NSGridCellPlacement xPlacement, yPlacement;
@@ -2103,6 +2205,7 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 + (NSView *)emptyContentView;
 @end
 @interface NSGridColumn : NSObject
+@property(nullable, readonly, assign) NSGridView *gridView;
 @property NSGridCellPlacement xPlacement;
 @property CGFloat width, leadingPadding, trailingPadding;
 @property(getter=isHidden) BOOL hidden;
@@ -2111,6 +2214,7 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 - (void)mergeCellsInRange:(NSRange)r;
 @end
 @interface NSGridRow : NSObject
+@property(nullable, readonly, assign) NSGridView *gridView;
 @property NSGridCellPlacement yPlacement;
 @property NSGridRowAlignment rowAlignment;
 @property CGFloat height, topPadding, bottomPadding;
@@ -2128,28 +2232,60 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 @property CGFloat rowSpacing, columnSpacing;
 - (NSGridRow *)rowAtIndex:(NSInteger)i; - (NSGridColumn *)columnAtIndex:(NSInteger)i;
 - (NSInteger)indexOfRow:(NSGridRow *)r; - (NSInteger)indexOfColumn:(NSGridColumn *)c;
-- (NSGridCell *)cellAtColumnIndex:(NSInteger)c rowIndex:(NSInteger)r; - (NSGridCell *)cellForView:(NSView *)v;
+- (NSGridCell *)cellAtColumnIndex:(NSInteger)c rowIndex:(NSInteger)r; - (nullable NSGridCell *)cellForView:(nullable NSView *)v;
 - (NSGridRow *)addRowWithViews:(NSArray<NSView *> *)v; - (NSGridRow *)insertRowAtIndex:(NSInteger)i withViews:(NSArray<NSView *> *)v;
 - (NSGridColumn *)addColumnWithViews:(NSArray<NSView *> *)v;
+- (NSGridColumn *)insertColumnAtIndex:(NSInteger)i withViews:(NSArray<NSView *> *)v;
 - (void)removeRowAtIndex:(NSInteger)i; - (void)removeColumnAtIndex:(NSInteger)i;
+- (void)moveRowAtIndex:(NSInteger)from toIndex:(NSInteger)to;
+- (void)moveColumnAtIndex:(NSInteger)from toIndex:(NSInteger)to;
 - (void)mergeCellsInHorizontalRange:(NSRange)h verticalRange:(NSRange)v;
 @end
+typedef NS_ENUM(NSInteger, NSSplitViewDividerStyle) {
+    NSSplitViewDividerStyleThick=1, NSSplitViewDividerStyleThin=2,
+    NSSplitViewDividerStylePaneSplitter=3
+};
 @interface NSSplitView : NSView
 @property(getter=isVertical) BOOL vertical;
+@property NSSplitViewDividerStyle dividerStyle;
+/* Retain the existing shim's explicit thickness setter; subclasses can override the getter. */
 @property CGFloat dividerThickness;
+@property(readonly, retain) NSColor *dividerColor;
+- (void)adjustSubviews;
+- (CGFloat)minPossiblePositionOfDividerAtIndex:(NSInteger)index;
+- (CGFloat)maxPossiblePositionOfDividerAtIndex:(NSInteger)index;
+- (void)setPosition:(CGFloat)position ofDividerAtIndex:(NSInteger)index;
+- (BOOL)isSubviewCollapsed:(NSView *)subview;
+- (void)drawDividerInRect:(NSRect)rect;
+@end
+@class NSTabView, NSTabViewItem;
+@protocol NSTabViewDelegate <NSObject>
+@optional
+- (BOOL)tabView:(NSTabView *)tabView shouldSelectTabViewItem:(nullable NSTabViewItem *)item;
+- (void)tabView:(NSTabView *)tabView willSelectTabViewItem:(nullable NSTabViewItem *)item;
+- (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(nullable NSTabViewItem *)item;
+- (void)tabViewDidChangeNumberOfTabViewItems:(NSTabView *)tabView;
 @end
 @interface NSTabViewItem : NSObject
 - (instancetype)initWithIdentifier:(nullable id)i;
 + (instancetype)tabViewItemWithViewController:(NSViewController *)vc;
 @property(copy) NSString *label;
-@property(retain) NSView *view;
+@property(nullable, retain) NSView *view;
 @property(retain) id identifier;
 @property(retain) NSViewController *viewController;
+@property(nullable, readonly, assign) NSTabView *tabView;
 @end
 @interface NSTabView : NSView
-- (void)addTabViewItem:(NSTabViewItem *)i; - (void)selectTabViewItemAtIndex:(NSInteger)i;
+@property(nullable, assign) id<NSTabViewDelegate> delegate;
+- (void)addTabViewItem:(NSTabViewItem *)i;
+- (void)insertTabViewItem:(NSTabViewItem *)i atIndex:(NSInteger)index;
+- (void)removeTabViewItem:(NSTabViewItem *)i;
+- (void)selectTabViewItemAtIndex:(NSInteger)i;
+- (void)selectTabViewItem:(nullable NSTabViewItem *)i;
+- (void)selectTabViewItemWithIdentifier:(id)identifier;
 @property(readonly, copy) NSArray<NSTabViewItem *> *tabViewItems;
 @property(readonly) NSInteger numberOfTabViewItems;
+- (nullable NSTabViewItem *)tabViewItemAtIndex:(NSInteger)i;
 - (NSInteger)indexOfTabViewItem:(NSTabViewItem *)item;
 - (NSInteger)indexOfTabViewItemWithIdentifier:(id)identifier;
 @property(nullable, readonly, retain) NSTabViewItem *selectedTabViewItem;

@@ -255,34 +255,144 @@ BOOL mw_apple_event_url(NSString *url) {
 + (NSString *)localizedStringFromDateComponents:(NSDateComponents *)c unitsStyle:(NSInteger)s { NSDateComponentsFormatter *f = [[[self alloc] init] autorelease]; f.unitsStyle = s; return [f stringFromDateComponents:c]; }
 @end
 /* the tabs of a settings window: a row of buttons over the chosen controller's view */
-@interface NSTabViewController : NSViewController @property (copy) NSArray *tabViewItems; @property NSInteger selectedTabViewItemIndex, tabStyle, transitionOptions; @property BOOL canPropagateSelectedChildViewControllerTitle; @end
-@implementation NSTabViewController { NSMutableArray *_items; NSInteger _sel; NSSegmentedControl *_bar; }
+@interface NSTabViewController : NSViewController
+@property (copy) NSArray *tabViewItems;
+@property NSInteger selectedTabViewItemIndex, tabStyle, transitionOptions;
+@property BOOL canPropagateSelectedChildViewControllerTitle;
+- (void)addTabViewItem:(NSTabViewItem *)i;
+- (void)insertTabViewItem:(NSTabViewItem *)i atIndex:(NSInteger)n;
+- (void)removeTabViewItem:(NSTabViewItem *)i;
+@end
+@implementation NSTabViewController {
+    NSMutableArray *_items; NSInteger _sel; NSArray *_tabChildren;
+    NSSegmentedControl *_bar; NSView *_shownPage;
+}
 - (NSMutableArray *)_list { return _items ?: (_items = [[NSMutableArray alloc] init]); }
-- (void)dealloc { [_items release]; [_bar release]; [super dealloc]; }
+- (void)dealloc {
+    // Clear child back-references through the existing containment API
+    // before releasing the tab items and view controllers.
+    for (NSInteger n = (NSInteger)self.childViewControllers.count; n > 0; --n)
+        [super removeChildViewControllerAtIndex:n - 1];
+    _bar.target = nil;
+    [_shownPage release]; [_items release]; [_tabChildren release]; [_bar release]; [super dealloc];
+}
 - (void)loadView { self.view = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 480, 300)] autorelease]; }
 - (void)viewDidLoad { [super viewDidLoad]; [self _show]; }
 - (NSArray *)tabViewItems { return [[[self _list] copy] autorelease]; }
-- (void)setTabViewItems:(NSArray *)a { [[self _list] setArray:a ?: @[]]; [self _show]; }
-- (void)addTabViewItem:(id)i { [[self _list] addObject:i]; [self _show]; }
-- (void)insertTabViewItem:(id)i atIndex:(NSInteger)n { [[self _list] insertObject:i atIndex:(NSUInteger)n]; [self _show]; }
-- (void)removeTabViewItem:(id)i { [[self _list] removeObjectIdenticalTo:i]; [self _show]; }
-- (NSInteger)selectedTabViewItemIndex { return _sel; }
-- (void)setSelectedTabViewItemIndex:(NSInteger)n { _sel = n; [self _show]; }
+- (NSInteger)selectedTabViewItemIndex {
+    return _items.count && _sel >= 0 && (NSUInteger)_sel < _items.count ? _sel : -1;
+}
+- (void)_mwCheckTabItems:(NSArray *)items {
+    NSMutableArray *controllers = [NSMutableArray array];
+    for (NSTabViewItem *item in items) {
+        if (![item isKindOfClass:[NSTabViewItem class]] ||
+            ![item.viewController isKindOfClass:[NSViewController class]] ||
+            item.viewController == self)
+            [NSException raise:NSInvalidArgumentException format:@"A tab item needs its own view controller"];
+        if ([controllers indexOfObjectIdenticalTo:item.viewController] != NSNotFound)
+            [NSException raise:NSInvalidArgumentException format:@"A child view controller can appear in only one tab"];
+        [controllers addObject:item.viewController];
+    }
+}
+- (void)_mwSyncTabChildren {
+    NSMutableArray *desired = [NSMutableArray array];
+    for (NSTabViewItem *item in _items) [desired addObject:item.viewController];
+    // Remove only the children owned by deleted tab items. Do not disturb
+    // unrelated child-controller objects installed by a custom subclass.
+    for (NSViewController *c in _tabChildren) {
+        if ([desired indexOfObjectIdenticalTo:c] != NSNotFound) continue;
+        NSUInteger i = [self.childViewControllers indexOfObjectIdenticalTo:c];
+        if (i != NSNotFound) [super removeChildViewControllerAtIndex:(NSInteger)i];
+    }
+    // Match tab order without rebuilding the unchanged child relationships.
+    for (NSUInteger i = 0; i < desired.count; ++i) {
+        NSViewController *c = [desired objectAtIndex:i];
+        NSArray *now = self.childViewControllers;
+        if (i < now.count && [now objectAtIndex:i] == c) continue;
+        NSUInteger old = [now indexOfObjectIdenticalTo:c];
+        if (old != NSNotFound) [super removeChildViewControllerAtIndex:(NSInteger)old];
+        [super insertChildViewController:c atIndex:(NSInteger)i];
+    }
+    NSArray *updated = [desired copy]; [_tabChildren release]; _tabChildren = updated;
+}
+- (void)_mwReplaceTabItems:(NSArray *)items {
+    NSArray *next = [[(items ?: @[]) copy] autorelease];
+    [self _mwCheckTabItems:next]; // validate everything before changing selection
+    NSArray *previous = self.tabViewItems;
+    NSInteger oldIndex = self.selectedTabViewItemIndex;
+    NSTabViewItem *old = oldIndex >= 0 ? [previous objectAtIndex:(NSUInteger)oldIndex] : nil;
+    NSUInteger idx = old ? [next indexOfObjectIdenticalTo:old] : NSNotFound;
+    if (idx == NSNotFound && old.viewController) {
+        // Replacement descriptors may still represent precisely the same page.
+        for (NSUInteger i = 0; i < next.count; ++i)
+            if ([(NSTabViewItem *)[next objectAtIndex:i] viewController] == old.viewController) { idx = i; break; }
+    }
+    // If the selected tab disappeared, choose its next neighbor, or its
+    // previous neighbor if it was last. Empty controllers have no selection.
+    NSInteger newIndex = next.count ? (idx != NSNotFound ? (NSInteger)idx :
+        oldIndex < 0 ? 0 : MIN(oldIndex, (NSInteger)next.count - 1)) : -1;
+    if (oldIndex != newIndex) [self willChangeValueForKey:@"selectedTabViewItemIndex"];
+    [[self _list] setArray:next]; _sel = newIndex;
+    [self _mwSyncTabChildren];
+    [self _show];
+    if (oldIndex != newIndex) [self didChangeValueForKey:@"selectedTabViewItemIndex"];
+}
+- (void)setTabViewItems:(NSArray *)a { [self _mwReplaceTabItems:a]; }
+- (void)addTabViewItem:(NSTabViewItem *)i {
+    [self insertTabViewItem:i atIndex:(NSInteger)[self _list].count];
+}
+- (void)insertTabViewItem:(NSTabViewItem *)i atIndex:(NSInteger)n {
+    if (!i) [NSException raise:NSInvalidArgumentException format:@"Cannot insert a nil tab item"];
+    if (n < 0 || (NSUInteger)n > [self _list].count)
+        [NSException raise:NSRangeException format:@"Tab insertion index %ld out of range", (long)n];
+    NSMutableArray *next = [NSMutableArray arrayWithArray:[self _list]];
+    [next insertObject:i atIndex:(NSUInteger)n];
+    [self _mwReplaceTabItems:next];
+}
+- (void)removeTabViewItem:(NSTabViewItem *)i {
+    NSUInteger n = i ? [[self _list] indexOfObjectIdenticalTo:i] : NSNotFound;
+    if (n == NSNotFound)
+        [NSException raise:NSInvalidArgumentException format:@"The tab item does not belong to this controller"];
+    NSMutableArray *next = [NSMutableArray arrayWithArray:[self _list]];
+    [next removeObjectAtIndex:n];
+    [self _mwReplaceTabItems:next];
+}
+- (void)setSelectedTabViewItemIndex:(NSInteger)n {
+    // A request outside the available tabs must not index the item array.
+    // Keep the current choice (or no selection in an empty controller).
+    if (n < 0 || (NSUInteger)n >= _items.count) return;
+    _sel = n; [self _show];
+}
 - (void)_pick:(NSSegmentedControl *)s { self.selectedTabViewItemIndex = s.selectedSegment; }
 - (void)_show {
-    if (!self.isViewLoaded || !_items.count) return;
-    if (_sel >= (NSInteger)_items.count) _sel = 0;
+    if (!self.isViewLoaded) return;
+    NSInteger selected = self.selectedTabViewItemIndex;
+    // Remove only the bar and the previous managed page. If a surviving
+    // selected page is still attached, keep its view hierarchy intact.
+    _bar.target = nil; [_bar removeFromSuperview]; [_bar release]; _bar = nil;
+    if (selected < 0) {
+        [_shownPage removeFromSuperview]; [_shownPage release]; _shownPage = nil;
+        return;
+    }
     NSMutableArray *names = [NSMutableArray array];
-    for (id i in _items) { NSString *l = [i respondsToSelector:@selector(label)] ? [i label] : nil; NSViewController *c = [i respondsToSelector:@selector(viewController)] ? [i viewController] : nil; [names addObject:l.length ? l : c.title ?: @""]; }
-    NSViewController *c = [_items[(NSUInteger)_sel] respondsToSelector:@selector(viewController)] ? [_items[(NSUInteger)_sel] viewController] : nil;
-    NSView *v = c.view ?: [_items[(NSUInteger)_sel] view];
+    for (NSTabViewItem *item in _items) {
+        NSString *l = item.label;
+        [names addObject:l.length ? l : item.viewController.title ?: @""];
+    }
+    NSViewController *c = [(NSTabViewItem *)[_items objectAtIndex:(NSUInteger)selected] viewController];
+    NSView *v = c.view;
+    if (_shownPage != v) {
+        [v retain]; [_shownPage removeFromSuperview]; [_shownPage release]; _shownPage = v;
+    }
     NSSize s = c.preferredContentSize; if (s.width <= 0 || s.height <= 0) s = v.fittingSize; if (s.width <= 0 || s.height <= 0) s = v.frame.size;
-    for (NSView *x in [[self.view.subviews copy] autorelease]) [x removeFromSuperview];
-    [_bar release]; _bar = [[NSSegmentedControl segmentedControlWithLabels:names trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(_pick:)] retain];
-    _bar.selectedSegment = _sel;
+    _bar = [[NSSegmentedControl segmentedControlWithLabels:names trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(_pick:)] retain];
+    _bar.selectedSegment = selected;
     CGFloat bh = names.count > 1 ? 40 : 0, w = fmax(s.width, bh ? _bar.frame.size.width + 20 : 0);
     [self.view setFrameSize:NSMakeSize(w, s.height + bh)]; self.preferredContentSize = NSMakeSize(w, s.height + bh);
-    if (v) { v.frame = NSMakeRect((w - s.width) / 2, 0, s.width, s.height); [self.view addSubview:v]; }
+    if (v) {
+        v.frame = NSMakeRect((w - s.width) / 2, 0, s.width, s.height);
+        if (v.superview != self.view) [self.view addSubview:v];
+    }
     if (bh) { [_bar setFrameOrigin:NSMakePoint(floor((w - _bar.frame.size.width) / 2), s.height + 8)]; [self.view addSubview:_bar]; }
     if (self.view.window && self.view.window.contentView == self.view) [self.view.window setContentSize:NSMakeSize(w, s.height + bh)];
 }
@@ -298,14 +408,134 @@ BOOL mw_apple_event_url(NSString *url) {
 - (NSString *)address { return @"127.0.0.1"; }
 - (NSArray *)addresses { return @[@"127.0.0.1"]; }
 @end
-@interface NSPathControl : NSTextField @end
-@implementation NSPathControl   /* the path as text */
-- (NSURL *)URL { return self.stringValue.length ? [NSURL fileURLWithPath:self.stringValue] : nil; }
-- (void)setURL:(NSURL *)u { self.stringValue = u.path ?: @""; }
-- (void)setPathStyle:(NSInteger)s { } - (NSInteger)pathStyle { return 0; }
-- (void)setPathItems:(NSArray *)a { } - (NSArray *)pathItems { return @[]; }
-- (void)setAllowedTypes:(NSArray *)a { } - (void)setDoubleAction:(SEL)a { }
-- (id)clickedPathItem { return nil; }
+/* Ordinary path control model. Keep its textual rendering backend, but
+ * represent each lexical path component and its URL independently. No
+ * file lookup/opening or remote resource access is needed to do this. */
+static NSString *const MWPathItemChanged=@"_MWPathControlItemChanged";
+@interface NSPathControlItem ()
+@property(nullable, readwrite, copy) NSURL *URL;
+@end
+@implementation NSPathControlItem
+- (instancetype)init {
+    if ((self=[super init])) _attributedTitle=[[NSAttributedString alloc] initWithString:@""];
+    return self;
+}
+- (void)dealloc { [_attributedTitle release]; [_image release]; [_URL release]; [super dealloc]; }
+- (NSString *)title { return _attributedTitle.string; }
+- (void)setTitle:(NSString *)s {
+    self.attributedTitle=[[[NSAttributedString alloc] initWithString:s?:@""] autorelease];
+}
+- (void)setAttributedTitle:(NSAttributedString *)s {
+    NSAttributedString *copy=s?[s copy]:[[NSAttributedString alloc] initWithString:@""];
+    [_attributedTitle release]; _attributedTitle=copy;
+    [[NSNotificationCenter defaultCenter] postNotificationName:MWPathItemChanged object:self];
+}
+- (void)setImage:(NSImage *)i {
+    if (i==_image) return;
+    [i retain]; [_image release]; _image=i;
+    [[NSNotificationCenter defaultCenter] postNotificationName:MWPathItemChanged object:self];
+}
+@end
+static NSPathControlItem *mw_path_item(NSString *title,NSURL *url) {
+    NSPathControlItem *item=[[[NSPathControlItem alloc] init] autorelease];
+    item.title=title?:@"";item.URL=url;return item;
+}
+static NSURL *mw_path_parent_url(NSURLComponents *components,NSString *prefix) {
+    NSURLComponents *copy=[components copy];
+    copy.percentEncodedPath=prefix;
+    copy.query=nil; copy.fragment=nil;
+    NSURL *url=[[copy.URL retain] autorelease];
+    [copy release]; return url;
+}
+static NSArray *mw_path_items(NSURL *url) {
+    if (!url) return @[];
+    NSURLComponents *parts=[NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
+    if (!parts) return @[mw_path_item(url.absoluteString,url)];
+    NSString *path=parts.percentEncodedPath?:@"";
+    NSMutableArray *segments=[NSMutableArray array];
+    for (NSString *seg in [path componentsSeparatedByString:@"/"]) if (seg.length) [segments addObject:seg];
+    NSMutableArray *items=[NSMutableArray array];
+    BOOL anchored=[path hasPrefix:@"/"] || parts.host.length>0 || url.isFileURL;
+    NSString *prefix=anchored?@"/":@"";
+    if (anchored) {
+        /* Without filesystem access '/' represents the file root; for a
+         * hierarchical virtual URL, the host names the virtual root. */
+        NSString *name=url.isFileURL?@"/":(parts.host.length?parts.host:@"/");
+        [items addObject:mw_path_item(name,segments.count?mw_path_parent_url(parts,prefix):url)];
+    }
+    for (NSUInteger k=0;k<segments.count;k++) {
+        NSString *seg=segments[k];
+        prefix=[prefix stringByAppendingString:seg];
+        BOOL last=k+1==segments.count;
+        NSURL *itemURL=last?url:mw_path_parent_url(parts,[prefix stringByAppendingString:@"/"]);
+        [items addObject:mw_path_item(seg.stringByRemovingPercentEncoding?:seg,itemURL)];
+        prefix=[prefix stringByAppendingString:@"/"];
+    }
+    if (!items.count) [items addObject:mw_path_item(url.absoluteString,url)];
+    return items;
+}
+@implementation NSPathControl
+@synthesize pathItems=_pathItems;
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:MWPathItemChanged object:nil];
+    [_URL release]; [_pathItems release]; [_allowedTypes release]; [super dealloc];
+}
+- (NSArray<NSPathControlItem *> *)pathItems { return _pathItems?:@[]; }
+- (NSString *)_mwPathLabel {
+    if (_pathStyle==NSPathStylePopUp) return _pathItems.lastObject.title?:@"";
+    NSMutableArray *titles=[NSMutableArray array];
+    for (NSPathControlItem *item in _pathItems) [titles addObject:item.title?:@""];
+    return [titles componentsJoinedByString:@" › "];
+}
+- (NSString *)stringValue { return [self _mwPathLabel]; }
+- (void)_mwSyncPathText {
+    [super setStringValue:[self _mwPathLabel]];
+    [self invalidateIntrinsicContentSize]; self.needsDisplay=YES;
+}
+- (void)_mwPathItemChanged:(NSNotification *)n { [self _mwSyncPathText]; }
+- (void)_mwReplacePathItems:(NSArray *)items URL:(NSURL *)url {
+    NSArray *next=[items copy]; NSURL *newURL=[url copy];
+    NSNotificationCenter *center=[NSNotificationCenter defaultCenter];
+    [center removeObserver:self name:MWPathItemChanged object:nil];
+    [_pathItems release]; _pathItems=next; [_URL release]; _URL=newURL;
+    NSMutableArray *observed=[NSMutableArray array];
+    for (NSPathControlItem *item in next) if ([observed indexOfObjectIdenticalTo:item]==NSNotFound) {
+        [observed addObject:item];
+        [center addObserver:self selector:@selector(_mwPathItemChanged:) name:MWPathItemChanged object:item];
+    }
+    [self _mwSyncPathText];
+}
+- (void)setURL:(NSURL *)u {
+    if (u && ![u isKindOfClass:[NSURL class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Path control URL must be an NSURL"];return;
+    }
+    [self _mwReplacePathItems:mw_path_items(u) URL:u];
+}
+- (void)setPathItems:(NSArray<NSPathControlItem *> *)items {
+    if (!items || ![items isKindOfClass:[NSArray class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Path items require an array; use an empty array to clear"];return;
+    }
+    for (id item in items) if (![item isKindOfClass:[NSPathControlItem class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Path items must be NSPathControlItem objects"];return;
+    }
+    [self _mwReplacePathItems:items URL:items.lastObject.URL];
+}
+- (id)objectValue { return _URL; }
+- (void)setObjectValue:(id)o {
+    if (!o || [o isKindOfClass:[NSURL class]]) { self.URL=o; return; }
+    if ([o isKindOfClass:[NSString class]]) { self.stringValue=o; return; }
+    [NSException raise:NSInvalidArgumentException format:@"Path control value must be a URL or path string"];
+}
+- (void)setStringValue:(NSString *)s {
+    if (!s.length) { self.URL=nil; return; }
+    NSURL *u=[s hasPrefix:@"/"]?[NSURL fileURLWithPath:s isDirectory:[s hasSuffix:@"/"]]:[NSURL URLWithString:s];
+    self.URL=u;
+}
+- (void)setPathStyle:(NSPathStyle)s {
+    if (_pathStyle==s) return;
+    _pathStyle=s; [self _mwSyncPathText];
+}
+- (NSPathControlItem *)clickedPathItem { return nil; } /* no action in progress */
 @end
 @interface NSCountedSet : NSMutableSet @end
 @implementation NSCountedSet { NSMutableDictionary *_c; }
@@ -382,10 +612,7 @@ INERT_OF(VNRecognizeTextRequest, VNRequest) INERT(VNRecognizedText) INERT(VNReco
 - (BOOL)performRequests:(NSArray *)r error:(NSError **)e { if (e) *e = [NSError errorWithDomain:@"com.apple.vis" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Text recognition is not available"}]; return NO; }
 @end
 INERT(NSDraggingItem) INERT(NSTextContentStorage) INERT(NSTextLayoutManager) INERT(WKContentRuleListStore)
-@interface NSToolbarItem : NSObject @end
 @implementation NSToolbarItem (MWMenuForm) - (void)setMenuFormRepresentation:(id)m { } - (id)menuFormRepresentation { return nil; } @end
-@interface NSToolbarItemGroup : NSToolbarItem @property (copy) NSArray *subitems; @property NSInteger selectionMode, controlRepresentation, selectedIndex; @end
-@implementation NSToolbarItemGroup - (void)dealloc { [_subitems release]; [super dealloc]; } @end
 @interface CAMediaTimingFunction : NSObject @end
 @implementation CAMediaTimingFunction
 + (instancetype)functionWithName:(NSString *)n { return [[[self alloc] init] autorelease]; }

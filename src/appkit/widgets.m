@@ -226,8 +226,12 @@ NSFontDescriptorTraitKey const NSFontSymbolicTrait = @"NSCTFontSymbolicTrait", N
     traits[NSFontSymbolicTrait] = @(t);
     return [self fontDescriptorByAddingAttributes:@{NSFontTraitsAttribute: traits}];
 }
-- (NSArray *)matchingFontDescriptorsWithMandatoryKeys:(NSSet *)k { return @[self]; }
-- (NSFontDescriptor *)matchingFontDescriptorWithMandatoryKeys:(NSSet *)k { return self; }
+- (NSArray *)matchingFontDescriptorsWithMandatoryKeys:(NSSet *)k {
+    return [(NSArray *)CTFontDescriptorCreateMatchingFontDescriptors((CTFontDescriptorRef)self, (CFSetRef)k) autorelease] ?: @[];
+}
+- (NSFontDescriptor *)matchingFontDescriptorWithMandatoryKeys:(NSSet *)k {
+    return [(NSFontDescriptor *)CTFontDescriptorCreateMatchingFontDescriptor((CTFontDescriptorRef)self, (CFSetRef)k) autorelease];
+}
 - (BOOL)isEqual:(id)o { return [o isKindOfClass:[NSFontDescriptor class]] && [[self fontAttributes] isEqual:[o fontAttributes]]; }
 - (NSUInteger)hash { return [[self fontAttributes] hash]; }
 @end
@@ -282,10 +286,14 @@ static NSFont *font(NSString *name, CGFloat size, NSFontWeight w, BOOL fixed) {
 - (CGFloat)capHeight { return _size * 0.7; }
 - (CGFloat)xHeight { return _size * 0.52; }
 - (CGFloat)leading { return 0; }
-- (CGFloat)underlinePosition { return -_size * 0.1; }
+- (CGFloat)underlinePosition { return CTFontGetUnderlinePosition((CTFontRef)self); }
+- (CGFloat)underlineThickness { return CTFontGetUnderlineThickness((CTFontRef)self); }
 - (NSFontWeight)weight { return _weight; }
 - (NSString *)fontName { return _name; }
-- (NSString *)familyName { return _name; }
+- (NSString *)familyName {
+    if ([_name hasPrefix:@".AppleSystemUIFont"]) return @".AppleSystemUIFont";
+    return [[_name componentsSeparatedByString:@"-"] firstObject];
+}
 - (NSString *)displayName { return _name; }
 - (NSFontDescriptor *)fontDescriptor { return [NSFontDescriptor fontDescriptorWithName:_name size:_size]; }
 - (BOOL)isFixedPitch { return _fixed; }
@@ -326,10 +334,13 @@ static NSAppearance *g_current;
 - (void)dealloc { [_o release]; [super dealloc]; }
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
 - (NSTextAlignment)alignment { return _a; } - (CGFloat)location { return _l; } - (NSDictionary *)options { return _o ?: @{}; }
+/* CoreText distinguishes an omitted options dictionary from empty. Keep
+ * the existing AppKit public getter's empty-dictionary convenience. */
+- (NSDictionary *)_mwTextTabOptionsOrNil { return _o; }
 @end
 @implementation NSParagraphStyle
 + (NSParagraphStyle *)defaultParagraphStyle { static NSParagraphStyle *p; if (!p) p = [[NSParagraphStyle alloc] init]; return p; }
-- (instancetype)init { if ((self = [super init])) { _alignment = NSTextAlignmentNatural; _lineBreakMode = NSLineBreakByWordWrapping; _baseWritingDirection = -1; } return self; }
+- (instancetype)init { if ((self = [super init])) { _alignment = NSTextAlignmentNatural; _lineBreakMode = NSLineBreakByWordWrapping; _baseWritingDirection = -1; _ctMaximumLineSpacing=CGFLOAT_MAX; } return self; }
 - (void)dealloc { [_tabStops release]; [super dealloc]; }
 - (NSTextAlignment)alignment { return _alignment; }
 - (NSLineBreakMode)lineBreakMode { return _lineBreakMode; }
@@ -340,7 +351,13 @@ static NSAppearance *g_current;
 - (NSInteger)baseWritingDirection { return _baseWritingDirection; } - (NSInteger)lineBreakStrategy { return _lineBreakStrategy; }
 - (NSArray *)tabStops { return _tabStops ?: @[]; }
 - (BOOL)allowsDefaultTighteningForTruncation { return _allowsDefaultTighteningForTruncation; }
+- (CGFloat)_mwMinimumLineSpacing { return _ctMinimumLineSpacing; }
+- (CGFloat)_mwMaximumLineSpacing { return _ctMaximumLineSpacing; }
+- (CGFloat)_mwLineSpacingAdjustment { return _ctLineSpacingAdjustment; }
 - (void)_mwCopyFrom:(NSParagraphStyle *)p {
+    if(p==self)return;
+    _ctMinimumLineSpacing=p->_ctMinimumLineSpacing; _ctMaximumLineSpacing=p->_ctMaximumLineSpacing;
+    _ctLineSpacingAdjustment=p->_ctLineSpacingAdjustment;
     _alignment = p->_alignment; _lineBreakMode = p->_lineBreakMode; _baseWritingDirection = p->_baseWritingDirection; _lineBreakStrategy = p->_lineBreakStrategy;
     _lineSpacing = p->_lineSpacing; _paragraphSpacing = p->_paragraphSpacing; _paragraphSpacingBefore = p->_paragraphSpacingBefore; _headIndent = p->_headIndent;
     _tailIndent = p->_tailIndent; _firstLineHeadIndent = p->_firstLineHeadIndent; _minimumLineHeight = p->_minimumLineHeight; _maximumLineHeight = p->_maximumLineHeight;
@@ -355,6 +372,9 @@ static NSAppearance *g_current;
     minimumLineHeight, maximumLineHeight, lineHeightMultiple, hyphenationFactor, defaultTabInterval, baseWritingDirection, lineBreakStrategy, tabStops,
     allowsDefaultTighteningForTruncation;
 - (void)setAlignment:(NSTextAlignment)a { _alignment = a; } - (void)setLineBreakMode:(NSLineBreakMode)m { _lineBreakMode = m; }
+- (void)_mwSetMinimumLineSpacing:(CGFloat)v { if(isfinite(v)&&v>=0)_ctMinimumLineSpacing=v; }
+- (void)_mwSetMaximumLineSpacing:(CGFloat)v { if(isfinite(v)&&v>=0)_ctMaximumLineSpacing=v; }
+- (void)_mwSetLineSpacingAdjustment:(CGFloat)v { if(isfinite(v))_ctLineSpacingAdjustment=v; }
 - (void)setLineSpacing:(CGFloat)v { _lineSpacing = v; } - (void)setParagraphSpacing:(CGFloat)v { _paragraphSpacing = v; }
 - (void)setParagraphSpacingBefore:(CGFloat)v { _paragraphSpacingBefore = v; } - (void)setHeadIndent:(CGFloat)v { _headIndent = v; }
 - (void)setTailIndent:(CGFloat)v { _tailIndent = v; } - (void)setFirstLineHeadIndent:(CGFloat)v { _firstLineHeadIndent = v; }
@@ -958,14 +978,21 @@ SET_VAL(LineBreakMode, _lineBreakMode, NSLineBreakMode)
 - (void)endEditing:(NSText *)t { }
 @end
 
+#include "button_content_layout.h"
+#include "button_state_model.h"
+_Static_assert((unsigned)NSNoImage==MWButtonNoImage && (unsigned)NSImageOnly==MWButtonImageOnly &&
+    (unsigned)NSImageLeft==MWButtonImageLeft && (unsigned)NSImageRight==MWButtonImageRight &&
+    (unsigned)NSImageBelow==MWButtonImageBelow && (unsigned)NSImageAbove==MWButtonImageAbove &&
+    (unsigned)NSImageOverlaps==MWButtonImageOverlaps && (unsigned)NSImageLeading==MWButtonImageLeading &&
+    (unsigned)NSImageTrailing==MWButtonImageTrailing,"button position enum contract");
 @implementation NSButton { NSButtonType _type; }
 + (instancetype)buttonWithTitle:(NSString *)t target:(id)tg action:(SEL)a {
     NSButton *b = [[[self alloc] initWithFrame:NSZeroRect] autorelease];
     b.title = t; b.target = tg; b.action = a; b.bezelStyle = NSBezelStyleRounded; [b sizeToFit];
     return b;
 }
-+ (instancetype)buttonWithImage:(NSImage *)i target:(id)tg action:(SEL)a { NSButton *b = [self buttonWithTitle:@"" target:tg action:a]; b.image = i; [b sizeToFit]; return b; }
-+ (instancetype)buttonWithTitle:(NSString *)t image:(NSImage *)i target:(id)tg action:(SEL)a { NSButton *b = [self buttonWithTitle:t target:tg action:a]; b.image = i; [b sizeToFit]; return b; }
++ (instancetype)buttonWithImage:(NSImage *)i target:(id)tg action:(SEL)a { NSButton *b = [self buttonWithTitle:@"" target:tg action:a]; b.image = i; b.imagePosition=NSImageOnly; [b sizeToFit]; return b; }
++ (instancetype)buttonWithTitle:(NSString *)t image:(NSImage *)i target:(id)tg action:(SEL)a { NSButton *b = [self buttonWithTitle:t target:tg action:a]; b.image = i; b.imagePosition=NSImageLeading; [b sizeToFit]; return b; }
 + (instancetype)checkboxWithTitle:(NSString *)t target:(id)tg action:(SEL)a { NSButton *b = [self buttonWithTitle:t target:tg action:a]; [b setButtonType:NSButtonTypeSwitch]; [b sizeToFit]; return b; }
 + (instancetype)radioButtonWithTitle:(NSString *)t target:(id)tg action:(SEL)a { NSButton *b = [self buttonWithTitle:t target:tg action:a]; [b setButtonType:NSButtonTypeRadio]; [b sizeToFit]; return b; }
 - (instancetype)initWithFrame:(NSRect)r { if ((self = [super initWithFrame:r])) { _title = @"Button"; _bordered = YES; _keyEquivalent = @""; _keyEquivalentModifierMask = 0; } return self; }
@@ -980,18 +1007,60 @@ SET_VAL(LineBreakMode, _lineBreakMode, NSLineBreakMode)
 - (void)setImage:(NSImage *)i { [i retain]; [_image release]; _image = i; [self invalidateIntrinsicContentSize]; self.needsDisplay = YES; }
 SET_OBJ(ContentTintColor, _contentTintColor, NSColor *)
 SET_OBJ(BezelColor, _bezelColor, NSColor *)
-SET_VAL(State, _state, NSControlStateValue)
+- (BOOL)_mwOrdinaryButtonValue {
+    /* A pop-up carries its own selected item model. The existing pressure
+       controls also have distinct value semantics; leave those untouched. */
+    return ![self isKindOfClass:[NSPopUpButton class]] &&
+        _type!=NSButtonTypeAccelerator && _type!=NSButtonTypeMultiLevelAccelerator;
+}
+- (void)setState:(NSControlStateValue)s {
+    NSControlStateValue normalized=[self _mwOrdinaryButtonValue] ?
+        (NSControlStateValue)mw_button_state_integer((long)s,_allowsMixedState):s;
+    if (_state!=normalized) { _state=normalized; self.needsDisplay=YES; }
+}
+- (void)setAllowsMixedState:(BOOL)allow {
+    if (_allowsMixedState==allow) return;
+    _allowsMixedState=allow;
+    if ([self _mwOrdinaryButtonValue]) self.state=_state;
+    self.needsDisplay=YES;
+}
 SET_VAL(Bordered, _bordered, BOOL)
 SET_VAL(Transparent, _transparent, BOOL)
-SET_VAL(ImagePosition, _imagePosition, NSInteger)
+- (void)setImagePosition:(NSInteger)p {
+    if (_imagePosition==p) return;
+    _imagePosition=p; [self invalidateIntrinsicContentSize]; self.needsDisplay=YES;
+}
+SET_VAL(ImageHugsTitle, _imageHugsTitle, BOOL)
 - (NSString *)stringValue { return [NSString stringWithFormat:@"%ld", (long)_state]; }
 - (NSInteger)integerValue { return _state; }
 - (int)intValue { return (int)_state; }
 - (void)setIntValue:(int)v { self.state = v; }
 - (void)setIntegerValue:(NSInteger)v { self.state = v; }
+- (id)objectValue {
+    if (![self _mwOrdinaryButtonValue]) return [super objectValue];
+    return _state==NSControlStateValueMixed ? @(-1) : [NSNumber numberWithBool:_state==NSControlStateValueOn];
+}
+- (void)setObjectValue:(id)v {
+    if (![self _mwOrdinaryButtonValue]) { [super setObjectValue:v]; return; }
+    self.state=v ? ([v respondsToSelector:@selector(intValue)]?[v intValue]:1):0;
+}
+- (double)doubleValue { return [self _mwOrdinaryButtonValue]?(double)_state:[super doubleValue]; }
+- (float)floatValue { return [self _mwOrdinaryButtonValue]?(float)_state:[super floatValue]; }
+- (void)setDoubleValue:(double)v {
+    if (![self _mwOrdinaryButtonValue]) { [super setDoubleValue:v]; return; }
+    self.state=(NSControlStateValue)mw_button_state_numeric(v,_allowsMixedState);
+}
+- (void)setFloatValue:(float)v {
+    if (![self _mwOrdinaryButtonValue]) { [super setFloatValue:v]; return; }
+    self.doubleValue=v;
+}
+- (void)setStringValue:(NSString *)v {
+    if (![self _mwOrdinaryButtonValue]) { [super setStringValue:v]; return; }
+    self.state=[v intValue];
+}
 - (void)setNextState {
     if (_type == NSButtonTypeSwitch || _type == NSButtonTypePushOnPushOff || _type == NSButtonTypeToggle || _type == NSButtonTypeOnOff)
-        self.state = (_allowsMixedState && _state == NSControlStateValueOff) ? NSControlStateValueMixed : _state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+        self.state=(NSControlStateValue)mw_button_next_state((int)_state,_allowsMixedState);
     else if (_type == NSButtonTypeRadio) {
         self.state = NSControlStateValueOn;
         /* radio buttons with the same action in the same superview form a group */
@@ -1010,13 +1079,25 @@ SET_VAL(ImagePosition, _imagePosition, NSInteger)
     return YES;
 }
 - (BOOL)_mwCheck { return _type == NSButtonTypeSwitch || _type == NSButtonTypeRadio; }
+- (NSSize)_mwButtonImageSize {
+    if (!_image || _imagePosition==NSNoImage) return NSZeroSize;
+    if ([_image respondsToSelector:@selector(_mwSymbol)] && [(id)_image _mwSymbol]) {
+        CGFloat side=cfont(self).pointSize*1.3;
+        return NSMakeSize(side,side);
+    }
+    return _image.size;
+}
 - (NSSize)intrinsicContentSize {
-    NSSize t = [_title length] ? text_size(_title, cfont(self)) : NSZeroSize;
-    if ([self _mwCheck]) return NSMakeSize(ceil(t.width) + 22, 18);
-    CGFloat iw = _image ? fmax(_image.size.width, 16) : 0, gap = iw > 0 && t.width > 0 ? 4 : 0;
-    CGFloat h = self.controlSize == NSControlSizeSmall ? 19 : self.controlSize == NSControlSizeMini ? 16 : 21;
-    if (!_bordered && _image && !t.width) return NSMakeSize(iw + 4, fmax(_image.size.height, 16) + 4);
-    return NSMakeSize(ceil(iw + gap + t.width) + (t.width > 0 ? 24 : 10), h);
+    NSSize t = [_title length] ? text_size(_title,cfont(self)) : NSZeroSize;
+    if ([self _mwCheck]) return NSMakeSize(ceil(t.width)+22,18);
+    NSSize i=[self _mwButtonImageSize];
+    MWButtonSize n=mw_button_natural((MWButtonSize){i.width,i.height},(MWButtonSize){t.width,t.height},(unsigned)_imagePosition,4);
+    BOOL titleShown=_imagePosition!=NSImageOnly && t.width>0 && t.height>0;
+    CGFloat h=self.controlSize==NSControlSizeSmall?19:self.controlSize==NSControlSizeMini?16:21;
+    BOOL imageShown=i.width>0 && i.height>0;
+    CGFloat width=mw_button_fitting_width(n,titleShown,imageShown,_bordered);
+    if (!_bordered && imageShown && !titleShown) return NSMakeSize(width,ceil(n.h)+4);
+    return NSMakeSize(width,fmax(h,ceil(n.h)+4));
 }
 - (void)drawRect:(NSRect)r {
     if (_transparent) return;
@@ -1050,7 +1131,8 @@ SET_VAL(ImagePosition, _imagePosition, NSInteger)
                         NSLineBreakByTruncatingTail, NO, YES);
         return;
     }
-    CGFloat ch = fmin(b.size.height, self.controlSize == NSControlSizeMini ? 16 : self.controlSize == NSControlSizeSmall ? 19 : 22);
+    CGFloat ch = fmin(b.size.height,fmax(self.intrinsicContentSize.height,
+                    self.controlSize==NSControlSizeMini?16:self.controlSize==NSControlSizeSmall?19:22));
     NSRect bezel = _bordered ? NSInsetRect(center_rect(b, b.size.width, ch), 1, 0) : b;
     if (_bordered) {
         BOOL deflt = [_keyEquivalent isEqualToString:@"\r"];
@@ -1061,17 +1143,17 @@ SET_VAL(ImagePosition, _imagePosition, NSInteger)
         if (deflt && en) text = [NSColor whiteColor];   /* on the accent color */
     } else if (self.isHighlighted) text = [text colorWithAlphaComponent:text.alphaComponent * 0.6];
     NSColor *content = _contentTintColor ? (en ? _contentTintColor : [_contentTintColor colorWithAlphaComponent:0.3]) : text;
-    NSString *title = _imagePosition == NSImageOnly ? @"" : _title;
-    CGFloat tw = [title length] ? text_size(title, f).width : 0;
-    NSSize is = _image ? _image.size : NSZeroSize;
-    if (_image && [_image respondsToSelector:@selector(_mwSymbol)] && [(id)_image _mwSymbol]) { /* symbols scale with the control */
-        CGFloat side = fmin(fmin(bezel.size.width, bezel.size.height) - 4, f.pointSize * 1.3);
-        is = NSMakeSize(side, side);
-    }
-    CGFloat gap = _image && tw > 0 ? 4 : 0, total = is.width + gap + tw, x = bezel.origin.x + (bezel.size.width - total) / 2;
-    if (_image) mw_draw_image(_image, NSMakeRect(round(x), bezel.origin.y + (bezel.size.height - is.height) / 2, is.width, is.height), content, 1);
-    if (tw > 0) mw_draw_text_in(title, NSMakeRect(x + is.width + gap, bezel.origin.y, tw + 1, bezel.size.height), f, content, NSTextAlignmentLeft,
-                                NSLineBreakByClipping, NO, YES);
+    NSString *title=_imagePosition==NSImageOnly?@"":_title;
+    NSSize ts=[title length]?text_size(title,f):NSZeroSize, is=[self _mwButtonImageSize];
+    CGFloat pad=mw_button_horizontal_padding(ts.width>0&&ts.height>0,is.width>0&&is.height>0,_bordered);
+    MWButtonRect inner=mw_button_inset((MWButtonRect){bezel.origin.x,bezel.origin.y,bezel.size.width,bezel.size.height},pad,2);
+    MWButtonContents arranged=mw_button_place(inner,
+        (MWButtonSize){is.width,is.height},(MWButtonSize){ts.width,ts.height},(unsigned)_imagePosition,4,
+        self.imageHugsTitle,self.isFlipped,self.userInterfaceLayoutDirection==NSUserInterfaceLayoutDirectionRightToLeft);
+    MWButtonRect ir=arranged.image,tr=arranged.title;
+    if (_image && ir.w>0 && ir.h>0) mw_draw_image(_image,NSMakeRect(ir.x,ir.y,ir.w,ir.h),content,1);
+    if (tr.w>0 && tr.h>0) mw_draw_text_in(title,NSMakeRect(tr.x,tr.y,tr.w,tr.h),f,content,NSTextAlignmentCenter,
+                                          NSLineBreakByClipping,NO,YES);
 }
 @end
 
@@ -1252,7 +1334,80 @@ SET_VAL(Bordered, _bordered, BOOL)
 @implementation NSSecureTextField
 - (NSString *)_mwShownString { return mw_dots([self.stringValue length]); }
 @end
-@implementation NSSearchField @end
+@implementation NSComboBox
++ (Class)cellClass { return [NSComboBoxCell class]; }
+- (instancetype)initWithFrame:(NSRect)r {
+    if ((self = [super initWithFrame:r])) {
+        NSComboBoxCell *cell = [[[self class] cellClass] new];
+        self.cell = cell; [cell release];
+    }
+    return self;
+}
+- (void)dealloc {
+    if (self.cell.controlView == self) self.cell.controlView = nil;
+    [super dealloc];
+}
+- (void)setCell:(NSCell *)cell {
+    if (cell == [super cell]) return;
+    if ([super cell].controlView == self) [super cell].controlView = nil;
+    [super setCell:cell]; cell.controlView = self;
+}
+- (NSComboBoxCell *)_mwComboCell {
+    if (!self.cell) {
+        NSComboBoxCell *cell = [[[self class] cellClass] new];
+        self.cell = cell; [cell release];
+    }
+    return [self.cell isKindOfClass:[NSComboBoxCell class]] ? (NSComboBoxCell *)self.cell : nil;
+}
+- (NSInteger)numberOfItems { return [self _mwComboCell].numberOfItems; }
+- (NSInteger)indexOfSelectedItem { NSComboBoxCell *cell=[self _mwComboCell]; return cell?cell.indexOfSelectedItem:-1; }
+- (NSArray *)objectValues { return [self _mwComboCell].objectValues ?: @[]; }
+- (id)objectValueOfSelectedItem { return [self _mwComboCell].objectValueOfSelectedItem; }
+- (void)addItemWithObjectValue:(id)value { [[self _mwComboCell] addItemWithObjectValue:value]; }
+- (void)addItemsWithObjectValues:(NSArray *)values { [[self _mwComboCell] addItemsWithObjectValues:values]; }
+- (void)insertItemWithObjectValue:(id)value atIndex:(NSInteger)index { [[self _mwComboCell] insertItemWithObjectValue:value atIndex:index]; }
+- (void)removeItemWithObjectValue:(id)value { [[self _mwComboCell] removeItemWithObjectValue:value]; }
+- (void)removeItemAtIndex:(NSInteger)index { [[self _mwComboCell] removeItemAtIndex:index]; }
+- (void)removeAllItems { [[self _mwComboCell] removeAllItems]; }
+- (id)itemObjectValueAtIndex:(NSInteger)index { return [[self _mwComboCell] itemObjectValueAtIndex:index]; }
+- (NSInteger)indexOfItemWithObjectValue:(id)value { NSComboBoxCell *cell=[self _mwComboCell]; return cell?[cell indexOfItemWithObjectValue:value]:NSNotFound; }
+- (void)selectItemAtIndex:(NSInteger)index { [[self _mwComboCell] selectItemAtIndex:index]; }
+- (void)selectItemWithObjectValue:(id)value { [[self _mwComboCell] selectItemWithObjectValue:value]; }
+- (void)deselectItemAtIndex:(NSInteger)index { [[self _mwComboCell] deselectItemAtIndex:index]; }
+@end
+@implementation NSSearchField
++ (Class)cellClass { return [NSSearchFieldCell class]; }
+- (instancetype)initWithFrame:(NSRect)r {
+    if ((self = [super initWithFrame:r])) {
+        NSSearchFieldCell *cell = [[[self class] cellClass] new];
+        self.cell = cell;
+        [cell release];
+    }
+    return self;
+}
+- (void)dealloc {
+    if (self.cell.controlView == self) self.cell.controlView = nil;
+    [super dealloc];
+}
+- (void)setCell:(NSCell *)cell {
+    if (cell == [super cell]) return;
+    if ([super cell].controlView == self) [super cell].controlView = nil;
+    [super setCell:cell];
+    cell.controlView = self;
+}
+- (NSSearchFieldCell *)_mwSearchCell {
+    if (!self.cell) {
+        NSSearchFieldCell *cell = [[[self class] cellClass] new];
+        self.cell = cell;
+        [cell release];
+    }
+    return [self.cell isKindOfClass:[NSSearchFieldCell class]] ? (NSSearchFieldCell *)self.cell : nil;
+}
+- (NSInteger)maximumRecents { NSSearchFieldCell *cell = [self _mwSearchCell]; return cell ? cell.maximumRecents : 10; }
+- (void)setMaximumRecents:(NSInteger)n { [self _mwSearchCell].maximumRecents = n; }
+- (NSArray<NSString *> *)recentSearches { return [self _mwSearchCell].recentSearches ?: @[]; }
+- (void)setRecentSearches:(NSArray<NSString *> *)items { [self _mwSearchCell].recentSearches = items; }
+@end
 
 @implementation NSSegmentedControl { NSMutableArray *_labels, *_widths, *_tags, *_images, *_enabledSegs; NSMutableArray *_sel; NSInteger _pressed; }
 + (instancetype)segmentedControlWithLabels:(NSArray *)l trackingMode:(NSSegmentSwitchTracking)m target:(id)t action:(SEL)a {
@@ -1538,47 +1693,143 @@ SET_OBJ(TrackFillColor, _trackFillColor, NSColor *)
 }
 @end
 
+/* Store the selected menu item, not its mutable ordinal. The latter is
+ * derived from the current menu; callers can insert, delete or reorder
+ * entries without silently moving a selection to the wrong command. */
+static char popupSelectionKey;
 @implementation NSPopUpButton
-- (instancetype)initWithFrame:(NSRect)r pullsDown:(BOOL)f { if ((self = [super initWithFrame:r])) { _pullsDown = f; _autoenablesItems = YES; self.menu = [[[NSMenu alloc] init] autorelease]; objc_setAssociatedObject(self, "mw_sel", @(-1), 1); } return self; }
+@synthesize pullsDown = _pullsDown;
+@synthesize autoenablesItems = _autoenablesItems;
+@synthesize altersStateOfSelectedItem = _altersStateOfSelectedItem;
+- (instancetype)initWithFrame:(NSRect)r pullsDown:(BOOL)f {
+    if ((self = [super initWithFrame:r])) {
+        _pullsDown = f; _autoenablesItems = YES; _altersStateOfSelectedItem = YES;
+        self.menu = [[[NSMenu alloc] init] autorelease];
+    }
+    return self;
+}
 - (instancetype)initWithFrame:(NSRect)r { return [self initWithFrame:r pullsDown:NO]; }
 + (instancetype)popUpButtonWithMenu:(NSMenu *)m target:(id)t action:(SEL)a { NSPopUpButton *b = [[[self alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease]; b.menu = m; b.target = t; b.action = a; if (m.numberOfItems) [b selectItemAtIndex:0]; [b sizeToFit]; return b; }
 + (instancetype)pullDownButtonWithTitle:(NSString *)t menu:(NSMenu *)m { NSPopUpButton *b = [[[self alloc] initWithFrame:NSZeroRect pullsDown:YES] autorelease]; b.menu = m; b.title = t; [b sizeToFit]; return b; }
-- (void)setMenu:(NSMenu *)m { if (m == _menu) return; [_menu release]; _menu = [m retain]; if (m) objc_setAssociatedObject(m, "mw_popup", @YES, 1); }   /* item_valid in menu.m */
-- (void)dealloc { [_menu release]; [super dealloc]; }
-- (NSInteger)_sel { return [objc_getAssociatedObject(self, "mw_sel") integerValue]; }
-- (NSInteger)numberOfItems { return _menu.numberOfItems; }
-- (NSInteger)indexOfSelectedItem { return [self _sel]; }
-- (NSArray *)itemArray { return _menu.itemArray; }
-- (NSArray *)itemTitles { NSMutableArray *a = [NSMutableArray array]; for (NSMenuItem *i in _menu.itemArray) [a addObject:i.title]; return a; }
-- (NSMenuItem *)selectedItem { return [self _sel] >= 0 && [self _sel] < _menu.numberOfItems ? [_menu itemAtIndex:[self _sel]] : nil; }
-- (NSMenuItem *)lastItem { return [_menu.itemArray lastObject]; }
-- (NSString *)titleOfSelectedItem { return self.selectedItem.title; }
-- (NSInteger)selectedTag { return self.selectedItem.tag; }
-- (void)addItemWithTitle:(NSString *)t { [_menu addItemWithTitle:t action:NULL keyEquivalent:@""]; if ([self _sel] < 0) [self selectItemAtIndex:0]; [self invalidateIntrinsicContentSize]; }
-- (void)addItemsWithTitles:(NSArray *)t { for (NSString *s in t) [self addItemWithTitle:s]; }
-- (void)insertItemWithTitle:(NSString *)t atIndex:(NSInteger)i { [_menu insertItemWithTitle:t action:NULL keyEquivalent:@"" atIndex:i]; [self invalidateIntrinsicContentSize]; }
-- (void)removeItemWithTitle:(NSString *)t { [_menu removeItem:[_menu itemWithTitle:t]]; }
-- (void)removeItemAtIndex:(NSInteger)i { [_menu removeItemAtIndex:i]; }
-- (void)removeAllItems { [_menu removeAllItems]; objc_setAssociatedObject(self, "mw_sel", @(-1), 1); self.needsDisplay = YES; }
-- (void)selectItem:(NSMenuItem *)i { [self selectItemAtIndex:[_menu indexOfItem:i]]; }
-- (void)selectItemAtIndex:(NSInteger)i {
-    objc_setAssociatedObject(self, "mw_sel", @(i), 1);
-    for (NSMenuItem *m in _menu.itemArray) m.state = NSControlStateValueOff;
-    if (i >= 0 && i < _menu.numberOfItems) [_menu itemAtIndex:i].state = NSControlStateValueOn;
-    if (!_pullsDown && i >= 0 && i < _menu.numberOfItems) self.title = [_menu itemAtIndex:i].title;
+- (void)setMenu:(NSMenu *)m {
+    if (m == _menu) return;
+    [m retain];
+    [self selectItem:nil];
+    [_menu release]; _menu = m;
+    if (m) objc_setAssociatedObject(m, "mw_popup", @YES, 1); /* item_valid in menu.m */
+    if (m) _autoenablesItems = m.autoenablesItems;
+    [self synchronizeTitleAndSelectedItem];
+}
+- (void)dealloc { objc_setAssociatedObject(self, &popupSelectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [_menu release]; [super dealloc]; }
+- (BOOL)autoenablesItems { return _menu ? _menu.autoenablesItems : _autoenablesItems; }
+- (void)setAutoenablesItems:(BOOL)f { _autoenablesItems = f; _menu.autoenablesItems = f; }
+- (void)setPullsDown:(BOOL)f {
+    if (_pullsDown == f) return;
+    /* A pull-down does not own the selected item's checkmark. Clear the
+     * old pop-up's linked mark before changing styles, without moving its
+     * selection or rewriting any other menu item's state. */
+    if (f && _altersStateOfSelectedItem) self.selectedItem.state = NSControlStateValueOff;
+    _pullsDown = f;
+    [self invalidateIntrinsicContentSize];
     self.needsDisplay = YES;
 }
-- (void)selectItemWithTitle:(NSString *)t { [self selectItemAtIndex:[_menu indexOfItemWithTitle:t]]; }
-- (BOOL)selectItemWithTag:(NSInteger)t { NSInteger i = [_menu indexOfItemWithTag:t]; if (i < 0) return NO; [self selectItemAtIndex:i]; return YES; }
+- (BOOL)altersStateOfSelectedItem { return _altersStateOfSelectedItem; }
+- (void)setAltersStateOfSelectedItem:(BOOL)f {
+    if (_altersStateOfSelectedItem == f) return;
+    _altersStateOfSelectedItem = f;
+    if (!_pullsDown) self.selectedItem.state = f ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (NSInteger)_sel {
+    NSMenuItem *item = objc_getAssociatedObject(self, &popupSelectionKey);
+    return item && _menu ? [_menu indexOfItem:item] : -1;
+}
+- (NSInteger)numberOfItems { return _menu.numberOfItems; }
+- (NSInteger)indexOfSelectedItem { return [self _sel]; }
+- (NSArray *)itemArray { return _menu.itemArray ?: @[]; }
+- (NSArray *)itemTitles { NSMutableArray *a = [NSMutableArray array]; for (NSMenuItem *i in _menu.itemArray) [a addObject:i.title]; return [[a copy] autorelease]; }
+- (NSMenuItem *)selectedItem { NSInteger i = [self _sel]; return i >= 0 ? [_menu itemAtIndex:i] : nil; }
+- (NSMenuItem *)lastItem { return [_menu.itemArray lastObject]; }
+- (NSString *)titleOfSelectedItem { return self.selectedItem.title; }
+- (NSInteger)selectedTag { NSMenuItem *item = self.selectedItem; return item ? item.tag : -1; }
+- (NSString *)title { return _pullsDown ? [super title] : (self.titleOfSelectedItem ?: @""); }
+- (void)setTitle:(NSString *)t {
+    if (_pullsDown) { [super setTitle:t]; return; }
+    /* A pop-up's title denotes its selected item. Create the choice when
+     * necessary, while updating the inherited button label internally. */
+    NSString *text = t ?: @"";
+    NSMenuItem *item = [_menu itemWithTitle:text];
+    if (!item) {
+        [self addItemWithTitle:text];
+        item = [_menu itemWithTitle:text];
+    }
+    [self selectItem:item];
+}
+- (void)addItemWithTitle:(NSString *)t { [self insertItemWithTitle:t atIndex:self.numberOfItems]; }
+- (void)addItemsWithTitles:(NSArray *)t { for (NSString *s in t) [self addItemWithTitle:s]; }
+- (void)insertItemWithTitle:(NSString *)t atIndex:(NSInteger)i {
+    if (!_menu) {
+        BOOL automatic = _autoenablesItems;
+        self.menu = [[[NSMenu alloc] init] autorelease];
+        self.autoenablesItems = automatic;
+    }
+    NSString *text = [[(t ?: @"") copy] autorelease];
+    NSMenuItem *old = [_menu itemWithTitle:text];
+    if (old) {
+        if (old == self.selectedItem) [self selectItem:nil];
+        [_menu removeItem:old];
+    }
+    [_menu insertItemWithTitle:text action:NULL keyEquivalent:@"" atIndex:i];
+    [self synchronizeTitleAndSelectedItem];
+}
+- (void)removeItemWithTitle:(NSString *)t {
+    NSMenuItem *i = [_menu itemWithTitle:t];
+    if (i) [self removeItemAtIndex:[_menu indexOfItem:i]];
+}
+- (void)removeItemAtIndex:(NSInteger)i {
+    NSMenuItem *item = [_menu itemAtIndex:i];
+    if (!item) return;
+    if (item == self.selectedItem) [self selectItem:nil];
+    [_menu removeItemAtIndex:i];
+    [self synchronizeTitleAndSelectedItem];
+}
+- (void)removeAllItems {
+    [self selectItem:nil];
+    [_menu removeAllItems];
+    [self synchronizeTitleAndSelectedItem];
+}
+- (void)selectItem:(NSMenuItem *)i {
+    if (i && (!_menu || [_menu indexOfItem:i] < 0)) i = nil;
+    NSMenuItem *old = objc_getAssociatedObject(self, &popupSelectionKey);
+    BOOL mark = !_pullsDown && _altersStateOfSelectedItem;
+    if (mark && old != i && old.menu == _menu) old.state = NSControlStateValueOff;
+    objc_setAssociatedObject(self, &popupSelectionKey, i, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (mark) i.state = NSControlStateValueOn;
+    if (!_pullsDown) [super setTitle:i.title ?: @""];
+    self.needsDisplay = YES;
+}
+- (void)selectItemAtIndex:(NSInteger)i { [self selectItem:[_menu itemAtIndex:i]]; }
+- (void)selectItemWithTitle:(NSString *)t { [self selectItem:t.length ? [_menu itemWithTitle:t] : nil]; }
+- (BOOL)selectItemWithTag:(NSInteger)t {
+    NSMenuItem *item = [_menu itemWithTag:t];
+    if (!item) return NO;
+    [self selectItem:item]; return YES;
+}
 - (NSMenuItem *)itemAtIndex:(NSInteger)i { return [_menu itemAtIndex:i]; }
 - (NSMenuItem *)itemWithTitle:(NSString *)t { return [_menu itemWithTitle:t]; }
 - (NSString *)itemTitleAtIndex:(NSInteger)i { return [_menu itemAtIndex:i].title; }
-- (NSInteger)indexOfItemWithTitle:(NSString *)t { return [_menu indexOfItemWithTitle:t]; }
-- (NSInteger)indexOfItemWithTag:(NSInteger)t { return [_menu indexOfItemWithTag:t]; }
-- (NSInteger)indexOfItem:(NSMenuItem *)i { return [_menu indexOfItem:i]; }
+- (NSInteger)indexOfItemWithTitle:(NSString *)t { return _menu ? [_menu indexOfItemWithTitle:t] : -1; }
+- (NSInteger)indexOfItemWithTag:(NSInteger)t { return _menu ? [_menu indexOfItemWithTag:t] : -1; }
+- (NSInteger)indexOfItem:(NSMenuItem *)i { return _menu ? [_menu indexOfItem:i] : -1; }
 - (NSInteger)indexOfItemWithRepresentedObject:(id)object { return _menu ? [_menu indexOfItemWithRepresentedObject:object] : -1; }
 - (NSInteger)indexOfItemWithTarget:(id)t andAction:(SEL)a { return _menu ? [_menu indexOfItemWithTarget:t andAction:a] : -1; }
-- (void)synchronizeTitleAndSelectedItem { }
+- (void)synchronizeTitleAndSelectedItem {
+    /* Do not pick a different choice for an item still in the menu. The
+     * first item is the documented fallback when selection has been lost.
+     * Retain Scion's existing explicit pull-down title convention. */
+    [self selectItem:self.selectedItem ?: [_menu itemAtIndex:0]];
+    [self invalidateIntrinsicContentSize];
+    self.needsDisplay = YES;
+}
 - (void)setNextState { }
 - (NSSize)intrinsicContentSize { CGFloat w = text_size(self.title, cfont(self)).width; for (NSMenuItem *i in _menu.itemArray) w = fmax(w, text_size(i.title, cfont(self)).width); return NSMakeSize(ceil(w) + 40, 21); }
 /* the menu opens below the button; the chosen item becomes the selection and the button sends its action */
@@ -1642,14 +1893,23 @@ SET_OBJ(TrackFillColor, _trackFillColor, NSColor *)
     mw_fill_round(NSInsetRect(self.bounds, 3, 3), 2, _color ? _color : [NSColor blackColor]);
 }
 @end
+#include "progress_indicator_geometry.h"
 @implementation NSProgressIndicator { NSTimer *_anim; BOOL _animating; }
-- (instancetype)initWithFrame:(NSRect)r { if ((self = [super initWithFrame:r])) { _maxValue = 100; _indeterminate = YES; _usesThreadedAnimation = YES; } return self; }
+- (instancetype)initWithFrame:(NSRect)r { if ((self = [super initWithFrame:r])) { _maxValue = 100; _indeterminate = YES; _usesThreadedAnimation = YES; _displayedWhenStopped = YES; } return self; }
 - (void)dealloc { [_anim invalidate]; [super dealloc]; }
 SET_VAL(DoubleValue, _doubleValue, double)
 SET_VAL(MinValue, _minValue, double)
 SET_VAL(MaxValue, _maxValue, double)
 SET_VAL(Indeterminate, _indeterminate, BOOL)
-SET_VAL(Style, _style, NSProgressIndicatorStyle)
+SET_VAL(DisplayedWhenStopped, _displayedWhenStopped, BOOL)
+- (void)setStyle:(NSProgressIndicatorStyle)s {
+    if (_style==s) return;
+    _style=s; [self invalidateIntrinsicContentSize]; self.needsDisplay=YES;
+}
+- (void)setControlSize:(NSControlSize)s {
+    if (_controlSize==s) return;
+    _controlSize=s; [self invalidateIntrinsicContentSize]; self.needsDisplay=YES;
+}
 /* animation: redraws ~30 times a second while it runs (the timer holds the view until it stops) */
 - (void)startAnimation:(id)s {
     if (_animating) return;
@@ -1661,7 +1921,13 @@ SET_VAL(Style, _style, NSProgressIndicatorStyle)
 - (void)stopAnimation:(id)s { _animating = NO; [_anim invalidate]; _anim = nil; self.needsDisplay = YES; }
 - (void)viewDidMoveToWindow { if (!self.window) [self stopAnimation:nil]; }
 - (void)incrementBy:(double)d { self.doubleValue = _doubleValue + d; }
-- (void)sizeToFit { [self setFrameSize:[self intrinsicContentSize]]; }
+- (void)sizeToFit {
+    NSSize desired=[self intrinsicContentSize], current=self.frame.size;
+    /* A bar has a recommended thickness but no intrinsic width. */
+    if (desired.width < 0) desired.width=current.width;
+    if (desired.height < 0) desired.height=current.height;
+    [self setFrameSize:desired];
+}
 - (NSSize)intrinsicContentSize {
     if (_style == NSProgressIndicatorStyleSpinning) return _controlSize == NSControlSizeSmall ? NSMakeSize(16, 16) : _controlSize == NSControlSizeMini ? NSMakeSize(10, 10) : NSMakeSize(32, 32);
     return NSMakeSize(-1, _controlSize == NSControlSizeSmall ? 12 : 20);
@@ -1685,9 +1951,11 @@ SET_VAL(Style, _style, NSProgressIndicatorStyle)
         }
         return;
     }
+    if (!(b.size.width>0 && b.size.height>0)) return;
+    if (_indeterminate && !_animating && !_displayedWhenStopped) return;
     CGFloat h = fmin(b.size.height, 6);
     NSRect track = center_rect(b, b.size.width, h);
-    mw_fill_round(track, h / 2, W(0.15));
+    mw_fill_round(track, fmin(h,track.size.width)/2, W(0.15));
     if (_indeterminate) {
         if (!_animating) return;
         CGFloat w = track.size.width * 0.3, x = track.origin.x + fmod(now * 0.6, 1.3) * track.size.width - w;
@@ -1695,16 +1963,32 @@ SET_VAL(Style, _style, NSProgressIndicatorStyle)
         if (seg.size.width > 0) mw_fill_round(seg, h / 2, [NSColor controlAccentColor]);
         return;
     }
-    double range = _maxValue - _minValue, t = range > 0 ? fmax(0, fmin(1, (_doubleValue - _minValue) / range)) : 0;
-    if (t > 0) mw_fill_round(NSMakeRect(track.origin.x, track.origin.y, fmax(h, track.size.width * t), h), h / 2, [NSColor controlAccentColor]);
+    CGFloat filled=mw_progress_fill_width(track.size.width,_doubleValue,_minValue,_maxValue);
+    if (filled>0) mw_fill_round(NSMakeRect(track.origin.x,track.origin.y,filled,h),
+                                fmin(h,filled)/2,[NSColor controlAccentColor]);
 }
 @end
+#include "image_view_layout.h"
+_Static_assert((unsigned)NSImageScaleProportionallyDown == MWImageScaleDown &&
+    (unsigned)NSImageScaleAxesIndependently == MWImageScaleStretch &&
+    (unsigned)NSImageScaleNone == MWImageScaleUnchanged &&
+    (unsigned)NSImageScaleProportionallyUpOrDown == MWImageScaleFit, "NSImageScaling layout modes");
+_Static_assert((unsigned)NSImageAlignCenter == MWImageAlignCenter &&
+    (unsigned)NSImageAlignTop == MWImageAlignTop &&
+    (unsigned)NSImageAlignTopLeft == MWImageAlignTopLeft &&
+    (unsigned)NSImageAlignTopRight == MWImageAlignTopRight &&
+    (unsigned)NSImageAlignLeft == MWImageAlignLeft &&
+    (unsigned)NSImageAlignBottom == MWImageAlignBottom &&
+    (unsigned)NSImageAlignBottomLeft == MWImageAlignBottomLeft &&
+    (unsigned)NSImageAlignBottomRight == MWImageAlignBottomRight &&
+    (unsigned)NSImageAlignRight == MWImageAlignRight, "NSImageAlignment layout modes");
 @implementation NSImageView
 + (instancetype)imageViewWithImage:(NSImage *)i { NSImageView *v = [[[self alloc] initWithFrame:NSMakeRect(0, 0, i.size.width, i.size.height)] autorelease]; v.image = i; return v; }
 - (void)dealloc { [_image release]; [_contentTintColor release]; [super dealloc]; }
 SET_OBJ(Image, _image, NSImage *)
 SET_OBJ(ContentTintColor, _contentTintColor, NSColor *)
 SET_VAL(ImageScaling, _imageScaling, NSImageScaling)
+SET_VAL(ImageAlignment, _imageAlignment, NSImageAlignment)
 - (NSSize)intrinsicContentSize { return _image ? _image.size : NSMakeSize(-1, -1); }
 - (void)mouseDown:(NSEvent *)e { }
 - (void)mouseUp:(NSEvent *)e { }
@@ -1712,23 +1996,93 @@ SET_VAL(ImageScaling, _imageScaling, NSImageScaling)
     if (!_image) return;
     NSRect b = self.bounds;
     NSSize s = _image.size;
-    if (s.width <= 0 || s.height <= 0) s = b.size;
-    CGFloat k = fmin(b.size.width / s.width, b.size.height / s.height);
-    if (_imageScaling == NSImageScaleAxesIndependently) s = b.size;
-    else if (_imageScaling == NSImageScaleProportionallyUpOrDown || (_imageScaling == NSImageScaleProportionallyDown && k < 1)) s = NSMakeSize(s.width * k, s.height * k);
-    mw_draw_image(_image, center_rect(b, s.width, s.height), _contentTintColor, self.isEnabled ? 1 : 0.5);
+    MWImageViewRect dest = mw_image_view_layout((MWImageViewRect){b.origin.x,b.origin.y,b.size.width,b.size.height},
+        s.width,s.height,(unsigned)_imageScaling,(unsigned)_imageAlignment,self.isFlipped);
+    if (dest.w <= 0 || dest.h <= 0) return;
+    mw_draw_image(_image, NSMakeRect(dest.x,dest.y,dest.w,dest.h), _contentTintColor, self.isEnabled ? 1 : 0.5);
 }
 @end
+#include "box_content_layout.h"
 @implementation NSBox
-- (instancetype)initWithFrame:(NSRect)r { if ((self = [super initWithFrame:r])) { _borderWidth = 1; NSView *c = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, r.size.width, r.size.height)]; c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; self.contentView = c; [c release]; } return self; }
+- (instancetype)initWithFrame:(NSRect)r {
+    if ((self=[super initWithFrame:r])) {
+        _borderWidth=1; _contentViewMargins=NSMakeSize(5,5);
+        NSView *c=[[NSView alloc] initWithFrame:NSZeroRect];
+        c.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
+        self.contentView=c; [c release];
+    }
+    return self;
+}
 - (void)dealloc { [_title release]; [_fillColor release]; [_borderColor release]; [_contentView release]; [super dealloc]; }
-- (void)setContentView:(NSView *)v { [_contentView removeFromSuperview]; [v retain]; [_contentView release]; _contentView = v; if (v) [self addSubview:v]; }
+- (CGFloat)_mwContentBorder {
+    if (_transparent || _boxType==NSBoxSeparator) return 0;
+    return _boxType==NSBoxCustom?fmax(0,_borderWidth):1;
+}
+- (void)_mwUpdateBoxContentFrame {
+    if (!_contentView) return;
+    NSRect b=self.bounds;
+    MWBoxRect content=mw_box_content((MWBoxRect){b.origin.x,b.origin.y,b.size.width,b.size.height},
+        _contentViewMargins.width,_contentViewMargins.height,[self _mwContentBorder]);
+    NSRect desired=NSMakeRect(content.x,content.y,content.w,content.h);
+    if (!NSEqualRects(_contentView.frame,desired)) [_contentView setFrame:desired];
+}
+- (void)setContentView:(NSView *)v {
+    if (_contentView==v) return;
+    if (v && (v==self || [self isDescendantOf:v])) {
+        [NSException raise:NSInvalidArgumentException format:@"A box cannot contain itself or its ancestor"]; return;
+    }
+    [v retain]; [_contentView removeFromSuperview]; [_contentView release]; _contentView=v;
+    if (v) { [self addSubview:v]; [self _mwUpdateBoxContentFrame]; }
+    [self invalidateIntrinsicContentSize]; self.needsDisplay=YES;
+}
+- (void)setContentViewMargins:(NSSize)m {
+    /* Merely assigning margins leaves content unchanged until resizing/fitting. */
+    _contentViewMargins=m; [self invalidateIntrinsicContentSize];
+}
+- (void)resizeSubviewsWithOldSize:(NSSize)old {
+    /* The box alone owns the content frame; other subviews retain their
+       usual autoresizing behavior. Do not resize the content twice. */
+    for (NSView *v in self.subviews) if (v!=_contentView) [v resizeWithOldSuperviewSize:old];
+    [self _mwUpdateBoxContentFrame];
+}
+- (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self _mwUpdateBoxContentFrame]; }
+- (void)setFrameFromContentFrame:(NSRect)contentFrame {
+    /* Ordinary untitled boxes; requested content frame is in superview space. */
+    MWBoxRect frame=mw_box_around((MWBoxRect){contentFrame.origin.x,contentFrame.origin.y,contentFrame.size.width,contentFrame.size.height},
+        _contentViewMargins.width,_contentViewMargins.height,[self _mwContentBorder]);
+    [self setFrame:NSMakeRect(frame.x,frame.y,frame.w,frame.h)];
+    [self _mwUpdateBoxContentFrame]; self.needsDisplay=YES;
+}
+- (void)sizeToFit {
+    NSView *c=[_contentView retain];
+    if (!c) return;
+    [self retain];
+    @try {
+        NSRect visible=c.bounds;
+        if ([c respondsToSelector:@selector(sizeToFit)]) {
+            [(id)c sizeToFit]; visible=c.bounds;
+        } else {
+            BOOL first=YES;
+            for (NSView *v in c.subviews) {
+                if (first) { visible=v.frame; first=NO; }
+                else visible=NSUnionRect(visible,v.frame);
+            }
+        }
+        if (_contentView!=c) return;
+        NSRect target=[c convertRect:visible toView:self.superview];
+        BOOL resize=c.autoresizesSubviews; c.autoresizesSubviews=NO;
+        @try {
+            [self setFrameFromContentFrame:target];
+            if (_contentView==c) [c setBounds:NSMakeRect(visible.origin.x,visible.origin.y,c.frame.size.width,c.frame.size.height)];
+        } @finally { c.autoresizesSubviews=resize; }
+    } @finally { [c release]; [self release]; }
+}
 SET_OBJ(FillColor, _fillColor, NSColor *)
 SET_OBJ(BorderColor, _borderColor, NSColor *)
-SET_VAL(BoxType, _boxType, NSBoxType)
-SET_VAL(BorderWidth, _borderWidth, CGFloat)
+- (void)setBoxType:(NSBoxType)t { _boxType=t; [self _mwUpdateBoxContentFrame]; [self invalidateIntrinsicContentSize]; self.needsDisplay=YES; }
+- (void)setBorderWidth:(CGFloat)w { _borderWidth=w; [self _mwUpdateBoxContentFrame]; self.needsDisplay=YES; }
 SET_VAL(CornerRadius, _cornerRadius, CGFloat)
-SET_VAL(Transparent, _transparent, BOOL)
+- (void)setTransparent:(BOOL)b { _transparent=b; [self _mwUpdateBoxContentFrame]; self.needsDisplay=YES; }
 - (NSSize)intrinsicContentSize { return _boxType == NSBoxSeparator ? NSMakeSize(-1, 1) : NSMakeSize(-1, -1); }
 - (void)drawRect:(NSRect)r {
     if (_transparent) return;
@@ -2159,13 +2513,14 @@ MOVE(pageDown, (void)h, [self _mwPage:1])
 @end
 
 /* ---------------------------------------------------------------- NSStackView: lays its arranged views out in a row or column */
+#include "stack_axis_layout.h"
 @implementation NSStackView { NSMutableArray *_arranged; NSMapTable *_custom; }
 + (instancetype)stackViewWithViews:(NSArray *)v { NSStackView *s = [[[self alloc] initWithFrame:NSZeroRect] autorelease]; for (NSView *x in v) [s addArrangedSubview:x]; return s; }
 - (instancetype)initWithFrame:(NSRect)r {
     if ((self = [super initWithFrame:r])) {
         _arranged = [[NSMutableArray alloc] init]; _spacing = 8; _detachesHiddenViews = YES;
         _alignment = NSLayoutAttributeCenterY; _distribution = NSStackViewDistributionFill;
-        _custom = [[NSMapTable alloc] init];
+        _custom = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory capacity:0];
     }
     return self;
 }
@@ -2177,6 +2532,11 @@ MOVE(pageDown, (void)h, [self _mwPage:1])
     if (o == NSUserInterfaceLayoutOrientationHorizontal && _alignment == NSLayoutAttributeCenterX) _alignment = NSLayoutAttributeCenterY;
     self.needsLayout = YES;
 }
+- (void)setDistribution:(NSStackViewDistribution)d { if (_distribution != d) { _distribution=d; self.needsLayout=YES; } }
+- (void)setSpacing:(CGFloat)s { if (_spacing != s) { _spacing=s; [self invalidateIntrinsicContentSize]; self.needsLayout=YES; } }
+- (void)setAlignment:(NSLayoutAttribute)a { if (_alignment != a) { _alignment=a; self.needsLayout=YES; } }
+- (void)setEdgeInsets:(NSEdgeInsets)e { _edgeInsets=e; self.needsLayout=YES; }
+- (void)setDetachesHiddenViews:(BOOL)d { if (_detachesHiddenViews != d) { _detachesHiddenViews=d; self.needsLayout=YES; } }
 - (NSArray *)arrangedSubviews { return [[_arranged copy] autorelease]; }
 - (NSArray *)views { return [self arrangedSubviews]; }
 - (NSArray *)detachedViews { return @[]; }
@@ -2187,14 +2547,29 @@ MOVE(pageDown, (void)h, [self _mwPage:1])
     self.needsLayout = YES;
 }
 - (void)addArrangedSubview:(NSView *)v { [self insertArrangedSubview:v atIndex:(NSInteger)[_arranged count]]; }
-- (void)removeArrangedSubview:(NSView *)v { [_arranged removeObjectIdenticalTo:v]; self.needsLayout = YES; }
-- (void)willRemoveSubview:(NSView *)v { [_arranged removeObjectIdenticalTo:v]; }
+- (void)removeArrangedSubview:(NSView *)v {
+    if ([_arranged indexOfObjectIdenticalTo:v]==NSNotFound) return;
+    [_custom removeObjectForKey:v];
+    [_arranged removeObjectIdenticalTo:v];
+    [self invalidateIntrinsicContentSize]; self.needsLayout=YES;
+}
+- (void)willRemoveSubview:(NSView *)v {
+    [self removeArrangedSubview:v];
+    [super willRemoveSubview:v];
+}
 - (void)addView:(NSView *)v inGravity:(NSStackViewGravity)g { [self addArrangedSubview:v]; }
 - (void)insertView:(NSView *)v atIndex:(NSUInteger)i inGravity:(NSStackViewGravity)g { [self insertArrangedSubview:v atIndex:(NSInteger)i]; }
 - (void)removeView:(NSView *)v { [v removeFromSuperview]; }
 - (void)setViews:(NSArray *)v inGravity:(NSStackViewGravity)g { for (NSView *x in [[_arranged copy] autorelease]) [x removeFromSuperview]; for (NSView *x in v) [self addArrangedSubview:x]; }
 - (NSArray *)viewsInGravity:(NSStackViewGravity)g { return [self arrangedSubviews]; }
-- (void)setCustomSpacing:(CGFloat)s afterView:(NSView *)v { [_custom setObject:@(s) forKey:v]; self.needsLayout = YES; }
+- (void)setCustomSpacing:(CGFloat)s afterView:(NSView *)v {
+    if (!v || [_arranged indexOfObjectIdenticalTo:v]==NSNotFound) {
+        [NSException raise:NSInvalidArgumentException format:@"Custom spacing requires an arranged stack view"]; return;
+    }
+    if (s==NSStackViewSpacingUseDefault) [_custom removeObjectForKey:v];
+    else [_custom setObject:@(s) forKey:v];
+    [self invalidateIntrinsicContentSize]; self.needsLayout=YES;
+}
 - (CGFloat)customSpacingAfterView:(NSView *)v { NSNumber *n = [_custom objectForKey:v]; return n ? [n doubleValue] : _spacing; }
 - (void)setHuggingPriority:(NSLayoutPriority)p forOrientation:(NSLayoutConstraintOrientation)o { }
 - (void)setClippingResistancePriority:(NSLayoutPriority)p forOrientation:(NSLayoutConstraintOrientation)o { }
@@ -2210,14 +2585,17 @@ static NSSize fit(NSView *v) {
 - (NSArray *)_shown { NSMutableArray *a = [NSMutableArray array]; for (NSView *v in _arranged) if (!(v.isHidden && _detachesHiddenViews)) [a addObject:v]; return a; }
 - (NSSize)fittingSize {
     BOOL h = _orientation == NSUserInterfaceLayoutOrientationHorizontal;
-    CGFloat main = 0, cross = 0;
+    CGFloat main = 0, cross = 0, gaps = 0, largest = 0;
     NSArray *shown = [self _shown];
     for (NSUInteger i = 0; i < [shown count]; i++) {
         NSSize s = fit(shown[i]);
-        main += h ? s.width : s.height;
-        if (i + 1 < [shown count]) main += [self customSpacingAfterView:shown[i]];
+        CGFloat m = fmax(0, h ? s.width : s.height);
+        main += m; largest = fmax(largest, m);
+        if (i + 1 < [shown count]) gaps += [self customSpacingAfterView:shown[i]];
         cross = fmax(cross, h ? s.height : s.width);
     }
+    if (_distribution == NSStackViewDistributionFillEqually) main = largest * [shown count];
+    main += gaps;
     return h ? NSMakeSize(main + _edgeInsets.left + _edgeInsets.right, cross + _edgeInsets.top + _edgeInsets.bottom)
              : NSMakeSize(cross + _edgeInsets.left + _edgeInsets.right, main + _edgeInsets.top + _edgeInsets.bottom);
 }
@@ -2228,14 +2606,23 @@ static NSSize fit(NSView *v) {
     CGFloat x = _edgeInsets.left, y = _edgeInsets.top;
     CGFloat availMain = h ? b.size.width - _edgeInsets.left - _edgeInsets.right : b.size.height - _edgeInsets.top - _edgeInsets.bottom;
     CGFloat availCross = h ? b.size.height - _edgeInsets.top - _edgeInsets.bottom : b.size.width - _edgeInsets.left - _edgeInsets.right;
-    CGFloat used = 0;
-    for (NSUInteger i = 0; i < [shown count]; i++) { NSSize s = fit(shown[i]); used += h ? s.width : s.height; if (i + 1 < [shown count]) used += [self customSpacingAfterView:shown[i]]; }
-    CGFloat extra = [shown count] && (_distribution == NSStackViewDistributionFillEqually || _distribution == NSStackViewDistributionEqualSpacing) ? (availMain - used) : 0;
+    CGFloat natural = 0, gaps = 0;
+    for (NSUInteger i = 0; i < [shown count]; i++) {
+        NSSize s = fit(shown[i]); natural += fmax(0, h ? s.width : s.height);
+        if (i + 1 < [shown count]) gaps += [self customSpacingAfterView:shown[i]];
+    }
+    CGFloat used = natural + gaps;
+    CGFloat extra = [shown count] && _distribution == NSStackViewDistributionEqualSpacing ? (availMain - used) : 0;
+    /* Equal/proportional distributions divide the whole usable axis, not
+       the difference added to each view's unequal preferred size. Limits
+       from a full priority/constraint solver remain outside this layout. */
+    CGFloat availableForViews = fmax(0, availMain - gaps);
     for (NSUInteger i = 0; i < [shown count]; i++) {
         NSView *v = shown[i];
         NSSize s = fit(v);
         CGFloat m = h ? s.width : s.height, c = h ? s.height : s.width;
-        if (_distribution == NSStackViewDistributionFillEqually) m += extra / [shown count];
+        if (_distribution == NSStackViewDistributionFillEqually || _distribution == NSStackViewDistributionFillProportionally)
+            m = mw_stack_axis_size(availableForViews, [shown count], m, natural, _distribution == NSStackViewDistributionFillProportionally);
         if (_distribution == NSStackViewDistributionFill && i + 1 == [shown count] && availMain > used) m += availMain - used; /* the last one stretches */
         BOOL fillCross = (h && (_alignment == NSLayoutAttributeTop || _alignment == NSLayoutAttributeBottom) && NO) || _alignment == NSLayoutAttributeWidth || _alignment == NSLayoutAttributeHeight;
         if (fillCross) c = availCross;
@@ -2251,27 +2638,89 @@ static NSSize fit(NSView *v) {
 @end
 
 /* ---------------------------------------------------------------- NSGridView: rows x columns, sized to the cells' contents */
-@implementation NSGridCell
-@synthesize column = _column, row = _row;
-+ (NSView *)emptyContentView { static NSView *v; if (!v) v = [[NSView alloc] initWithFrame:NSZeroRect]; return v; }
-- (void)dealloc { [_contentView release]; [_customPlacementConstraints release]; [super dealloc]; }
-- (void)_mwSetColumn:(NSGridColumn *)c row:(NSGridRow *)r { _column = c; _row = r; }
-@end
+#include "grid_line_layout.h"
 @interface NSGridColumn () { @public NSGridView *_grid; } @end
 @interface NSGridRow () { @public NSGridView *_grid; } @end
 @interface NSGridView () { @public NSMutableArray *_rows, *_cols, *_cells; /* _cells: rows of NSGridCell */ } @end
+@implementation NSGridCell { BOOL _gridSuppressed, _hiddenBeforeGrid; }
+@synthesize column = _column, row = _row;
++ (NSView *)emptyContentView { static NSView *v; if (!v) v = [[NSView alloc] initWithFrame:NSZeroRect]; return v; }
+- (void)dealloc { [_contentView release]; [_customPlacementConstraints release]; [super dealloc]; }
+- (void)_mwSetSuppressedByGrid:(BOOL)suppressed {
+    if (!_contentView) { _gridSuppressed=NO; return; }
+    if (suppressed) {
+        if (!_gridSuppressed) { _hiddenBeforeGrid=_contentView.isHidden; _gridSuppressed=YES; }
+        if (!_contentView.isHidden) _contentView.hidden=YES;
+    } else if (_gridSuppressed) {
+        BOOL previous=_hiddenBeforeGrid; _gridSuppressed=NO;
+        if (_contentView.isHidden!=previous) _contentView.hidden=previous;
+    }
+}
+- (BOOL)_mwContentExplicitlyHidden { return _gridSuppressed ? _hiddenBeforeGrid : _contentView.isHidden; }
+- (void)_mwSetColumn:(NSGridColumn *)c row:(NSGridRow *)r {
+    if (!c || !r) [self _mwSetSuppressedByGrid:NO];
+    _column = c; _row = r;
+}
+- (NSGridView *)_mwGrid { return _row ? _row->_grid : nil; }
+- (void)setContentView:(NSView *)v {
+    if (v==[NSGridCell emptyContentView]) v=nil;
+    if (_contentView==v) return;
+    NSGridView *grid=[self _mwGrid];
+    if (grid && v && (v==grid || [grid isDescendantOf:v])) {
+        [NSException raise:NSInvalidArgumentException format:@"Grid cell cannot contain its grid or an ancestor"]; return;
+    }
+    if (grid && v && [v.superview isKindOfClass:[NSGridView class]] && v.superview!=grid) {
+        NSGridCell *foreign=[(NSGridView *)v.superview cellForView:v];
+        if (foreign.contentView==v) {
+            [NSException raise:NSInvalidArgumentException format:@"Content view belongs to another grid cell"]; return;
+        }
+    }
+    [self retain]; [grid retain]; [v retain];
+    [self _mwSetSuppressedByGrid:NO];
+    /* A view cannot occupy two cells in the same grid. Preserve one
+       attached owner by emptying its prior slot before attaching here. */
+    NSGridCell *prior=grid && v ? [grid cellForView:v] : nil;
+    if (prior && prior!=self && prior.contentView==v) prior.contentView=nil;
+    NSView *old=_contentView; _contentView=[v retain];
+    if (grid && old.superview==grid) [old removeFromSuperview];
+    [old release];
+    if (grid && [self _mwGrid]==grid && _contentView==v && v && v.superview!=grid) {
+        [grid addSubview:v];
+        /* An ordinary subclass can update a cell while moving a view.
+           Don't leave an obsolete attachment behind. */
+        if ((_contentView!=v || [self _mwGrid]!=grid) && v.superview==grid && ![grid cellForView:v])
+            [v removeFromSuperview];
+    }
+    if ([self _mwGrid]==grid && _contentView==v && grid)
+        [self _mwSetSuppressedByGrid:_row.isHidden || _column.isHidden];
+    grid.needsLayout=YES;
+    [v release]; [grid release]; [self release];
+}
+- (void)setXPlacement:(NSGridCellPlacement)p { if (_xPlacement!=p) { _xPlacement=p; [self _mwGrid].needsLayout=YES; } }
+- (void)setYPlacement:(NSGridCellPlacement)p { if (_yPlacement!=p) { _yPlacement=p; [self _mwGrid].needsLayout=YES; } }
+@end
 @implementation NSGridColumn
-- (NSInteger)numberOfCells { return (NSInteger)[_grid->_rows count]; }
+- (instancetype)init { if ((self=[super init])) _width=NSGridViewSizeForContent; return self; }
+- (NSGridView *)gridView { return _grid; }
+- (NSInteger)numberOfCells { return _grid ? (NSInteger)[_grid->_rows count] : 0; }
 - (NSGridCell *)cellAtIndex:(NSInteger)i { return [_grid cellAtColumnIndex:[_grid indexOfColumn:self] rowIndex:i]; }
 - (void)mergeCellsInRange:(NSRange)r { }
 - (void)setWidth:(CGFloat)w { _width = w; _grid.needsLayout = YES; }
+- (void)setLeadingPadding:(CGFloat)p { if (_leadingPadding!=p) { _leadingPadding=p; _grid.needsLayout=YES; } }
+- (void)setTrailingPadding:(CGFloat)p { if (_trailingPadding!=p) { _trailingPadding=p; _grid.needsLayout=YES; } }
+- (void)setXPlacement:(NSGridCellPlacement)p { if (_xPlacement!=p) { _xPlacement=p; _grid.needsLayout=YES; } }
 - (void)setHidden:(BOOL)h { _hidden = h; _grid.needsLayout = YES; }
 @end
 @implementation NSGridRow
-- (NSInteger)numberOfCells { return (NSInteger)[_grid->_cols count]; }
+- (instancetype)init { if ((self=[super init])) _height=NSGridViewSizeForContent; return self; }
+- (NSGridView *)gridView { return _grid; }
+- (NSInteger)numberOfCells { return _grid ? (NSInteger)[_grid->_cols count] : 0; }
 - (NSGridCell *)cellAtIndex:(NSInteger)i { return [_grid cellAtColumnIndex:i rowIndex:[_grid indexOfRow:self]]; }
 - (void)mergeCellsInRange:(NSRange)r { }
 - (void)setHeight:(CGFloat)h { _height = h; _grid.needsLayout = YES; }
+- (void)setTopPadding:(CGFloat)p { if (_topPadding!=p) { _topPadding=p; _grid.needsLayout=YES; } }
+- (void)setBottomPadding:(CGFloat)p { if (_bottomPadding!=p) { _bottomPadding=p; _grid.needsLayout=YES; } }
+- (void)setYPlacement:(NSGridCellPlacement)p { if (_yPlacement!=p) { _yPlacement=p; _grid.needsLayout=YES; } }
 - (void)setHidden:(BOOL)h { _hidden = h; _grid.needsLayout = YES; }
 @end
 @implementation NSGridView
@@ -2289,8 +2738,17 @@ static NSSize fit(NSView *v) {
     }
     return self;
 }
-- (void)dealloc { [_rows release]; [_cols release]; [_cells release]; [super dealloc]; }
+- (void)dealloc {
+    for (NSArray *row in _cells) for (NSGridCell *cell in row) [cell _mwSetColumn:nil row:nil];
+    for (NSGridRow *row in _rows) row->_grid=nil;
+    for (NSGridColumn *col in _cols) col->_grid=nil;
+    [_cells release]; [_rows release]; [_cols release]; [super dealloc];
+}
 - (BOOL)isFlipped { return YES; }
+- (void)setRowSpacing:(CGFloat)s { if (_rowSpacing!=s) { _rowSpacing=s; self.needsLayout=YES; } }
+- (void)setColumnSpacing:(CGFloat)s { if (_columnSpacing!=s) { _columnSpacing=s; self.needsLayout=YES; } }
+- (void)setXPlacement:(NSGridCellPlacement)p { if (_xPlacement!=p) { _xPlacement=p; self.needsLayout=YES; } }
+- (void)setYPlacement:(NSGridCellPlacement)p { if (_yPlacement!=p) { _yPlacement=p; self.needsLayout=YES; } }
 - (NSInteger)numberOfRows { return (NSInteger)[_rows count]; }
 - (NSInteger)numberOfColumns { return (NSInteger)[_cols count]; }
 - (NSGridRow *)rowAtIndex:(NSInteger)i { return [_rows objectAtIndex:(NSUInteger)i]; }
@@ -2298,11 +2756,16 @@ static NSSize fit(NSView *v) {
 - (NSInteger)indexOfRow:(NSGridRow *)r { NSUInteger i = [_rows indexOfObjectIdenticalTo:r]; return i == NSNotFound ? -1 : (NSInteger)i; }
 - (NSInteger)indexOfColumn:(NSGridColumn *)c { NSUInteger i = [_cols indexOfObjectIdenticalTo:c]; return i == NSNotFound ? -1 : (NSInteger)i; }
 - (NSGridCell *)cellAtColumnIndex:(NSInteger)c rowIndex:(NSInteger)r { return _cells[(NSUInteger)r][(NSUInteger)c]; }
-- (NSGridCell *)cellForView:(NSView *)v { for (NSArray *r in _cells) for (NSGridCell *c in r) if (c.contentView == v) return c; return nil; }
+- (NSGridCell *)cellForView:(NSView *)v {
+    for (NSView *ancestor=v; ancestor && ancestor != self; ancestor=ancestor.superview)
+        for (NSArray *row in _cells) for (NSGridCell *cell in row)
+            if (cell.contentView == ancestor) return cell;
+    return nil;
+}
 - (NSGridCell *)_newCell:(NSView *)v col:(NSGridColumn *)c row:(NSGridRow *)r {
     NSGridCell *cell = [[[NSGridCell alloc] init] autorelease];
     [cell _mwSetColumn:c row:r];
-    if (v && v != [NSGridCell emptyContentView]) { cell.contentView = v; [self addSubview:v]; }
+    if (v) cell.contentView = v;
     return cell;
 }
 - (NSGridColumn *)_addColumn { NSGridColumn *c = [[[NSGridColumn alloc] init] autorelease]; c->_grid = self; [_cols addObject:c]; for (NSUInteger i = 0; i < [_rows count]; i++) [_cells[i] addObject:[self _newCell:nil col:c row:_rows[i]]]; return c; }
@@ -2319,82 +2782,396 @@ static NSSize fit(NSView *v) {
     return r;
 }
 - (NSGridRow *)addRowWithViews:(NSArray *)v { return [self insertRowAtIndex:(NSInteger)[_rows count] withViews:v]; }
-- (NSGridColumn *)addColumnWithViews:(NSArray *)v {
-    NSGridColumn *c = [self _addColumn];
-    for (NSUInteger i = 0; i < [v count] && i < [_rows count]; i++) { NSGridCell *cell = _cells[i][[_cols count] - 1]; cell.contentView = v[i]; [self addSubview:v[i]]; }
-    self.needsLayout = YES;
-    return c;
+- (NSGridColumn *)insertColumnAtIndex:(NSInteger)idx withViews:(NSArray *)views {
+    /* Mirror row insertion: grow the orthogonal dimension if necessary,
+       keep empty placeholders, preserve all existing grid cell identities. */
+    while ([_rows count] < [views count]) [self addRowWithViews:@[]];
+    NSUInteger at=(NSUInteger)(idx<0 ? 0 : idx>self.numberOfColumns ? self.numberOfColumns : idx);
+    NSGridColumn *col=[[[NSGridColumn alloc] init] autorelease]; col->_grid=self;
+    [_cols insertObject:col atIndex:at];
+    for (NSUInteger r=0;r<_rows.count;r++) {
+        NSView *v=r<views.count ? views[r] : nil;
+        NSGridCell *cell=[self _newCell:v col:col row:_rows[r]];
+        [_cells[r] insertObject:cell atIndex:at];
+    }
+    self.needsLayout=YES; return col;
 }
-- (void)removeRowAtIndex:(NSInteger)i { for (NSGridCell *c in _cells[(NSUInteger)i]) [c.contentView removeFromSuperview]; [_cells removeObjectAtIndex:(NSUInteger)i]; [_rows removeObjectAtIndex:(NSUInteger)i]; self.needsLayout = YES; }
-- (void)removeColumnAtIndex:(NSInteger)i { for (NSMutableArray *r in _cells) { [[r[(NSUInteger)i] contentView] removeFromSuperview]; [r removeObjectAtIndex:(NSUInteger)i]; } [_cols removeObjectAtIndex:(NSUInteger)i]; self.needsLayout = YES; }
+- (NSGridColumn *)addColumnWithViews:(NSArray *)v { return [self insertColumnAtIndex:self.numberOfColumns withViews:v]; }
+- (void)removeRowAtIndex:(NSInteger)i {
+    NSGridRow *r=_rows[(NSUInteger)i];
+    for (NSGridCell *c in _cells[(NSUInteger)i]) {
+        [c.contentView removeFromSuperview]; [c _mwSetColumn:nil row:nil];
+    }
+    r->_grid=nil;
+    [_cells removeObjectAtIndex:(NSUInteger)i]; [_rows removeObjectAtIndex:(NSUInteger)i]; self.needsLayout=YES;
+}
+- (void)removeColumnAtIndex:(NSInteger)i {
+    NSGridColumn *col=_cols[(NSUInteger)i];
+    for (NSMutableArray *row in _cells) {
+        NSGridCell *cell=row[(NSUInteger)i];
+        [cell.contentView removeFromSuperview]; [cell _mwSetColumn:nil row:nil];
+        [row removeObjectAtIndex:(NSUInteger)i];
+    }
+    col->_grid=nil;
+    [_cols removeObjectAtIndex:(NSUInteger)i]; self.needsLayout=YES;
+}
+static void mw_move_grid_member(NSMutableArray *array, NSInteger from, NSInteger to) {
+    if (from==to) return;
+    id item=[array[(NSUInteger)from] retain];
+    [array removeObjectAtIndex:(NSUInteger)from];
+    [array insertObject:item atIndex:(NSUInteger)to]; [item release];
+}
+- (void)moveRowAtIndex:(NSInteger)from toIndex:(NSInteger)to {
+    if (from<0 || to<0 || from>=self.numberOfRows || to>=self.numberOfRows) {
+        [NSException raise:NSRangeException format:@"Grid row move indexes out of range"]; return;
+    }
+    if (from==to) return;
+    mw_move_grid_member(_rows,from,to); mw_move_grid_member(_cells,from,to);
+    self.needsLayout=YES;
+}
+- (void)moveColumnAtIndex:(NSInteger)from toIndex:(NSInteger)to {
+    if (from<0 || to<0 || from>=self.numberOfColumns || to>=self.numberOfColumns) {
+        [NSException raise:NSRangeException format:@"Grid column move indexes out of range"]; return;
+    }
+    if (from==to) return;
+    mw_move_grid_member(_cols,from,to);
+    for (NSMutableArray *row in _cells) mw_move_grid_member(row,from,to);
+    self.needsLayout=YES;
+}
 - (void)mergeCellsInHorizontalRange:(NSRange)h verticalRange:(NSRange)v { }
-- (void)_mwSizes:(CGFloat *)cw rows:(CGFloat *)rh {
-    for (NSUInteger c = 0; c < [_cols count]; c++) cw[c] = 0;
-    for (NSUInteger r = 0; r < [_rows count]; r++) {
-        rh[r] = 0;
-        for (NSUInteger c = 0; c < [_cols count]; c++) {
-            NSView *v = [_cells[r][c] contentView];
-            if (!v || v.isHidden) continue;
-            NSSize s = fit(v);
-            cw[c] = fmax(cw[c], s.width); rh[r] = fmax(rh[r], s.height);
+- (void)_mwGridLines:(MWGridLine *)columns rows:(MWGridLine *)rows {
+    NSUInteger nc=_cols.count,nr=_rows.count;
+    for (NSUInteger c=0;c<nc;c++) {
+        NSGridColumn *col=_cols[c];
+        columns[c]=(MWGridLine){0,col.leadingPadding,col.trailingPadding,col.isHidden};
+    }
+    for (NSUInteger r=0;r<nr;r++) {
+        NSGridRow *row=_rows[r];
+        rows[r]=(MWGridLine){0,row.topPadding,row.bottomPadding,row.isHidden};
+        if (row.isHidden) continue;
+        for (NSUInteger c=0;c<nc;c++) {
+            if (columns[c].hidden) continue;
+            NSGridCell *cell=_cells[r][c];
+            NSView *v=cell.contentView;
+            if (!v || [cell _mwContentExplicitlyHidden]) continue;
+            NSSize preferred=fit(v);
+            columns[c].size=fmax(columns[c].size,preferred.width);
+            rows[r].size=fmax(rows[r].size,preferred.height);
         }
     }
-    for (NSUInteger c = 0; c < [_cols count]; c++) { NSGridColumn *k = _cols[c]; if (k.isHidden) cw[c] = 0; else if (k.width > 0 && k.width != NSGridViewSizeForContent) cw[c] = k.width; }
-    for (NSUInteger r = 0; r < [_rows count]; r++) { NSGridRow *k = _rows[r]; if (k.isHidden) rh[r] = 0; else if (k.height > 0 && k.height != NSGridViewSizeForContent) rh[r] = k.height; }
+    for (NSUInteger c=0;c<nc;c++) {
+        NSGridColumn *col=_cols[c];
+        if (!columns[c].hidden && isfinite(col.width) && col.width>=0 && col.width!=NSGridViewSizeForContent)
+            columns[c].size=col.width;
+    }
+    for (NSUInteger r=0;r<nr;r++) {
+        NSGridRow *row=_rows[r];
+        if (!rows[r].hidden && isfinite(row.height) && row.height>=0 && row.height!=NSGridViewSizeForContent)
+            rows[r].size=row.height;
+    }
 }
 - (NSSize)intrinsicContentSize { return [self fittingSize]; }
 - (NSSize)fittingSize {
-    NSUInteger nc = [_cols count], nr = [_rows count];
-    CGFloat cw[nc ? nc : 1], rh[nr ? nr : 1], w = 0, h = 0;
-    [self _mwSizes:cw rows:rh];
-    for (NSUInteger c = 0; c < nc; c++) w += cw[c] + (c ? _columnSpacing : 0);
-    for (NSUInteger r = 0; r < nr; r++) h += rh[r] + (r ? _rowSpacing : 0);
-    return NSMakeSize(w, h);
+    NSUInteger nc=_cols.count,nr=_rows.count;
+    MWGridLine columns[nc?nc:1],rows[nr?nr:1];
+    [self _mwGridLines:columns rows:rows];
+    return NSMakeSize(mw_grid_line_layout(columns,nc,_columnSpacing,NULL),mw_grid_line_layout(rows,nr,_rowSpacing,NULL));
 }
 static NSGridCellPlacement place(NSGridCellPlacement cell, NSGridCellPlacement line, NSGridCellPlacement grid) {
     return cell != NSGridCellPlacementInherited ? cell : line != NSGridCellPlacementInherited ? line : grid;
 }
 - (void)layout {
-    NSUInteger nc = [_cols count], nr = [_rows count];
-    CGFloat cw[nc ? nc : 1], rh[nr ? nr : 1];
-    [self _mwSizes:cw rows:rh];
-    CGFloat y = 0;
-    for (NSUInteger r = 0; r < nr; r++) {
-        CGFloat x = 0;
-        for (NSUInteger c = 0; c < nc; c++) {
-            NSGridCell *cell = _cells[r][c];
-            NSView *v = cell.contentView;
-            if (v && !v.isHidden) {
-                NSSize s = fit(v);
-                NSGridCellPlacement xp = place(cell.xPlacement, [_cols[c] xPlacement], _xPlacement), yp = place(cell.yPlacement, [_rows[r] yPlacement], _yPlacement);
-                CGFloat w = xp == NSGridCellPlacementFill ? cw[c] : fmin(s.width, cw[c]), h = yp == NSGridCellPlacementFill ? rh[r] : fmin(s.height, rh[r]);
-                CGFloat ox = xp == NSGridCellPlacementTrailing ? cw[c] - w : xp == NSGridCellPlacementCenter ? (cw[c] - w) / 2 : 0;
-                CGFloat oy = yp == NSGridCellPlacementBottom ? rh[r] - h : yp == NSGridCellPlacementCenter ? (rh[r] - h) / 2 : 0;
-                [v setFrame:NSMakeRect(x + ox, y + oy, w, h)];
-            }
-            x += cw[c] + (cw[c] > 0 ? _columnSpacing : 0);
-        }
-        y += rh[r] + (rh[r] > 0 ? _rowSpacing : 0);
+    NSUInteger nc=_cols.count,nr=_rows.count;
+    MWGridLine columns[nc?nc:1],rows[nr?nr:1];
+    MWGridLinePlacement xp[nc?nc:1],yp[nr?nr:1];
+    [self _mwGridLines:columns rows:rows];
+    mw_grid_line_layout(columns,nc,_columnSpacing,xp);
+    mw_grid_line_layout(rows,nr,_rowSpacing,yp);
+    for (NSUInteger r=0;r<nr;r++) for (NSUInteger c=0;c<nc;c++) {
+        NSGridCell *cell=_cells[r][c];
+        BOOL suppressed=columns[c].hidden||rows[r].hidden;
+        [cell _mwSetSuppressedByGrid:suppressed];
+        NSView *v=cell.contentView;
+        if (suppressed || !v || [cell _mwContentExplicitlyHidden]) continue;
+        NSSize preferred=fit(v);
+        NSGridCellPlacement hx=place(cell.xPlacement,[_cols[c] xPlacement],_xPlacement),
+                            vy=place(cell.yPlacement,[_rows[r] yPlacement],_yPlacement);
+        CGFloat cw=xp[c].size,rh=yp[r].size;
+        CGFloat w=hx==NSGridCellPlacementFill ? cw : fmax(0,fmin(preferred.width,cw));
+        CGFloat h=vy==NSGridCellPlacementFill ? rh : fmax(0,fmin(preferred.height,rh));
+        CGFloat ox=hx==NSGridCellPlacementTrailing ? cw-w : hx==NSGridCellPlacementCenter ? (cw-w)/2 : 0;
+        CGFloat oy=vy==NSGridCellPlacementBottom ? rh-h : vy==NSGridCellPlacementCenter ? (rh-h)/2 : 0;
+        [v setFrame:NSMakeRect(xp[c].start+ox,yp[r].start+oy,w,h)];
     }
 }
 @end
-@implementation NSSplitView @end
+#include "split_layout_model.h"
+@implementation NSSplitView { BOOL _mwAdjusting; }
+- (instancetype)initWithFrame:(NSRect)r {
+    if ((self=[super initWithFrame:r])) {
+        _dividerStyle=NSSplitViewDividerStyleThick;
+        _dividerThickness=9;
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (void)setVertical:(BOOL)v {
+    if(v==_vertical)return;
+    _vertical=v; [self adjustSubviews]; self.needsDisplay=YES;
+}
+- (void)setDividerStyle:(NSSplitViewDividerStyle)style {
+    if(style<NSSplitViewDividerStyleThick||style>NSSplitViewDividerStylePaneSplitter)return;
+    if(_dividerStyle==style)return;
+    _dividerStyle=style;
+    self.dividerThickness=style==NSSplitViewDividerStyleThin?1:9;
+    self.needsDisplay=YES;
+}
+- (void)setDividerThickness:(CGFloat)thickness {
+    thickness=mw_split_nonnegative(thickness);
+    if(thickness==_dividerThickness)return;
+    _dividerThickness=thickness; [self adjustSubviews]; self.needsDisplay=YES;
+}
+- (NSColor *)dividerColor {
+    return _dividerStyle==NSSplitViewDividerStyleThick?[NSColor clearColor]:[NSColor separatorColor];
+}
+- (CGFloat)_mwSplitExtent { return _vertical?self.bounds.size.width:self.bounds.size.height; }
+- (CGFloat)_mwSplitOrigin { return _vertical?self.bounds.origin.x:self.bounds.origin.y; }
+- (CGFloat)_mwSplitGap {
+    return mw_split_gap([self _mwSplitExtent],self.dividerThickness,self.subviews.count);
+}
+- (MWSplitPane)_mwPaneForView:(NSView *)v {
+    NSRect f=v.frame; CGFloat origin=[self _mwSplitOrigin];
+    if(_vertical)return (MWSplitPane){f.origin.x-origin,f.size.width};
+    if(self.isFlipped)return (MWSplitPane){f.origin.y-origin,f.size.height};
+    return (MWSplitPane){NSMaxY(self.bounds)-NSMaxY(f),f.size.height};
+}
+- (NSRect)_mwFrameForPane:(MWSplitPane)p {
+    NSRect b=self.bounds;
+    if(_vertical)return NSMakeRect(b.origin.x+p.start,b.origin.y,p.length,mw_split_nonnegative(b.size.height));
+    return NSMakeRect(b.origin.x,self.isFlipped?b.origin.y+p.start:NSMaxY(b)-p.start-p.length,mw_split_nonnegative(b.size.width),p.length);
+}
+- (void)adjustSubviews {
+    if(_mwAdjusting)return;
+    NSArray *views=[self.subviews copy];NSUInteger count=views.count;
+    if(!count){[views release];return;}
+    if(count>SIZE_MAX/sizeof(MWSplitPane)||count>SIZE_MAX/sizeof(double)){[views release];return;}
+    MWSplitPane *panes=calloc(count,sizeof(*panes));double *weights=calloc(count,sizeof(*weights));
+    if(!panes||!weights){free(panes);free(weights);[views release];return;}
+    [self retain]; _mwAdjusting=YES;
+    @try {
+        for(NSUInteger i=0;i<count;i++)weights[i]=[self _mwPaneForView:views[i]].length;
+        mw_split_layout([self _mwSplitExtent],self.dividerThickness,weights,count,panes);
+        for(NSUInteger i=0;i<count;i++){
+            NSView *v=views[i];
+            if(v.superview==self){NSRect f=[self _mwFrameForPane:panes[i]];if(!NSEqualRects(v.frame,f))v.frame=f;}
+        }
+        self.needsDisplay=YES;
+    } @finally { _mwAdjusting=NO;free(panes);free(weights);[views release];[self release]; }
+}
+- (void)resizeSubviewsWithOldSize:(NSSize)old { [self adjustSubviews]; }
+- (BOOL)_mwDividerIndexValid:(NSInteger)i views:(NSArray *)views {
+    return i>=0&&views.count>1&&(NSUInteger)i<views.count-1;
+}
+- (CGFloat)minPossiblePositionOfDividerAtIndex:(NSInteger)i {
+    NSArray *views=self.subviews;
+    if(![self _mwDividerIndexValid:i views:views]) { [NSException raise:NSRangeException format:@"Invalid split divider %ld",(long)i];return 0; }
+    MWSplitPane left=[self _mwPaneForView:views[(NSUInteger)i]];
+    if(!_vertical&&!self.isFlipped){ MWSplitPane right=[self _mwPaneForView:views[(NSUInteger)i+1]];return NSMaxY(self.bounds)-right.start-right.length; }
+    return [self _mwSplitOrigin]+left.start;
+}
+- (CGFloat)maxPossiblePositionOfDividerAtIndex:(NSInteger)i {
+    NSArray *views=self.subviews;
+    if(![self _mwDividerIndexValid:i views:views]) { [NSException raise:NSRangeException format:@"Invalid split divider %ld",(long)i];return 0; }
+    MWSplitPane right=[self _mwPaneForView:views[(NSUInteger)i+1]];
+    if(!_vertical&&!self.isFlipped){ MWSplitPane left=[self _mwPaneForView:views[(NSUInteger)i]];return NSMaxY(self.bounds)-left.start-[self _mwSplitGap]; }
+    return [self _mwSplitOrigin]+right.start+right.length-[self _mwSplitGap];
+}
+- (void)setPosition:(CGFloat)position ofDividerAtIndex:(NSInteger)i {
+    NSArray *views=self.subviews;
+    if(![self _mwDividerIndexValid:i views:views]) { [NSException raise:NSRangeException format:@"Invalid split divider %ld",(long)i];return; }
+    if(_mwAdjusting||!isfinite(position))return;
+    NSView *a=[views[(NSUInteger)i] retain],*b=[views[(NSUInteger)i+1] retain];
+    CGFloat gap=[self _mwSplitGap],origin=[self _mwSplitOrigin];
+    MWSplitPane left=[self _mwPaneForView:a],right=[self _mwPaneForView:b],x,y;
+    CGFloat offset=!_vertical&&!self.isFlipped?NSMaxY(self.bounds)-position-gap:position-origin;
+    mw_split_divide(left,right,gap,offset,&x,&y);
+    [self retain];_mwAdjusting=YES;
+    @try {
+        if(a.superview==self)a.frame=[self _mwFrameForPane:x];
+        if(b.superview==self)b.frame=[self _mwFrameForPane:y];
+        self.needsDisplay=YES;
+    } @finally { _mwAdjusting=NO;[a release];[b release];[self release]; }
+}
+- (BOOL)isSubviewCollapsed:(NSView *)subview {
+    return subview&&subview.superview==self&&[self _mwPaneForView:subview].length<=0;
+}
+- (void)drawDividerInRect:(NSRect)rect {
+    [self.dividerColor set]; NSRectFill(rect);
+}
+- (void)drawRect:(NSRect)dirty {
+    NSArray *views=self.subviews;CGFloat gap=[self _mwSplitGap];
+    if(gap<=0||views.count<2)return;
+    for(NSUInteger i=0;i+1<views.count;i++){
+        MWSplitPane p=[self _mwPaneForView:views[i]];
+        NSRect r=[self _mwFrameForPane:(MWSplitPane){p.start+p.length,gap}];
+        if(!NSIsEmptyRect(NSIntersectionRect(r,dirty)))[self drawDividerInRect:r];
+    }
+}
+@end
+@interface NSTabViewItem (MWTabOwnership)
+- (void)_mwSetTabView:(NSTabView *)tab;
+@end
+@interface NSTabView (MWTabPage)
+- (void)_mwTabPageChanged:(NSTabViewItem *)item;
+@end
 @implementation NSTabViewItem
+@synthesize tabView = _tabView, view = _view;
 - (instancetype)initWithIdentifier:(id)i { if ((self = [super init])) self.identifier = i; return self; }
 + (instancetype)tabViewItemWithViewController:(NSViewController *)vc { NSTabViewItem *t = [[[self alloc] initWithIdentifier:nil] autorelease]; t.viewController = vc; t.view = vc.view; t.label = vc.title; return t; }
+- (void)_mwSetTabView:(NSTabView *)tab { _tabView = tab; }
+- (void)setView:(NSView *)v {
+    if (v == _view) return;
+    [v retain]; [_view release]; _view = v;
+    [_tabView _mwTabPageChanged:self];
+}
 - (void)dealloc { [_label release]; [_view release]; [_identifier release]; [_viewController release]; [super dealloc]; }
 @end
-@implementation NSTabView { NSMutableArray *_items; NSInteger _sel; }
-- (void)dealloc { [_items release]; [super dealloc]; }
-- (void)addTabViewItem:(NSTabViewItem *)i { if (!_items) _items = [[NSMutableArray alloc] init]; [_items addObject:i]; if ([_items count] == 1) [self selectTabViewItemAtIndex:0]; }
+@implementation NSTabView {
+    NSMutableArray *_items;
+    NSTabViewItem *_selected;
+    NSView *_shownPage;
+    BOOL _selecting, _reconcilingPage;
+}
+- (void)dealloc {
+    for (NSTabViewItem *i in _items) [i _mwSetTabView:nil];
+    [_shownPage release]; [_selected release]; [_items release]; [super dealloc];
+}
+- (void)_mwUpdateTabPage {
+    // A selected item's view can change inside its own superview callback.
+    // Finish the current hierarchy operation before applying the newest page.
+    // Recursively adding/removing the unfinished page can leave it attached
+    // twice, or attach an obsolete page after the newer one has been shown.
+    if (_reconcilingPage) return;
+    [self retain]; _reconcilingPage = YES;
+    @try {
+        for (;;) {
+            NSView *wanted = [_selected.view retain];
+            @try {
+                if (_shownPage != wanted) {
+                    NSView *old = _shownPage;
+                    _shownPage = [wanted retain];
+                    @try {
+                        if (old.superview == self) [old removeFromSuperview];
+                    } @finally { [old release]; }
+                }
+                if (_selected.view != wanted) continue;
+                if (wanted) {
+                    wanted.frame = self.bounds;
+                    if (_selected.view != wanted) continue;
+                    wanted.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                    if (_selected.view != wanted) continue;
+                    if (wanted.superview != self) [self addSubview:wanted];
+                }
+                // A will/didMove callback may have changed the desired page
+                // while addSubview was still attaching this one.
+                if (_selected.view != wanted) continue;
+                break;
+            } @finally { [wanted release]; }
+        }
+        self.needsDisplay = YES;
+    } @finally {
+        _reconcilingPage = NO; [self release];
+    }
+}
+- (void)_mwTabPageChanged:(NSTabViewItem *)item {
+    if (item == _selected) [self _mwUpdateTabPage];
+}
+- (void)_mwApplyTabSelection:(NSTabViewItem *)item {
+    NSTabViewItem *old = _selected; _selected = [item retain]; [old release];
+    [self _mwUpdateTabPage];
+}
+- (void)_mwTabCountChanged {
+    id<NSTabViewDelegate> d = [_delegate retain];
+    @try {
+        if ([d respondsToSelector:@selector(tabViewDidChangeNumberOfTabViewItems:)])
+            [d tabViewDidChangeNumberOfTabViewItems:self];
+        [self invalidateIntrinsicContentSize]; self.needsDisplay = YES;
+    } @finally { [d release]; }
+}
+- (void)addTabViewItem:(NSTabViewItem *)i {
+    [self insertTabViewItem:i atIndex:(NSInteger)_items.count];
+}
+- (void)insertTabViewItem:(NSTabViewItem *)i atIndex:(NSInteger)index {
+    // A tab item belongs to just one container. Do not silently transfer
+    // an already-attached item or give it two different ordinals.
+    if (![i isKindOfClass:[NSTabViewItem class]] || i.tabView)
+        [NSException raise:NSInvalidArgumentException format:@"Expected an unattached tab item"];
+    if (index < 0 || (NSUInteger)index > _items.count)
+        [NSException raise:NSRangeException format:@"Tab insertion index %ld out of range", (long)index];
+    // Selection and count delegates may detach the receiver, releasing its
+    // last outside owner. Keep it alive until the entire mutation returns.
+    [self retain];
+    @try {
+        if (!_items) _items = [[NSMutableArray alloc] init];
+        [_items insertObject:i atIndex:(NSUInteger)index];
+        [i _mwSetTabView:self];
+        // Track selection by identity, not by the changing list index.
+        if (_items.count == 1) [self selectTabViewItem:i];
+        [self _mwTabCountChanged];
+    } @finally { [self release]; }
+}
+- (void)removeTabViewItem:(NSTabViewItem *)i {
+    NSInteger index = [self indexOfTabViewItem:i];
+    if (index == NSNotFound) return;
+    // The same lifetime guarantee covers selected-page detachment, fallback
+    // selection and the subsequent count-change callback.
+    [self retain];
+    @try {
+        BOOL selected = _selected == i;
+        [i _mwSetTabView:nil];
+        [_items removeObjectAtIndex:(NSUInteger)index];
+        if (selected) [self _mwApplyTabSelection:nil];
+        // With the old choice gone, try the nearest surviving neighbor. If
+        // the delegate refuses that choice, remain unselected, never stale.
+        if (selected && !_selected && _items.count)
+            [self selectTabViewItem:[_items objectAtIndex:(NSUInteger)MIN(index,(NSInteger)_items.count-1)]];
+        [self _mwTabCountChanged];
+    } @finally { [self release]; }
+}
+- (void)selectTabViewItem:(NSTabViewItem *)item {
+    if (_selecting || (item && item.tabView != self)) return;
+    if (_selected == item) { [self _mwUpdateTabPage]; return; }
+    // Delegates can mutate the item list during ordinary synchronous selection
+    // callbacks. Keep the requested item alive and re-check its membership.
+    [self retain]; [item retain]; id<NSTabViewDelegate> d = [_delegate retain];
+    _selecting = YES;
+    @try {
+        if ([d respondsToSelector:@selector(tabView:shouldSelectTabViewItem:)] &&
+            ![d tabView:self shouldSelectTabViewItem:item]) return;
+        if (item && item.tabView != self) return;
+        if ([d respondsToSelector:@selector(tabView:willSelectTabViewItem:)])
+            [d tabView:self willSelectTabViewItem:item];
+        if (item && item.tabView != self) return;
+        [self _mwApplyTabSelection:item];
+        if (_selected == item && [d respondsToSelector:@selector(tabView:didSelectTabViewItem:)])
+            [d tabView:self didSelectTabViewItem:item];
+    } @finally {
+        _selecting = NO; [d release]; [item release]; [self release];
+    }
+}
 - (void)selectTabViewItemAtIndex:(NSInteger)i {
-    [[self selectedTabViewItem].view removeFromSuperview];
-    _sel = i;
-    NSView *v = [self selectedTabViewItem].view;
-    if (v) { v.frame = self.bounds; v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [self addSubview:v]; }
+    NSTabViewItem *item = [self tabViewItemAtIndex:i];
+    if (item) [self selectTabViewItem:item];
+}
+- (void)selectTabViewItemWithIdentifier:(id)identifier {
+    NSInteger index = [self indexOfTabViewItemWithIdentifier:identifier];
+    if (index != NSNotFound) [self selectTabViewItemAtIndex:index];
 }
 - (NSArray *)tabViewItems { return _items ? [[_items copy] autorelease] : @[]; }
 - (NSInteger)numberOfTabViewItems { return (NSInteger)[_items count]; }
+- (NSTabViewItem *)tabViewItemAtIndex:(NSInteger)i {
+    return i >= 0 && (NSUInteger)i < _items.count ? [_items objectAtIndex:(NSUInteger)i] : nil;
+}
 - (NSInteger)indexOfTabViewItem:(NSTabViewItem *)item {
     if (!item || !_items) return NSNotFound;
     return (NSInteger)[_items indexOfObjectIdenticalTo:item];
@@ -2409,7 +3186,7 @@ static NSGridCellPlacement place(NSGridCellPlacement cell, NSGridCellPlacement l
     }
     return NSNotFound;
 }
-- (NSTabViewItem *)selectedTabViewItem { return _sel >= 0 && _sel < (NSInteger)[_items count] ? _items[(NSUInteger)_sel] : nil; }
+- (NSTabViewItem *)selectedTabViewItem { return _selected; }
 @end
 
 // Launch metadata keys are present even when the host supplies no launch context.

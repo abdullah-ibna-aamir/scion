@@ -70,9 +70,22 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
     [super dealloc];
 }
 - (id)copyWithZone:(NSZone *)z {
-    NSMenuItem *c = [[NSMenuItem alloc] initWithTitle:_title action:_action keyEquivalent:_keyEquivalent];
+    NSMenuItem *c = [[[self class] allocWithZone:z] initWithTitle:_title action:_action keyEquivalent:_keyEquivalent];
     c.target = _target; c.tag = _tag; c.state = _state; c.enabled = _enabled; c.keyEquivalentModifierMask = _keyEquivalentModifierMask;
     c.representedObject = _representedObject; c->_sep = _sep;
+    c.toolTip = _toolTip; c.indentationLevel = _indentationLevel;
+    c.hidden = _hidden; c.alternate = _alternate; c.allowsKeyEquivalentWhenHidden = _allowsKeyEquivalentWhenHidden;
+    c.image = _image; c.onStateImage = _onStateImage; c.offStateImage = _offStateImage;
+    c.attributedTitle = _attributedTitle;
+    /* Preserve both properties even if the source's plain title was
+       changed after its attributed title was assigned. */
+    c.title = _title;
+    if (_submenu) {
+        NSMenu *sub = [_submenu copyWithZone:z];
+        c.submenu = sub; [sub release];
+    }
+    /* Custom NSView archival-copy support is not implemented; do not
+       share an attached view object between two independent menu items. */
     return c;
 }
 - (void)_changed { [_owner _mwChanged]; }
@@ -145,8 +158,11 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
     [super dealloc];
 }
 - (id)copyWithZone:(NSZone *)z {
-    NSMenu *m = [[NSMenu alloc] initWithTitle:_title];
-    for (NSMenuItem *i in _items) { NSMenuItem *c = [i copy]; [m addItem:c]; [c release]; }
+    NSMenu *m = [[[self class] allocWithZone:z] initWithTitle:_title];
+    m.autoenablesItems = _autoenablesItems; m.showsStateColumn = _showsStateColumn;
+    m.delegate = _delegate; m.font = _font; m.minimumWidth = _minimumWidth;
+    m.appearance = self.appearance; // copy explicit override, not inherited appearance
+    for (NSMenuItem *i in _items) { NSMenuItem *c = [i copyWithZone:z]; [m addItem:c]; [c release]; }
     return m;
 }
 - (void)_mwSetSuper:(NSMenu *)m { _sup = m; }

@@ -1,0 +1,5 @@
+# Ordinary untitled box content frame and fitting
+
+Verify default margins, custom border insets, deferred margin changes, exact parent-space requested content rectangle, normal frame resizing, tiny nonnegative dimensions, fitting around child extents while preserving child positions, replacement and flipped-superview conversion. The existing titled-box theme/title renderer remains unimplemented; this fixture covers only ordinary untitled, unscaled box and content views.
+
+Apple documentation: [contentViewMargins](https://developer.apple.com/documentation/appkit/nsbox/contentviewmargins), [contentView](https://developer.apple.com/documentation/appkit/nsbox/contentview), [setFrameFromContentFrame](https://developer.apple.com/documentation/appkit/nsbox/setframefromcontentframe(_:)), [sizeToFit](https://developer.apple.com/documentation/appkit/nsbox/sizetofit()). Host exact geometry path is compiled as C, guest detached public model as Apple ARM64 Objective-C MRC. Expected guest exit 0 and marker BOX CONTENT FITTING OK. No native theme/graphics behavior inferred.

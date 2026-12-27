@@ -2,6 +2,7 @@
  * UUIDs, encodings, bundle info, Uniform Type Identifiers, and the CFString constants of the C frameworks stubbed in
  * libSystem (stubs.c). Callback structs are accepted and ignored: CF collections here always retain like NS ones. */
 #include "internal.h"
+#include "cfarrayquery.h"
 #undef kCFAllocatorDefault
 #undef CFSTR
 #define CFSTR(s) ((CFStringRef)@s)
@@ -55,12 +56,36 @@ void CFArrayAppendArray(CFMutableArrayRef a, CFArrayRef o, CFRange r) {
 void CFArrayReplaceValues(CFMutableArrayRef a, CFRange r, const void **v, CFIndex n) {
     [(NSMutableArray *)a replaceObjectsInRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length) withObjectsFromArray:[NSArray arrayWithObjects:(id *)v count:(NSUInteger)n]];
 }
+/* Normal bridged CFType arrays use object equality. Preserve the existing
+ * special CoreText tag representation's pointer-value equality. Arbitrary
+ * caller-supplied callback representations remain outside this bridge. */
+typedef struct { CFArrayRef array; const void *value; BOOL rawTags; } MWCFArraySearch;
+static bool cf_array_match(const void *context,size_t i) {
+    const MWCFArraySearch *search=context;
+    if(search->rawTags)return CFArrayGetValueAtIndex(search->array,(CFIndex)i)==search->value;
+    id item=[(NSArray *)search->array objectAtIndex:i], value=(id)search->value;
+    return item==value || [item isEqual:value];
+}
+static CFIndex cf_array_query(CFArrayRef array,CFRange range,const void *value,MWCFArrayQuery query) {
+    NSUInteger n=[(NSArray *)array count];
+    if(range.location<0 || range.length<0 || (NSUInteger)range.location>n ||
+       (NSUInteger)range.length>n-(NSUInteger)range.location)
+        mw_raise("NSRangeException","CFArray query range out of bounds");
+    MWCFArraySearch context={array,value,[(id)array isKindOfClass:[_MWRawTagArray class]]};
+    size_t result=mw_cfarray_query(&context,cf_array_match,(NSUInteger)range.location,(NSUInteger)range.length,query);
+    return result==MW_CFARRAY_NOT_FOUND?kCFNotFound:(CFIndex)result;
+}
 Boolean CFArrayContainsValue(CFArrayRef a, CFRange r, const void *v) {
-    return [[(NSArray *)a subarrayWithRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)] containsObject:(id)v];
+    return cf_array_query(a,r,v,MW_CFARRAY_FIRST)!=kCFNotFound;
 }
 CFIndex CFArrayGetFirstIndexOfValue(CFArrayRef a, CFRange r, const void *v) {
-    for (CFIndex i = r.location; i < r.location + r.length; i++) if ([[(NSArray *)a objectAtIndex:(NSUInteger)i] isEqual:(id)v]) return i;
-    return -1;
+    return cf_array_query(a,r,v,MW_CFARRAY_FIRST);
+}
+CFIndex CFArrayGetLastIndexOfValue(CFArrayRef a, CFRange r, const void *v) {
+    return cf_array_query(a,r,v,MW_CFARRAY_LAST);
+}
+CFIndex CFArrayGetCountOfValue(CFArrayRef a, CFRange r, const void *v) {
+    return cf_array_query(a,r,v,MW_CFARRAY_COUNT);
 }
 typedef CFComparisonResult (*CFComparatorFunction)(const void *, const void *, void *);
 /* where v would be inserted to keep the range sorted (CF's documented result) */
@@ -74,6 +99,23 @@ void CFArraySortValues(CFMutableArrayRef a, CFRange r, CFComparatorFunction cmp,
     NSRange nr = NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length);
     NSArray *s = [[m subarrayWithRange:nr] sortedArrayUsingComparator:^NSComparisonResult(id x, id y) { return (NSComparisonResult)cmp(x, y, ctx); }];
     [m replaceObjectsInRange:nr withObjectsFromArray:s];
+}
+
+/* ---------------- data search ---------------- */
+CFRange CFDataFind(CFDataRef data, CFDataRef needle, CFRange range, CFDataSearchFlags options) {
+    NSData *receiver = (NSData *)data;
+    NSUInteger length = [receiver length];
+    if (range.location < 0 || range.length < 0 ||
+        (NSUInteger)range.location > length ||
+        (NSUInteger)range.length > length-(NSUInteger)range.location)
+        mw_raise("NSRangeException", "CFDataFind range out of bounds");
+    NSDataSearchOptions flags = 0;
+    if (options & kCFDataSearchBackwards) flags |= NSDataSearchBackwards;
+    if (options & kCFDataSearchAnchored) flags |= NSDataSearchAnchored;
+    NSRange match = [receiver rangeOfData:(NSData *)needle options:flags
+                                  range:NSMakeRange((NSUInteger)range.location, (NSUInteger)range.length)];
+    return match.location == NSNotFound ? CFRangeMake(kCFNotFound, 0) :
+           CFRangeMake((CFIndex)match.location, (CFIndex)match.length);
 }
 
 /* ---------------- dictionaries ---------------- */
@@ -147,6 +189,61 @@ NSStringEncoding CFStringConvertEncodingToNSStringEncoding(CFStringEncoding e) {
     return 0x80000000u | e;
 }
 CFStringRef CFStringGetNameOfEncoding(CFStringEncoding e) { return (CFStringRef)[NSString localizedNameOfStringEncoding:CFStringConvertEncodingToNSStringEncoding(e)]; }
+/* CFString's documented indices and lengths are UTF-16 units, matching
+ * the existing NSString model and its line/paragraph bounds. */
+CFIndex CFStringGetLength(CFStringRef s) { return (CFIndex)[(NSString *)s length]; }
+static BOOL cf_string_range(NSString *s, CFRange r, NSRange *out) {
+    NSUInteger n = [s length];
+    if (r.location < 0 || r.length < 0 || (NSUInteger)r.location > n ||
+        (NSUInteger)r.length > n - (NSUInteger)r.location) {
+        mw_raise("NSRangeException", "CFString range out of bounds");
+        return NO;
+    }
+    *out = NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length);
+    return YES;
+}
+UniChar CFStringGetCharacterAtIndex(CFStringRef s, CFIndex index) {
+    if (index < 0 || (NSUInteger)index >= [(NSString *)s length]) {
+        mw_raise("NSRangeException", "CFString index out of bounds");
+        return 0;
+    }
+    return [(NSString *)s characterAtIndex:(NSUInteger)index];
+}
+void CFStringGetCharacters(CFStringRef s, CFRange r, UniChar *buffer) {
+    NSRange range;
+    if (!cf_string_range((NSString *)s, r, &range) || !range.length) return;
+    if (!buffer) {
+        mw_raise("NSInvalidArgumentException", "CFStringGetCharacters requires a destination");
+        return;
+    }
+    [(NSString *)s getCharacters:buffer range:range];
+}
+CFStringRef CFStringCreateWithSubstring(CFAllocatorRef a, CFStringRef s, CFRange r) {
+    (void)a;
+    NSRange range;
+    if (!cf_string_range((NSString *)s, r, &range)) return NULL;
+    return (CFStringRef)[[(NSString *)s substringWithRange:range] copy];
+}
+static void cf_string_bounds(CFStringRef s, CFRange r, CFIndex *begin, CFIndex *end, CFIndex *contents, BOOL paragraph) {
+    NSRange range;
+    if (!cf_string_range((NSString *)s, r, &range)) return;
+    NSUInteger startValue, endValue, contentsValue;
+    if (paragraph)
+        [(NSString *)s getParagraphStart:begin ? &startValue : NULL end:end ? &endValue : NULL
+                             contentsEnd:contents ? &contentsValue : NULL forRange:range];
+    else
+        [(NSString *)s getLineStart:begin ? &startValue : NULL end:end ? &endValue : NULL
+                        contentsEnd:contents ? &contentsValue : NULL forRange:range];
+    if (begin) *begin = (CFIndex)startValue;
+    if (end) *end = (CFIndex)endValue;
+    if (contents) *contents = (CFIndex)contentsValue;
+}
+void CFStringGetLineBounds(CFStringRef s, CFRange r, CFIndex *begin, CFIndex *end, CFIndex *contents) {
+    cf_string_bounds(s, r, begin, end, contents, NO);
+}
+void CFStringGetParagraphBounds(CFStringRef s, CFRange r, CFIndex *begin, CFIndex *end, CFIndex *contents) {
+    cf_string_bounds(s, r, begin, end, contents, YES);
+}
 const char *CFStringGetCStringPtr(CFStringRef s, CFStringEncoding e) { return NULL; } /* allowed: callers fall back to CFStringGetCString */
 Boolean CFStringGetCString(CFStringRef s, char *buf, CFIndex n, CFStringEncoding e) {
     return [(NSString *)s getCString:buf maxLength:(NSUInteger)n encoding:ns_encoding(e)];
@@ -226,6 +323,89 @@ CFStringRef UTTypeCreatePreferredIdentifierForTag(CFStringRef tagClass, CFString
         @"tif": @"public.tiff", @"tiff": @"public.tiff", @"pdf": @"com.adobe.pdf", @"json": @"public.json", @"xml": @"public.xml", @"app": @"com.apple.application-bundle"} retain];
     NSString *u = ext[[(NSString *)tag lowercaseString]];
     return (CFStringRef)[(u ?: [@"dyn.ah62d4rv4ge8" stringByAppendingString:(NSString *)tag]) copy];
+}
+
+/* Property lists: use the existing Foundation serializer but validate the object graph
+ * first. An ancestor chain distinguishes cycles from the valid sharing of a subtree.
+ * The depth limit matches the Foundation property-list reader's bound. */
+static BOOL cf_plist_valid(id obj, BOOL openStep, id *ancestors, unsigned depth) {
+    if (!obj || depth > 512) return NO;
+    if ([obj isKindOfClass:[NSString class]] || [obj isKindOfClass:[NSData class]]) return YES;
+    if ([obj isKindOfClass:[NSNumber class]] || [obj isKindOfClass:[NSDate class]]) return !openStep;
+    BOOL array = [obj isKindOfClass:[NSArray class]];
+    if (!array && ![obj isKindOfClass:[NSDictionary class]]) return NO;
+    for (unsigned i = 0; i < depth; i++) if (ancestors[i] == obj) return NO;
+    /* Keep the ancestry storage local to the caller of this helper. */
+    ancestors[depth] = obj;
+    for (id item in obj) {
+        if (!array && ![item isKindOfClass:[NSString class]]) return NO;
+        if (!cf_plist_valid(array ? item : [obj objectForKey:item], openStep, ancestors, depth + 1)) return NO;
+    }
+    return YES;
+}
+Boolean CFPropertyListIsValid(CFPropertyListRef propertyList, CFPropertyListFormat format) {
+    if (format != kCFPropertyListXMLFormat_v1_0 && format != kCFPropertyListBinaryFormat_v1_0 &&
+        format != kCFPropertyListOpenStepFormat) return false;
+    id ancestors[513];
+    return cf_plist_valid((id)propertyList, format == kCFPropertyListOpenStepFormat, ancestors, 0);
+}
+static void cf_plist_write_error(CFErrorRef *out, NSError *error, NSString *message) {
+    if (!out) return;
+    if (!error) error = [NSError errorWithDomain:NSCocoaErrorDomain code:3852
+                                       userInfo:@{NSLocalizedDescriptionKey: message}];
+    *out = (CFErrorRef)[error retain];
+}
+CFDataRef CFPropertyListCreateData(CFAllocatorRef allocator, CFPropertyListRef propertyList,
+                                  CFPropertyListFormat format, CFOptionFlags options, CFErrorRef *error) {
+    (void)allocator; (void)options; /* reserved flags; use the bridged Foundation allocator */
+    if (error) *error = NULL;
+    if ((format != kCFPropertyListXMLFormat_v1_0 && format != kCFPropertyListBinaryFormat_v1_0) ||
+        !CFPropertyListIsValid(propertyList, format)) {
+        cf_plist_write_error(error, nil, @"Invalid property list or unsupported output format");
+        return NULL;
+    }
+    NSError *problem = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:(id)propertyList
+                                  format:(NSPropertyListFormat)format options:0 error:&problem];
+    if (!data) cf_plist_write_error(error, problem, @"Could not serialize property list");
+    return (CFDataRef)[data retain];
+}
+CFDataRef CFPropertyListCreateXMLData(CFAllocatorRef allocator, CFPropertyListRef propertyList) {
+    return CFPropertyListCreateData(allocator, propertyList, kCFPropertyListXMLFormat_v1_0, 0, NULL);
+}
+/* Each container is rebuilt; keys are always copied as immutable strings, and
+ * string/data leaves are copied with the requested mutability independently. */
+static id cf_plist_deep_copy(id obj, CFOptionFlags mutability) {
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *array = [[NSMutableArray alloc] initWithCapacity:[obj count]];
+        for (id item in obj) {
+            id child = cf_plist_deep_copy(item, mutability);
+            [array addObject:child]; [child release];
+        }
+        if (mutability) return array;
+        id immutable = [array copy]; [array release]; return immutable;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *dict = [[NSMutableDictionary alloc] initWithCapacity:[obj count]];
+        for (NSString *key in obj) {
+            NSString *keyCopy = [key copy];
+            id child = cf_plist_deep_copy([obj objectForKey:key], mutability);
+            [dict setObject:child forKey:keyCopy]; [child release]; [keyCopy release];
+        }
+        if (mutability) return dict;
+        id immutable = [dict copy]; [dict release]; return immutable;
+    }
+    if (mutability == kCFPropertyListMutableContainersAndLeaves &&
+        ([obj isKindOfClass:[NSString class]] || [obj isKindOfClass:[NSData class]]))
+        return [obj mutableCopy];
+    return [obj copy];
+}
+CFPropertyListRef CFPropertyListCreateDeepCopy(CFAllocatorRef allocator, CFPropertyListRef propertyList,
+                                              CFOptionFlags mutabilityOption) {
+    (void)allocator;
+    if (mutabilityOption > kCFPropertyListMutableContainersAndLeaves ||
+        !CFPropertyListIsValid(propertyList, kCFPropertyListBinaryFormat_v1_0)) return NULL;
+    return (CFPropertyListRef)cf_plist_deep_copy((id)propertyList, mutabilityOption);
 }
 
 /* ---------------- CFString constants of the C frameworks in stubs.c ---------------- */

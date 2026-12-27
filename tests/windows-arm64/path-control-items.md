@@ -1,0 +1,5 @@
+# Public path-control item and URL model
+
+The existing text fallback now displays a real ordered list of lexical path items rather than discarding the original URL. Verify file root and parents, virtual host and percent-encoded path components, exact leaf URL, manual copy-on-assignment arrays and mutable item titles/images, normal/popup display text, URL/object/string assignment and invalid input. Parent virtual URLs omit leaf query/fragment. No files, remote URLs, icon lookup or device state are accessed. Native Finder-style icons, rich attributed rendering, selection events, drag/drop and popup menus are outside this ordinary model.
+
+Sources: [NSPathControl](https://developer.apple.com/documentation/appkit/nspathcontrol), [URL](https://developer.apple.com/documentation/appkit/nspathcontrol/url), [pathItems](https://developer.apple.com/documentation/appkit/nspathcontrol/pathitems), [NSPathControlItem](https://developer.apple.com/documentation/appkit/nspathcontrolitem). Expected detached Apple ARM64 MRC guest exit 0 with PATH CONTROL ITEMS OK. AppKit and Foundation object behavior requires guest execution; cross-link only.

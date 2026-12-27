@@ -1,0 +1,4 @@
+# Fractional bitmap mask clipping
+[Apple public reference](https://developer.apple.com/documentation/coregraphics/cgcontext/clip%28to%3Amask%3A%29).
+Synthetic guest checks ordinary 8-bit image mask inverse alpha vs DeviceGray sample alpha, mapped rectangle orientation, no paint during clipping, global alpha independence, repeated clipping multiplication, saved state, CTM, prior rect clip, nearest/interpolated samples and empty intersection. No arbitrary format/profile, non-default mask decode, exact native interpolation/clip-boundary algorithms, extreme transforms or current-path side-effect parity claimed. New clip stored in graphics state; current path unchanged by implementation.
+Expected exit 0: `PASS cg-context-mask-clip: inverse/gray alpha, multiplication, CTM, interpolation and save/restore`.

@@ -184,6 +184,7 @@ function New-OrdinaryGuiFixtures {
     New-Guest workspace_cwd "$repo\tests\workspace\cwd_paths.c"
     New-Guest terminal_streams "$repo\tests\terminal\streams.c"
     New-Guest autolayout "$repo\tests\appkit\autolayout.m" -Kind AppKit
+    New-Guest view_bounds_geometry "$PSScriptRoot\view-bounds-geometry.m" -Kind AppKit -ManualMemoryManagement
     New-Guest window_layout "$PSScriptRoot\window-layout\window_layout.m" -Kind AppKit
     New-Guest menu_hierarchy "$PSScriptRoot\menu-hierarchy.m" -Kind AppKit
     New-Guest named_pasteboard "$PSScriptRoot\named-pasteboard.m" -Kind AppKit
@@ -206,6 +207,7 @@ function Invoke-OrdinaryGuiFixtures {
     Invoke-GuestTest workspace_cwd 'WORKSPACE: 34/34 passed' -Parameters @($workspace)
     Invoke-GuestTest terminal_streams 'STREAMS: 23/23 passed; interactive PTY not tested'
     Invoke-GuestTest autolayout 'AUTOLAYOUT OK'
+    Invoke-GuestTest view_bounds_geometry 'VIEW BOUNDS GEOMETRY OK'
     Invoke-GuestTest window_layout 'WINDOW_LAYOUT_RESULT checks=25 failures=0'
     Invoke-GuestTest menu_hierarchy 'MENU HIERARCHY OK'
     Invoke-GuestTest named_pasteboard 'NAMED PASTEBOARD OK'

@@ -1,5 +1,7 @@
 /* extra.m — scion Foundation: NSScanner, NSMutableCharacterSet, NSUUID, NSFileHandle, NSBundle. MRC. */
 #import "internal.h"
+#include "attributedsplice.h"
+#include "attributeenum.h"
 long lseek(int, long, int); int fsync(int);
 int getentropy(void *, size_t);
 char ***_NSGetArgv(void);
@@ -430,6 +432,9 @@ NSRect NSRectFromString(NSString *s) { double v[4] = {0}; geo_nums(s, v, 4); ret
 /* ================================================================ NSAttributedString: the characters, and runs of attributes
  * (each a length and an immutable dictionary; neighbours with equal attributes are merged, so a run is the longest range) */
 typedef struct { NSUInteger len; NSDictionary *a; } MWRun;
+static size_t mw_run_length(const void *source, size_t k) {
+    return ((const MWRun *)source)[k].len;
+}
 @implementation NSAttributedString { @protected NSMutableString *_s; MWRun *_r; NSUInteger _nr, _cap; }
 static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[NSDictionary alloc] init]; return e; }
 - (instancetype)init { return [self initWithString:@"" attributes:nil]; }
@@ -452,7 +457,8 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
 - (void)dealloc { for (NSUInteger i = 0; i < _nr; i++) [_r[i].a release]; free(_r); [_s release]; [super dealloc]; }
 - (NSString *)string { return [[_s copy] autorelease]; }
 - (NSUInteger)length { return [_s length]; }
-/* the runs cover the characters even after edits through -mutableString: the last run takes up the difference */
+/* Legacy run synchronization safeguard; public mutableString edits now use
+ * the ordinary attributed replacement primitive instead. */
 - (void)_mwSync {
     NSUInteger total = 0, n = [_s length];
     for (NSUInteger k = 0; k < _nr; k++) total += _r[k].len;
@@ -532,44 +538,61 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
     [self enumerateAttributesInRange:r options:0 usingBlock:^(NSDictionary *a, NSRange q, BOOL *stop) { [m _mwInsertRun:a length:q.length at:m->_nr]; }];
     return m;
 }
-- (void)enumerateAttributesInRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(NSDictionary *, NSRange, BOOL *))b {
-    [self _mwSync];
-    NSUInteger n = 0, p = 0;
-    NSRange *rs = malloc((_nr ? _nr : 1) * sizeof *rs); NSDictionary **as = malloc((_nr ? _nr : 1) * sizeof *as);
-    for (NSUInteger k = 0; k < _nr; p += _r[k].len, k++) {
-        NSRange q = NSIntersectionRange(NSMakeRange(p, _r[k].len), r);
-        if (q.length) { rs[n] = q; as[n] = [[_r[k].a retain] autorelease]; n++; }
-    }
-    BOOL stop = NO;
-    for (NSUInteger i = 0; i < n && !stop; i++) { NSUInteger j = (o & NSAttributedStringEnumerationReverse) ? n - 1 - i : i; b(as[j], rs[j], &stop); }
-    free(rs); free(as);
-}
-- (void)enumerateAttribute:(NSString *)name inRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(id, NSRange, BOOL *))b {
-    NSUInteger n = [self length];
+/* Work against a live window rather than snapshotting old run ranges.
+ * Mutations inside the callback's delivered range are permitted; continue
+ * after the edited range, clipping any newly coalesced runs. */
+static void mw_enumerate_attributes(NSAttributedString *s, NSString *name, BOOL single,
+                                    NSRange r, NSAttributedStringEnumerationOptions options,
+                                    void (^block)(id, NSRange, BOOL *)) {
+    NSUInteger n = [s length];
     if (r.location > n || r.length > n - r.location) {
         [NSException raise:NSRangeException format:@"range out of bounds"];
         return;
     }
-    NSMutableArray *vals = [NSMutableArray array]; NSMutableArray *ranges = [NSMutableArray array];
-    // A private marker keeps actual NSNull attribute values distinct from absent attributes.
-    id absent = [[[NSObject alloc] init] autorelease];
-    for (NSUInteger i = r.location; i < NSMaxRange(r);) {
-        NSRange e; id v;
-        if (o & NSAttributedStringEnumerationLongestEffectiveRangeNotRequired) {
-            v = [[self attributesAtIndex:i effectiveRange:&e] objectForKey:name];
-            e = NSIntersectionRange(e, r);
-        } else {
-            v = [self attribute:name atIndex:i longestEffectiveRange:&e inRange:r];
+    if (!block || (single && !name)) {
+        [NSException raise:NSInvalidArgumentException format:@"missing attribute name or enumeration block"];
+        return;
+    }
+    BOOL stop = NO, reverse = (options & NSAttributedStringEnumerationReverse) != 0;
+    BOOL longest = !(options & NSAttributedStringEnumerationLongestEffectiveRangeNotRequired);
+    MWAttributeWindow window = {r.location, NSMaxRange(r)};
+    while (window.low < window.high) {
+        NSRange remaining = NSMakeRange(window.low, window.high - window.low), effective;
+        NSUInteger index = reverse ? window.high - 1 : window.low;
+        id value;
+        if (single && longest)
+            value = [s attribute:name atIndex:index longestEffectiveRange:&effective inRange:remaining];
+        else if (single)
+            value = [[s attributesAtIndex:index effectiveRange:&effective] objectForKey:name];
+        else if (longest)
+            value = [s attributesAtIndex:index longestEffectiveRange:&effective inRange:remaining];
+        else
+            value = [s attributesAtIndex:index effectiveRange:&effective];
+        effective = NSIntersectionRange(effective, remaining);
+        if (!effective.length || (reverse ? NSMaxRange(effective) != window.high : effective.location != window.low)) {
+            [NSException raise:NSInternalInconsistencyException format:@"attribute enumeration returned invalid run"];
+            return;
         }
-        [vals addObject:v ? v : absent]; [ranges addObject:[NSValue valueWithRange:e]];
-        i = NSMaxRange(e);
+        // Keep the original value alive if the callback deletes or restyles
+        // the run. A missing attribute is delivered as nil, not NSNull.
+        block([[value retain] autorelease], effective, &stop);
+        if (stop) break;
+        NSUInteger now = [s length];
+        MWAttributeWindow next;
+        if (!mw_attribute_advance(window, effective.location, NSMaxRange(effective), n, now, reverse, &next)) {
+            [NSException raise:NSInvalidArgumentException format:@"attribute enumeration edited outside the delivered range"];
+            return;
+        }
+        window = next;
+        n = now;
     }
-    BOOL stop = NO;
-    for (NSUInteger i = 0; i < [vals count] && !stop; i++) {
-        NSUInteger j = (o & NSAttributedStringEnumerationReverse) ? [vals count] - 1 - i : i;
-        id v = vals[j];
-        b(v == absent ? nil : v, [ranges[j] rangeValue], &stop);
-    }
+}
+- (void)enumerateAttributesInRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(NSDictionary *, NSRange, BOOL *))b {
+    if (!b) { [NSException raise:NSInvalidArgumentException format:@"missing enumeration block"]; return; }
+    mw_enumerate_attributes(self, nil, NO, r, o, ^(id value, NSRange range, BOOL *stop) { b(value, range, stop); });
+}
+- (void)enumerateAttribute:(NSString *)name inRange:(NSRange)r options:(NSAttributedStringEnumerationOptions)o usingBlock:(void (^)(id, NSRange, BOOL *))b {
+    mw_enumerate_attributes(self, name, YES, r, o, b);
 }
 - (BOOL)containsAttachmentsInRange:(NSRange)r { __block BOOL has = NO; [self enumerateAttribute:@"NSAttachment" inRange:r options:0 usingBlock:^(id v, NSRange q, BOOL *s) { if (v) *s = has = YES; }]; return has; }
 - (id)copyWithZone:(NSZone *)z { return [[NSAttributedString alloc] initWithAttributedString:self]; }
@@ -593,24 +616,100 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
     return d;
 }
 @end
-@implementation NSMutableAttributedString
-/* the attributes new characters at r take: those of the first one replaced, else of the one before, else the first */
-- (NSDictionary *)_mwAttrsFor:(NSRange)r {
-    NSUInteger n = [_s length];
-    if (!n) return empty_attrs();
-    return [self attributesAtIndex:r.length && r.location < n ? r.location : r.location > 0 ? r.location - 1 : 0 effectiveRange:NULL];
+/* Owner-retained, stable mutable view. Retain the character backing, not
+ * the owner, and explicitly detach during the owner's ordinary deallocation.
+ * This avoids a cycle and keeps a caller-retained view usable after its
+ * attributed model is gone. CF's borrowed GetMutableString result remains
+ * valid while the owning model is alive. */
+@interface _MWAttributedTextView : NSMutableString {
+    __unsafe_unretained NSMutableAttributedString *_owner;
+    NSMutableString *_backing;
 }
-- (void)_mwDelete:(NSRange)r {
-    if (!r.length) return;
-    NSUInteger a = [self _mwSplitAt:r.location], b = [self _mwSplitAt:NSMaxRange(r)];
-    for (NSUInteger k = a; k < b; k++) _r[k].len = 0;
+- (instancetype)initWithOwner:(NSMutableAttributedString *)owner backing:(NSMutableString *)backing;
+- (void)detachOwner;
+@end
+@implementation _MWAttributedTextView
+- (instancetype)initWithOwner:(NSMutableAttributedString *)owner backing:(NSMutableString *)backing {
+    if ((self = [super initWithCapacity:0])) {
+        _owner = owner;
+        _backing = [backing retain];
+    }
+    return self;
 }
+- (void)detachOwner { _owner = nil; }
+- (void)dealloc { [_backing release]; [super dealloc]; }
+- (NSUInteger)length { return [_backing length]; }
+- (unichar)characterAtIndex:(NSUInteger)i {
+    if (i >= [self length]) {
+        [NSException raise:NSRangeException format:@"mutableString index out of bounds"];
+        return 0;
+    }
+    return [_backing characterAtIndex:i];
+}
+- (void)getCharacters:(unichar *)buffer range:(NSRange)r {
+    NSUInteger n = [self length];
+    if (r.location > n || r.length > n - r.location) {
+        [NSException raise:NSRangeException format:@"mutableString range out of bounds"];
+        return;
+    }
+    [_backing getCharacters:buffer range:r];
+}
+- (const char *)UTF8String { return [_backing UTF8String]; }
+- (id)copyWithZone:(NSZone *)zone { return [_backing copyWithZone:zone]; }
+- (id)mutableCopyWithZone:(NSZone *)zone { return [_backing mutableCopyWithZone:zone]; }
 - (void)replaceCharactersInRange:(NSRange)r withString:(NSString *)s {
-    if (NSMaxRange(r) > [_s length]) [NSException raise:NSRangeException format:@"range out of bounds"];
-    NSDictionary *a = [[self _mwAttrsFor:r] retain];
-    [self _mwDelete:r];
-    if ([s length]) [self _mwInsertRun:a length:[s length] at:[self _mwSplitAt:r.location]];
-    [a release];
+    NSUInteger n = [self length];
+    if (r.location > n || r.length > n - r.location) {
+        [NSException raise:NSRangeException format:@"mutableString range out of bounds"];
+        return;
+    }
+    if (_owner) [_owner replaceCharactersInRange:r withString:s];
+    else [_backing replaceCharactersInRange:r withString:s];
+}
+/* The concrete NSMutableString convenience implementations use their own
+ * storage length. Route these two through the view's live length instead.
+ * Its other editing conveniences already dispatch to the replace primitive. */
+- (void)appendString:(NSString *)s { [self replaceCharactersInRange:NSMakeRange([self length], 0) withString:s]; }
+- (void)setString:(NSString *)s { [self replaceCharactersInRange:NSMakeRange(0, [self length]) withString:s]; }
+@end
+
+@implementation NSMutableAttributedString { _MWAttributedTextView *_textView; }
+- (void)dealloc {
+    [_textView detachOwner];
+    [_textView release];
+    [super dealloc];
+}
+/* Plan the edit against the complete original runs. Do not call _mwSync
+ * while the backing string and run lengths are temporarily different. */
+- (void)replaceCharactersInRange:(NSRange)r withString:(NSString *)s {
+    NSUInteger n = [_s length];
+    if (r.location > n || r.length > n - r.location) {
+        [NSException raise:NSRangeException format:@"range out of bounds"];
+        return;
+    }
+    NSUInteger inserted = [s length];
+    if (!r.length && !inserted) return;
+    [self _mwSync];
+    MWAttributedSplice plan;
+    if (!mw_attr_splice(_r, mw_run_length, _nr, n, r.location, r.length, &plan)) {
+        [NSException raise:NSInternalInconsistencyException format:@"attributed string run layout does not cover the string"];
+        return;
+    }
+    /* Retain boundary attributes before dropping the affected runs, even
+     * when the inherited attributes belong to a run being erased. */
+    NSDictionary *prefix = plan.prefix ? [_r[plan.first].a retain] : nil;
+    NSDictionary *suffix = plan.suffix ? [_r[plan.after - 1].a retain] : nil;
+    NSDictionary *attrs = inserted ? [(plan.inherit == MW_ATTR_NO_RUN ? empty_attrs() : _r[plan.inherit].a) retain] : nil;
+    if (plan.after > plan.first) {
+        for (NSUInteger k = plan.first; k < plan.after; ++k) [_r[k].a release];
+        memmove(_r + plan.first, _r + plan.after, (_nr - plan.after) * sizeof *_r);
+        _nr -= plan.after - plan.first;
+    }
+    NSUInteger at = plan.first;
+    if (plan.prefix) [self _mwInsertRun:prefix length:plan.prefix at:at++];
+    if (inserted) [self _mwInsertRun:attrs length:inserted at:at++];
+    if (plan.suffix) [self _mwInsertRun:suffix length:plan.suffix at:at];
+    [prefix release]; [attrs release]; [suffix release];
     [_s replaceCharactersInRange:r withString:s ? s : @""];
     [self _mwCoalesce];
 }
@@ -662,8 +761,10 @@ static NSDictionary *empty_attrs(void) { static NSDictionary *e; if (!e) e = [[N
 - (void)deleteCharactersInRange:(NSRange)r { [self replaceCharactersInRange:r withString:@""]; }
 - (void)setAttributedString:(NSAttributedString *)s { [self replaceCharactersInRange:NSMakeRange(0, [_s length]) withAttributedString:s]; }
 - (void)beginEditing { } - (void)endEditing { }
-/* ponytail: edits through this string bypass the runs (see -_mwSync) */
-- (NSMutableString *)mutableString { return _s; }
+- (NSMutableString *)mutableString {
+    if (!_textView) _textView = [[_MWAttributedTextView alloc] initWithOwner:self backing:_s];
+    return _textView;
+}
 @end
 
 /* ================================================================ NSTask, on posix_spawn: a thread per task waits for it to
