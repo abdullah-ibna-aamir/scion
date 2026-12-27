@@ -76,3 +76,89 @@ static inline MWTKRect mw_tk_fragment(double width,double x,double baseline,doub
     double w=fmax(0,advance-trailing)+2*pad;
     return (MWTKRect){x,baseline-ascent,w,h};
 }
+/* Drawing options choose first-line baseline vs line-fragment coordinates;
+ * positive constraints only. Font-leading is an explicit optional metric. */
+typedef struct {double y,width,height;} MWTKDrawing;
+static inline MWTKDrawing mw_tk_drawing_single(double advance,double ascent,double descent,double leading,double maxWidth,int includeLeading){
+    return (MWTKDrawing){-descent,maxWidth>0?fmin(maxWidth,advance):advance,ascent+descent+(includeLeading?leading:0)};
+}
+static inline double mw_tk_include_line_leading(double actual,double existing,int includeLeading){
+    return includeLeading?fmax(0,actual-existing):0;
+}
+/* Offset a bounded reveal rectangle into the text view's local coordinates. */
+static inline MWTKRect mw_tk_reveal_rect(MWTKBounds b,double x,double y){
+    return b.valid?(MWTKRect){b.minx+x,b.miny+y,b.maxx-b.minx,b.maxy-b.miny}:(MWTKRect){0,0,0,0};
+}
+typedef struct {double x,y,width,height;} MWTKAttachment;
+static inline MWTKAttachment mw_tk_attachment(double x,double y,double w,double h,double iw,double ih){
+    if(!isfinite(w)||!isfinite(h)||w<=0||h<=0){x=y=0;w=iw;h=ih;}
+    return(MWTKAttachment){isfinite(x)?x:0,isfinite(y)?y:0,isfinite(w)&&w>0?w:0,isfinite(h)&&h>0?h:0};
+}
+static inline int mw_tk_attachment_advance(MWTKAttachment a,double *advance,double *ascent,double *descent){
+    if(a.width<=0||a.height<=0)return 0;
+    *advance=a.width;*ascent=fmax(*ascent,a.y+a.height);*descent=fmax(*descent,-a.y);return 1;
+}
+static inline int mw_tk_temp_splice(MWTKRange r,ptrdiff_t delta,size_t before,size_t after,MWTKRange *old){
+    if(r.location>after||r.length>after-r.location||before>PTRDIFF_MAX||after>PTRDIFF_MAX||
+       (ptrdiff_t)after-(ptrdiff_t)before!=delta||(delta>0&&(size_t)delta>r.length)||
+       (delta<0&&delta<PTRDIFF_MIN+(ptrdiff_t)r.length))return 0;
+    ptrdiff_t previous=(ptrdiff_t)r.length-delta;
+    if(previous<0||r.location>before||(size_t)previous>before-r.location)return 0;
+    *old=(MWTKRange){r.location,(size_t)previous};return 1;
+}
+static inline int mw_tk_truncate_enabled(int multi,int flag,int wrapping,double width,double height){
+    return multi&&flag&&wrapping&&width>0&&height>0;
+}
+static inline int mw_tk_line_fits(double bottom,double height){return height<=0||bottom<=height+1e-6;}
+
+/* Ordered, nonoverlapping, noncontiguous selections. Preserve a lone caret;
+ * redundant zero-length entries do not introduce multicursor semantics. */
+static inline size_t mw_tk_selection_normalize(MWTKRange *r,size_t count,size_t length,size_t fallback){
+    size_t n=0,caret=fallback<length?fallback:length;
+    if(count)caret=mw_tk_clip(r[0],length).location;
+    for(size_t i=0;i<count;i++){
+        MWTKRange a=mw_tk_clip(r[i],length);if(!a.length)continue;
+        size_t j=n++;while(j&&r[j-1].location>a.location){r[j]=r[j-1];j--;}r[j]=a;
+    }
+    size_t out=0;
+    for(size_t i=0;i<n;i++){
+        MWTKRange a=r[i];
+        if(out&&a.location<=r[out-1].location+r[out-1].length){
+            size_t end=a.location+a.length,old=r[out-1].location+r[out-1].length;
+            if(end>old)r[out-1].length=end-r[out-1].location;
+        }else r[out++]=a;
+    }
+    if(!out){r[0]=(MWTKRange){caret,0};out=1;}return out;
+}
+/* Tracked dimensions leave the view's requested inset on both sides.
+ * A tiny positive minimum prevents a small tracked dimension being
+ * mistaken for an explicitly unbounded size (zero or less). */
+static inline double mw_tk_tracked_extent(double view,double inset,double fixed,int tracks){
+    return tracks?fmax(0.001,view-2*fmax(0,inset)):fixed;
+}
+static inline int mw_tk_allocate_line(size_t index,size_t maximum,double bottom,double height){
+    return (!maximum||index<maximum)&&mw_tk_line_fits(bottom,height);
+}
+
+/* Smallest contiguous interval enclosing every allocated scalar whose
+ * positioned typographic/ink bounds intersect the viewport. */
+typedef struct {size_t lo,hi;int valid;} MWTKRangeHull;
+static inline int mw_tk_viewport_intersects(MWTKBounds b,MWTKRect v){
+    return b.valid&&isfinite(v.x)&&isfinite(v.y)&&isfinite(v.w)&&isfinite(v.h)&&v.w>0&&v.h>0&&
+        b.minx<v.x+v.w&&v.x<b.maxx&&b.miny<v.y+v.h&&v.y<b.maxy;
+}
+static inline void mw_tk_viewport_add(MWTKRangeHull *h,MWTKBounds b,MWTKRect v,MWTKRange r){
+    if(!r.length||!mw_tk_viewport_intersects(b,v))return;
+    size_t end=r.location+r.length;
+    if(!h->valid){*h=(MWTKRangeHull){r.location,end,1};return;}
+    if(r.location<h->lo)h->lo=r.location;
+    if(end>h->hi)h->hi=end;
+}
+
+enum {MWTKStyleForeground=1,MWTKStyleBackground=2,MWTKStyleUnderline=4};
+typedef struct {MWTKRange range;unsigned styles;} MWTKSelectionPaint;
+static inline MWTKSelectionPaint mw_tk_selection_paint(MWTKRange r,size_t displayed,unsigned styles,int masked){
+    MWTKSelectionPaint p={mw_tk_clip(r,displayed),styles&(masked?MWTKStyleBackground:7u)};
+    if(!p.range.length)p.styles=0;
+    return p;
+}

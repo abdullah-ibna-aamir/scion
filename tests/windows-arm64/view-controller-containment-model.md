@@ -1,0 +1,3 @@
+# Detached controller containment
+
+Implement ordered retained children, safe nonretained parent link clearing at detach/dealloc, reparenting without losing solely parent-owned object, atomic prevalidation of invalid/duplicate/cyclic children, immutable snapshots and preferred-content-size callback for actual child size changes. See Apple [insertChild](https://developer.apple.com/documentation/appkit/nsviewcontroller/insertchild(_:at:)) and [preferredContentSizeDidChange](https://developer.apple.com/documentation/appkit/nsviewcontroller/preferredcontentsizedidchange(for:)). Host verifies actual insertion-slot function against ordered list oracle. No actual window, transition, view loading, input or animation. Expected exit 0, VIEW CONTROLLER CONTAINMENT MODEL OK.

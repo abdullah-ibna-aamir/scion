@@ -9,16 +9,27 @@
 #include <string.h>
 #include <pthread.h>
 #include "cgdashmodel.h"
+#include "nsimage_geometry.h"
+#include "nsmultipart_model.h"
+#include "nsframe_model.h"
+#include "nsgraphics_state.h"
 
 /* ======================================================================= NSGraphicsContext */
-/* NSCompositingOperation -> CGBlendMode (Clear..XOR are 0..10, the separable ones start at 14) */
+/* A context wrapper must observe the saved/restored shared graphics state,
+ * not its own stale property cache. Keep unsupported Highlight on the
+ * established normal/source-over fallback. */
+_Static_assert(NSCompositingOperationClear==0 && NSCompositingOperationXOR==10 &&
+    NSCompositingOperationPlusDarker==11 && NSCompositingOperationHighlight==12 &&
+    NSCompositingOperationPlusLighter==13 && NSCompositingOperationMultiply==14 &&
+    NSCompositingOperationLuminosity==28,"AppKit blend mapping");
+_Static_assert(kCGBlendModeNormal==0 && kCGBlendModeLuminosity==15 &&
+    kCGBlendModeClear==16 && kCGBlendModeXOR==25 && kCGBlendModePlusDarker==26 &&
+    kCGBlendModePlusLighter==27,"Quartz blend mapping");
 CGBlendMode mw_blend_mode(NSCompositingOperation o) {
-    return o == NSCompositingOperationClear ? kCGBlendModeClear : o == NSCompositingOperationCopy ? kCGBlendModeCopy
-         : o >= NSCompositingOperationSourceIn && o <= NSCompositingOperationXOR ? (CGBlendMode)(kCGBlendModeSourceIn + o - NSCompositingOperationSourceIn)
-         : o == NSCompositingOperationPlusDarker ? kCGBlendModePlusDarker : o == NSCompositingOperationPlusLighter ? kCGBlendModePlusLighter
-         : o >= NSCompositingOperationMultiply && o <= NSCompositingOperationLuminosity ? (CGBlendMode)(kCGBlendModeMultiply + o - NSCompositingOperationMultiply)
-         : kCGBlendModeNormal;
+    return (CGBlendMode)mw_context_cg_blend(o<=NSCompositingOperationLuminosity?(unsigned)o:29);
 }
+__attribute__((visibility("hidden"))) bool _mwCGContextShouldAntialias(CGContextRef c);
+__attribute__((visibility("hidden"))) CGBlendMode _mwCGContextBlendMode(CGContextRef c);
 @implementation NSGraphicsContext { CGContextRef _cg; BOOL _flipped; id _keep; NSImageInterpolation _interp; NSCompositingOperation _op; }
 static NSGraphicsContext *g_ctx;
 static NSMutableArray *g_ctx_stack;
@@ -55,11 +66,11 @@ static NSMutableArray *g_ctx_stack;
 - (void *)graphicsPort { return _cg; }
 - (BOOL)isFlipped { return _flipped; }
 - (BOOL)isDrawingToScreen { return _keep == nil; }
-- (BOOL)shouldAntialias { return YES; }
+- (BOOL)shouldAntialias { return _cg ? _mwCGContextShouldAntialias(_cg) : YES; }
 - (void)setShouldAntialias:(BOOL)f { CGContextSetShouldAntialias(_cg, f); }
 - (NSImageInterpolation)imageInterpolation { return _cg ? (NSImageInterpolation)CGContextGetInterpolationQuality(_cg) : _interp; }
 - (void)setImageInterpolation:(NSImageInterpolation)i { _interp = i; CGContextSetInterpolationQuality(_cg, (CGInterpolationQuality)i); }
-- (NSCompositingOperation)compositingOperation { return _op; }
+- (NSCompositingOperation)compositingOperation { return _cg ? (NSCompositingOperation)mw_context_ns_composite(_mwCGContextBlendMode(_cg)) : _op; }
 - (void)setCompositingOperation:(NSCompositingOperation)o {
     _op = o;
     CGContextSetBlendMode(_cg, mw_blend_mode(o));
@@ -79,6 +90,8 @@ CGContextRef mw_cg(void) { return [g_ctx CGContext]; }
 __attribute__((visibility("hidden"))) size_t mw_appkit_path_count(CGPathRef p);
 __attribute__((visibility("hidden"))) bool mw_appkit_path_element(CGPathRef p,size_t i,int *kind,CGPoint *points);
 __attribute__((visibility("hidden"))) bool mw_appkit_path_set_element(CGMutablePathRef p,size_t i,const CGPoint *points);
+__attribute__((visibility("hidden"))) CGMutablePathRef mw_appkit_path_flatten(CGPathRef p,double tolerance);
+__attribute__((visibility("hidden"))) CGMutablePathRef mw_appkit_path_reverse(CGPathRef p);
 @implementation NSBezierPath { CGMutablePathRef _p; NSWindingRule _rule; NSData *_dashPattern; CGFloat _dashPhase; }
 static CGFloat g_default_width = 1;
 + (NSBezierPath *)bezierPath { return [[[self alloc] init] autorelease]; }
@@ -191,8 +204,24 @@ static void last_path_element(void *info, const CGPathElement *e) { *(CGPathElem
     CGContextBeginPath(c); CGContextAddPath(c, _p);
     if (_rule == NSWindingRuleEvenOdd) CGContextEOClip(c); else CGContextClip(c);
 }
-- (void)setClip { [self addClip]; } /* ponytail: intersects instead of replacing the clip */
+- (void)setClip { CGContextResetClip(mw_cg()); [self addClip]; }
 - (BOOL)containsPoint:(NSPoint)p { return CGPathContainsPoint(_p, NULL, p, _rule == NSWindingRuleEvenOdd); }
+- (NSBezierPath *)mw_pathWithOwnedGeometry:(CGMutablePathRef)geometry {
+    if(!geometry){[NSException raise:NSInternalInconsistencyException format:@"Could not derive Bezier path"];return nil;}
+    NSBezierPath *out=[[[self class] alloc]init];
+    if(!out){CGPathRelease(geometry);return nil;}
+    CGPathRelease(out->_p);out->_p=geometry;
+    out.lineWidth=_lineWidth;out.miterLimit=_miterLimit;out.flatness=_flatness;
+    out.lineJoinStyle=_lineJoinStyle;out.lineCapStyle=_lineCapStyle;out->_rule=_rule;
+    out->_dashPattern=[_dashPattern retain];out->_dashPhase=_dashPhase;
+    return [out autorelease];
+}
+- (NSBezierPath *)bezierPathByFlatteningPath {
+    return [self mw_pathWithOwnedGeometry:mw_appkit_path_flatten(_p,_flatness)];
+}
+- (NSBezierPath *)bezierPathByReversingPath {
+    return [self mw_pathWithOwnedGeometry:mw_appkit_path_reverse(_p)];
+}
 - (void)transformUsingAffineTransform:(id)t {
     if (!t) return;
     CGAffineTransform transform = [(NSAffineTransform *)t transformStruct];
@@ -204,23 +233,28 @@ static void last_path_element(void *info, const CGPathElement *e) { *(CGPathElem
 }
 @end
 
-void NSRectFill(NSRect r) { CGContextFillRect(mw_cg(), r); }
-void NSRectFillList(const NSRect *r, NSInteger n) { CGContextFillRects(mw_cg(), r, (size_t)n); }
+/* Immediate rectangle helpers use fill paint and do not consume the
+ * current path. AppKit's no-operation variants explicitly use Copy. */
 void NSRectFillUsingOperation(NSRect r, NSCompositingOperation op) {
-    CGContextRef c = mw_cg();
-    if (op == NSCompositingOperationClear) { CGContextClearRect(c, r); return; }
-    CGContextSaveGState(c);
-    CGContextSetBlendMode(c, op == NSCompositingOperationCopy ? kCGBlendModeCopy : kCGBlendModeNormal);
-    CGContextFillRect(c, r);
-    CGContextRestoreGState(c);
+    CGContextRef c=mw_cg();if(!c)return;
+    if(op==NSCompositingOperationClear){CGContextClearRect(c,r);return;}
+    CGContextSaveGState(c);CGContextSetBlendMode(c,mw_blend_mode(op));
+    CGContextFillRect(c,r);CGContextRestoreGState(c);
 }
-void NSFrameRectWithWidth(NSRect r, CGFloat w) {
-    if (r.size.width <= 0 || r.size.height <= 0) return;
-    NSRect s[4] = {{r.origin, {r.size.width, w}}, {{r.origin.x, NSMaxY(r) - w}, {r.size.width, w}},
-                   {{r.origin.x, r.origin.y + w}, {w, r.size.height - 2 * w}}, {{NSMaxX(r) - w, r.origin.y + w}, {w, r.size.height - 2 * w}}};
-    CGContextFillRects(mw_cg(), s, 4);
+void NSRectFill(NSRect r) { NSRectFillUsingOperation(r,NSCompositingOperationCopy); }
+void NSRectFillListUsingOperation(const NSRect *r,NSInteger n,NSCompositingOperation op) {
+    CGContextRef c=mw_cg();if(!c||!r||n<=0)return;
+    CGContextSaveGState(c);CGContextSetBlendMode(c,mw_blend_mode(op));
+    CGContextFillRects(c,r,(size_t)n);CGContextRestoreGState(c);
 }
-void NSFrameRect(NSRect r) { NSFrameRectWithWidth(r, 1); }
+void NSRectFillList(const NSRect *r,NSInteger n) { NSRectFillListUsingOperation(r,n,NSCompositingOperationCopy); }
+void NSFrameRectWithWidthUsingOperation(NSRect r,CGFloat w,NSCompositingOperation op) {
+    MWImageRect strips[4];size_t n=mw_frame_strips((MWImageRect){r.origin.x,r.origin.y,r.size.width,r.size.height},w,strips);
+    NSRect rects[4];for(size_t i=0;i<n;i++)rects[i]=NSMakeRect(strips[i].x,strips[i].y,strips[i].w,strips[i].h);
+    NSRectFillListUsingOperation(rects,(NSInteger)n,op);
+}
+void NSFrameRectWithWidth(NSRect r,CGFloat w) { NSFrameRectWithWidthUsingOperation(r,w,NSCompositingOperationCopy); }
+void NSFrameRect(NSRect r) { NSFrameRectWithWidth(r,1); }
 void NSRectClip(NSRect r) { CGContextClipToRect(mw_cg(), r); }
 void NSRectClipList(const NSRect *r, NSInteger n) { CGContextClipToRects(mw_cg(), r, (size_t)n); }
 void NSEraseRect(NSRect r) { CGContextRef c = mw_cg(); CGContextSaveGState(c); CGContextSetGrayFillColor(c, 1, 1); CGContextFillRect(c, r); CGContextRestoreGState(c); }
@@ -549,10 +583,11 @@ static void draw_in(NSString *s, NSRect r, NSDictionary *a) {
     NSLineBreakMode lb = t.style ? t.style.lineBreakMode : NSLineBreakByWordWrapping;
     mw_draw_text_in(s, r, t.font, t.color, t.style ? t.style.alignment : NSTextAlignmentLeft, lb, YES, NO);
 }
+static NSAttributedString *drawing_string(NSString *s,NSDictionary *a){
+    return [[[NSAttributedString alloc]initWithString:s attributes:a] autorelease];
+}
 static NSRect bounding(NSString *s, NSSize size, NSStringDrawingOptions o, NSDictionary *a) {
-    Attrs t = attrs(a);
-    NSSize z = (o & NSStringDrawingUsesLineFragmentOrigin) ? mw_text_size_wrapped(s, t.font, size.width) : mw_text_size(s, t.font);
-    return NSMakeRect(0, 0, z.width, z.height);
+    return mw_text_drawing_bounds(drawing_string(s,a),size,o);
 }
 @implementation NSString (AppKitDrawing)
 - (NSSize)sizeWithAttributes:(NSDictionary *)a { return mw_text_size(self, attrs(a).font); }
@@ -560,8 +595,8 @@ static NSRect bounding(NSString *s, NSSize size, NSStringDrawingOptions o, NSDic
 - (void)drawInRect:(NSRect)r withAttributes:(NSDictionary *)a { draw_in(self, r, a); }
 - (NSRect)boundingRectWithSize:(NSSize)s options:(NSStringDrawingOptions)o attributes:(NSDictionary *)a { return bounding(self, s, o, a); }
 - (NSRect)boundingRectWithSize:(NSSize)s options:(NSStringDrawingOptions)o attributes:(NSDictionary *)a context:(id)c { return bounding(self, s, o, a); }
-- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o attributes:(NSDictionary *)a { draw_in(self, r, a); }
-- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o attributes:(NSDictionary *)a context:(id)c { draw_in(self, r, a); }
+- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o attributes:(NSDictionary *)a { mw_text_drawing_render(drawing_string(self,a),r,o); }
+- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o attributes:(NSDictionary *)a context:(id)c { mw_text_drawing_render(drawing_string(self,a),r,o); }
 @end
 /* attributed strings keep their runs: laid out by coretext.m */
 @implementation NSAttributedString (AppKitDrawing)
@@ -569,13 +604,12 @@ static NSRect bounding(NSString *s, NSSize size, NSStringDrawingOptions o, NSDic
 - (void)drawAtPoint:(NSPoint)p { NSSize z = mw_attr_size(self, 0); mw_attr_draw(self, NSMakeRect(p.x, p.y, z.width + 1, z.height), NO); }
 - (void)drawInRect:(NSRect)r { mw_attr_draw(self, r, YES); }
 static NSRect attr_bounding(NSAttributedString *s, NSSize size, NSStringDrawingOptions o) {
-    NSSize z = mw_attr_size(s, (o & NSStringDrawingUsesLineFragmentOrigin) ? size.width : 0);
-    return NSMakeRect(0, 0, z.width, z.height);
+    return mw_text_drawing_bounds(s,size,o);
 }
 - (NSRect)boundingRectWithSize:(NSSize)s options:(NSStringDrawingOptions)o { return attr_bounding(self, s, o); }
 - (NSRect)boundingRectWithSize:(NSSize)s options:(NSStringDrawingOptions)o context:(id)c { return attr_bounding(self, s, o); }
-- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o { mw_attr_draw(self, r, (o & NSStringDrawingUsesLineFragmentOrigin) != 0); }
-- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o context:(id)c { mw_attr_draw(self, r, (o & NSStringDrawingUsesLineFragmentOrigin) != 0); }
+- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o { mw_text_drawing_render(self,r,o); }
+- (void)drawWithRect:(NSRect)r options:(NSStringDrawingOptions)o context:(id)c { mw_text_drawing_render(self,r,o); }
 @end
 /* ======================================================================= images */
 NSString *const NSImageHintCTM = @"NSImageHintCTM";
@@ -605,14 +639,22 @@ static void image_interpolation(CGContextRef c, NSDictionary *hints) {
     if ([quality isKindOfClass:[NSNumber class]] && quality.unsignedIntegerValue <= NSImageInterpolationMedium)
         CGContextSetInterpolationQuality(c, (CGInterpolationQuality)quality.unsignedIntegerValue);
 }
-/* Clip to the destination, then map the full image so the requested source
- * region lands exactly there. Source coordinates are in image points. */
-static NSRect image_destination(CGContextRef c, NSRect dst, NSRect src, NSSize size, BOOL flipped) {
-    if (src.size.width <= 0 || src.size.height <= 0 || size.width <= 0 || size.height <= 0) return dst;
-    CGContextClipToRect(c, dst);
-    CGFloat sx = dst.size.width / src.size.width, sy = dst.size.height / src.size.height;
-    CGFloat y = flipped ? size.height - NSMaxY(src) : src.origin.y;
-    return NSMakeRect(dst.origin.x - src.origin.x * sx, dst.origin.y - y * sy, size.width * sx, size.height * sy);
+/* Source dimensions are logical image points. Compute whole-image drawing
+ * geometry and clip before rendering the chosen representation. */
+static MWImageRect image_model_rect(NSRect r) {
+    return (MWImageRect){r.origin.x,r.origin.y,r.size.width,r.size.height};
+}
+static NSRect image_ns_rect(MWImageRect r) { return NSMakeRect(r.x,r.y,r.w,r.h); }
+static BOOL image_destination(CGContextRef c, NSRect *dst, NSRect src, NSSize size, BOOL flipped) {
+    MWImageGeometry geometry;
+    if(!mw_image_draw_geometry(&geometry,image_model_rect(*dst),image_model_rect(src),size.width,size.height,flipped))return NO;
+    if(geometry.needsClip)CGContextClipToRect(c,image_ns_rect(geometry.clip));
+    *dst=image_ns_rect(geometry.whole);return YES;
+}
+static BOOL image_point_destination(NSRect *dst,NSPoint point,NSRect src,NSSize size,BOOL legacyFlipped) {
+    MWImageRect geometry;
+    if(!mw_image_point_destination(&geometry,image_model_rect(src),size.width,size.height,point.x,point.y,legacyFlipped))return NO;
+    *dst=image_ns_rect(geometry);return YES;
 }
 static void draw_image_hints(NSImage *image, NSRect rect, NSColor *tint, CGFloat alpha, BOOL respectFlipped, NSDictionary *hints);
 @implementation NSImageRep
@@ -627,7 +669,7 @@ static void draw_image_hints(NSImage *image, NSRect rect, NSColor *tint, CGFloat
     CGContextSetAlpha(c, a);
     image_interpolation(c, h);
     BOOL flipped = rf && [NSGraphicsContext currentContext].isFlipped;
-    r = image_destination(c, r, f, self.size, flipped);
+    if(!image_destination(c,&r,f,self.size,flipped)){CGContextRestoreGState(c);return NO;}
     if (flipped) {
         CGContextTranslateCTM(c, r.origin.x, NSMaxY(r));
         CGContextScaleCTM(c, 1, -1);
@@ -1088,17 +1130,16 @@ static NSMutableDictionary *g_named;
     [self drawInRect:r fromRect:f operation:o fraction:a respectFlipped:YES hints:nil];
 }
 - (void)drawAtPoint:(NSPoint)p fromRect:(NSRect)f operation:(NSCompositingOperation)o fraction:(CGFloat)a {
-    [self drawInRect:NSMakeRect(p.x, p.y, _size.width, _size.height) fromRect:f operation:o fraction:a];
+    NSRect dest;
+    if(image_point_destination(&dest,p,f,_size,NO))[self drawInRect:dest fromRect:f operation:o fraction:a];
 }
-/* the calls before macOS 10.10: never scaled, and upwards from p in a flipped view too */
+/* Deprecated compositing retains its lower-left point convention in a
+ * flipped view. Delegate once using the selected source dimensions. */
 - (void)compositeToPoint:(NSPoint)p fromRect:(NSRect)f operation:(NSCompositingOperation)o {
-    CGContextRef c = mw_cg();
-    if (!c) return;
-    BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
-    CGContextSaveGState(c);
-    CGContextClipToRect(c, NSMakeRect(p.x, flipped ? p.y - f.size.height : p.y, f.size.width, f.size.height));
-    [self drawInRect:NSMakeRect(p.x - f.origin.x, flipped ? p.y + f.origin.y - _size.height : p.y - f.origin.y, _size.width, _size.height) fromRect:f operation:o fraction:1];
-    CGContextRestoreGState(c);
+    NSRect dest;
+    BOOL flipped=[[NSGraphicsContext currentContext] isFlipped];
+    if(image_point_destination(&dest,p,f,_size,flipped))
+        [self drawInRect:dest fromRect:f operation:o fraction:1 respectFlipped:YES hints:nil];
 }
 - (void)compositeToPoint:(NSPoint)p operation:(NSCompositingOperation)o { [self compositeToPoint:p fromRect:NSMakeRect(0, 0, _size.width, _size.height) operation:o]; }
 - (void)drawInRect:(NSRect)r fromRect:(NSRect)f operation:(NSCompositingOperation)o fraction:(CGFloat)a respectFlipped:(BOOL)rf hints:(NSDictionary *)h {
@@ -1106,7 +1147,7 @@ static NSMutableDictionary *g_named;
     if (!c) return;
     CGContextSaveGState(c);
     CGContextSetBlendMode(c, mw_blend_mode(o));
-    r = image_destination(c, r, f, _size, rf && [NSGraphicsContext currentContext].isFlipped);
+    if(!image_destination(c,&r,f,_size,rf && [NSGraphicsContext currentContext].isFlipped)){CGContextRestoreGState(c);return;}
     draw_image_hints(self, r, nil, a, rf, h);
     CGContextRestoreGState(c);
 }
@@ -1145,6 +1186,42 @@ static void draw_image_hints(NSImage *i, NSRect r, NSColor *tint, CGFloat alpha,
     } else if (rep) [rep drawInRect:r];
     else if ([i respondsToSelector:@selector(_mwDrawHandlerIn:)] && i.isValid) [i _mwDrawHandlerIn:r];
     CGContextRestoreGState(c);
+}
+
+/* ======================================================================= resizable multipart controls */
+/* Repeat native-size tiles along their flexible axes, scaling only the
+ * orthogonal axis. Clip once to prevent fractional end tiles or corners
+ * from touching neighbouring pieces. The common bitmap path handles alpha
+ * and compositing, including a caller's flipped coordinate system. */
+static void draw_image_part(NSImage *image,MWImageRect area,BOOL tileX,BOOL tileY,
+                            NSCompositingOperation op,CGFloat alpha,BOOL flipped) {
+    CGContextRef c=mw_cg();if(!c||!image)return;
+    NSSize size=image.size;MWPartTiles grid;
+    if(!mw_part_tiles(area,size.width,size.height,tileX,tileY,&grid))return;
+    CGContextSaveGState(c);
+    @try {
+        CGContextClipToRect(c,image_ns_rect(area));
+        for(size_t y=0;y<grid.ny;y++)for(size_t x=0;x<grid.nx;x++)
+            [image drawInRect:image_ns_rect(mw_part_tile(grid,x,y)) fromRect:NSZeroRect
+             operation:op fraction:alpha respectFlipped:flipped hints:nil];
+    } @finally { CGContextRestoreGState(c); }
+}
+void NSDrawThreePartImage(NSRect frame,NSImage *start,NSImage *center,NSImage *end,BOOL vertical,
+                          NSCompositingOperation op,CGFloat alpha,BOOL flipped) {
+    NSSize a=start.size,b=end.size;MWImageRect region[3];
+    if(!mw_three_parts(image_model_rect(frame),vertical?a.height:a.width,vertical?b.height:b.width,vertical,region))return;
+    draw_image_part(start,region[0],NO,NO,op,alpha,flipped);
+    draw_image_part(center,region[1],!vertical,vertical,op,alpha,flipped);
+    draw_image_part(end,region[2],NO,NO,op,alpha,flipped);
+}
+void NSDrawNinePartImage(NSRect frame,NSImage *topLeft,NSImage *top,NSImage *topRight,
+                         NSImage *left,NSImage *center,NSImage *right,
+                         NSImage *bottomLeft,NSImage *bottom,NSImage *bottomRight,
+                         NSCompositingOperation op,CGFloat alpha,BOOL flipped) {
+    NSSize a=topLeft.size,b=bottomRight.size;MWImageRect region[9];
+    if(!mw_nine_parts(image_model_rect(frame),a.width,b.width,a.height,b.height,flipped,region))return;
+    NSImage *pieces[9]={topLeft,top,topRight,left,center,right,bottomLeft,bottom,bottomRight};
+    for(unsigned i=0;i<9;i++)draw_image_part(pieces[i],region[i],i%3==1,i/3==1,op,alpha,flipped);
 }
 
 /* ======================================================================= the window compositor */

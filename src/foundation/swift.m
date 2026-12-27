@@ -8,6 +8,8 @@
 #include "base64decode.h"
 #include "textbounds.h"
 #include "grapheme16.h"
+#include "localizedsearch16.h"
+#include "indexpathmodel.h"
 int pipe(int[2]);
 __attribute__((visibility("hidden"))) NSString *pct_encode(NSString *s, NSCharacterSet *allowed), *pct_decode(NSString *s);   /* url.m */
 
@@ -636,8 +638,20 @@ static id adopt(NSString *me, NSString *s) { if (!s) { [me release]; return nil;
 - (NSString *)localizedUppercaseString { return [self uppercaseString]; }
 - (NSComparisonResult)compare:(NSString *)o options:(NSStringCompareOptions)m range:(NSRange)r locale:(id)l { return [self compare:o options:m range:r]; }
 - (NSRange)rangeOfString:(NSString *)s options:(NSStringCompareOptions)m range:(NSRange)r locale:(NSLocale *)l { return [self rangeOfString:s options:m range:r]; }
-- (BOOL)localizedStandardContainsString:(NSString *)s { return [self rangeOfString:s options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound; }
-- (NSRange)localizedStandardRangeOfString:(NSString *)s { return [self rangeOfString:s options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch]; }
+- (BOOL)localizedStandardContainsString:(NSString *)s { return [self localizedStandardRangeOfString:s].location!=NSNotFound; }
+- (NSRange)localizedStandardRangeOfString:(NSString *)s {
+    if(!s)mw_raise("NSInvalidArgumentException","localized search requires a string");
+    NSUInteger a=[self length],b=[s length];
+    if(!a||!b)return NSMakeRange(NSNotFound,0);
+    if(a>SIZE_MAX/(3*sizeof(MWSearchAtom))||b>SIZE_MAX/(3*sizeof(MWSearchAtom))||b>SIZE_MAX/(3*sizeof(size_t)))
+        mw_raise("NSMallocException","localized search text too large");
+    MWSearchAtom *hay=malloc(a*3*sizeof *hay),*needle=malloc(b*3*sizeof *needle);size_t *failure=malloc(b*3*sizeof *failure);
+    if(!hay||!needle||!failure){free(hay);free(needle);free(failure);mw_raise("NSMallocException","localized search allocation failed");}
+    size_t n=mw_search_atoms(self,text_unit_at,a,hay),m=mw_search_atoms(s,text_unit_at,b,needle);
+    MWGSpan r=mw_search_first(hay,n,needle,m,failure);
+    free(hay);free(needle);free(failure);
+    return r.location==SIZE_MAX?NSMakeRange(NSNotFound,0):NSMakeRange(r.location,r.length);
+}
 - (NSString *)commonPrefixWithString:(NSString *)o options:(NSStringCompareOptions)m {
     NSUInteger n = MIN([self length], [o length]), i = 0;
     for (; i < n; i++) {
@@ -824,27 +838,50 @@ static NSData *b64_decode(NSData *data, NSString *text, BOOL ignore) {
 @end
 
 /* ======================================================================= the rest of the overlay's needs */
+static size_t mw_path_object_index(void *context,size_t position) { return [(NSIndexPath *)context indexAtPosition:position]; }
 @implementation NSIndexPath { NSUInteger *_ix, _len; }
-- (instancetype)initWithIndexes:(const NSUInteger [])ix length:(NSUInteger)n { _ix = malloc((n ? n : 1) * sizeof *_ix); memcpy(_ix, ix, n * sizeof *_ix); _len = n; return self; }
+- (instancetype)initWithIndexes:(const NSUInteger [])ix length:(NSUInteger)n {
+    if (!(self=[super init])) return nil;
+    size_t bytes;
+    if (!mw_path_storage(n,&bytes) || (n && !ix)) {
+        [self release]; mw_raise("NSInvalidArgumentException","invalid index path values or length");
+    }
+    if (bytes) {
+        _ix=malloc(bytes);
+        if (!_ix) { [self release]; mw_raise("NSMallocException","cannot allocate index path values"); }
+        memcpy(_ix,ix,bytes);
+    }
+    _len=n; return self;
+}
 - (instancetype)initWithIndex:(NSUInteger)i { return [self initWithIndexes:&i length:1]; }
-- (instancetype)init { return [self initWithIndexes:0 length:0]; }
+- (instancetype)init { return [self initWithIndexes:NULL length:0]; }
 + (instancetype)indexPathWithIndex:(NSUInteger)i { return [[[self alloc] initWithIndex:i] autorelease]; }
 + (instancetype)indexPathWithIndexes:(const NSUInteger [])ix length:(NSUInteger)n { return [[[self alloc] initWithIndexes:ix length:n] autorelease]; }
 - (void)dealloc { free(_ix); [super dealloc]; }
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
 - (NSUInteger)length { return _len; }
 - (NSUInteger)indexAtPosition:(NSUInteger)p { return p < _len ? _ix[p] : NSNotFound; }
-- (void)getIndexes:(NSUInteger *)out range:(NSRange)r { memcpy(out, _ix + r.location, r.length * sizeof *_ix); }
-- (void)getIndexes:(NSUInteger *)out { memcpy(out, _ix, _len * sizeof *_ix); }
-- (NSIndexPath *)indexPathByAddingIndex:(NSUInteger)i {
-    NSUInteger *t = malloc((_len + 1) * sizeof *t); memcpy(t, _ix, _len * sizeof *t); t[_len] = i;
-    NSIndexPath *p = [NSIndexPath indexPathWithIndexes:t length:_len + 1]; free(t); return p;
+- (void)getIndexes:(NSUInteger *)out range:(NSRange)r {
+    if (!mw_path_valid_range(_len,r.location,r.length)) mw_raise("NSRangeException","index path position range out of bounds");
+    if (!r.length) return;
+    if (!out) mw_raise("NSInvalidArgumentException","missing destination for index path values");
+    memcpy(out,_ix+r.location,r.length*sizeof *_ix);
 }
-- (NSIndexPath *)indexPathByRemovingLastIndex { return [NSIndexPath indexPathWithIndexes:_ix length:_len ? _len - 1 : 0]; }
+- (void)getIndexes:(NSUInteger *)out { [self getIndexes:out range:NSMakeRange(0,_len)]; }
+- (NSIndexPath *)indexPathByAddingIndex:(NSUInteger)i {
+    size_t bytes;
+    if (_len==NSUIntegerMax || !mw_path_storage(_len+1,&bytes)) mw_raise("NSRangeException","index path length out of bounds");
+    NSUInteger *t=malloc(bytes);
+    if (!t) mw_raise("NSMallocException","cannot append index path value");
+    if (_len) memcpy(t,_ix,_len*sizeof *t);
+    t[_len]=i; NSIndexPath *p=nil;
+    @try { p=[NSIndexPath indexPathWithIndexes:t length:_len+1]; }
+    @finally { free(t); }
+    return p;
+}
+- (NSIndexPath *)indexPathByRemovingLastIndex { return [NSIndexPath indexPathWithIndexes:_ix length:_len ? _len-1 : 0]; }
 - (NSComparisonResult)compare:(NSIndexPath *)o {
-    NSUInteger n = MIN(_len, [o length]);
-    for (NSUInteger i = 0; i < n; i++) { NSUInteger b = [o indexAtPosition:i]; if (_ix[i] != b) return _ix[i] < b ? NSOrderedAscending : NSOrderedDescending; }
-    return _len < [o length] ? NSOrderedAscending : _len > [o length] ? NSOrderedDescending : NSOrderedSame;
+    return (NSComparisonResult)mw_path_order(_ix,_len,[o length],mw_path_object_index,o);
 }
 - (BOOL)isEqual:(id)o { return [o isKindOfClass:[NSIndexPath class]] && [self compare:o] == NSOrderedSame; }
 - (NSUInteger)hash { NSUInteger h = _len; for (NSUInteger i = 0; i < _len; i++) h = h * 31 + _ix[i]; return h; }

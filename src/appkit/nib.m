@@ -421,9 +421,6 @@ NSNotificationName const NSComboBoxSelectionDidChangeNotification = @"NSComboBox
     _comboSelected=-1; [self _mwComboSelectionChanged];
 }
 @end
-@interface NSLevelIndicatorCell : NSActionCell @end @implementation NSLevelIndicatorCell @end
-@interface NSStepperCell : NSActionCell @end @implementation NSStepperCell @end
-@interface NSDatePickerCell : NSActionCell @end @implementation NSDatePickerCell @end
 @interface NSPathCell : NSActionCell @end @implementation NSPathCell @end
 @interface NSTokenFieldCell : NSTextFieldCell @end @implementation NSTokenFieldCell @end
 @interface NSFormCell : NSActionCell @end @implementation NSFormCell @end

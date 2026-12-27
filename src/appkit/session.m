@@ -226,33 +226,85 @@ BOOL mw_apple_event_url(NSString *url) {
 - (void)removeObjectForKey:(id)k { [_l lock]; [_d removeObjectForKey:k]; [_l unlock]; }
 - (void)removeAllObjects { [_l lock]; [_d removeAllObjects]; [_l unlock]; }
 @end
-@interface NSDateComponentsFormatter : NSFormatter
-@property NSInteger unitsStyle; @property NSUInteger allowedUnits, zeroFormattingBehavior; @property NSInteger maximumUnitCount; @property BOOL collapsesLargestUnit, allowsFractionalUnits, includesApproximationPhrase, includesTimeRemainingPhrase; @property (copy) id calendar;
-@end
-@implementation NSDateComponentsFormatter   /* English, like the date styles; days to seconds */
-- (NSString *)stringFromTimeInterval:(NSTimeInterval)t {
-    static const struct { NSUInteger unit; long s; const char *full, *abbr; } u[] = {{NSCalendarUnitDay, 86400, "day", "d"}, {NSCalendarUnitHour, 3600, "hour", "h"}, {NSCalendarUnitMinute, 60, "minute", "m"}, {NSCalendarUnitSecond, 1, "second", "s"}};
-    long left = (long)fabs(t); NSMutableArray *a = [NSMutableArray array]; NSUInteger allowed = _allowedUnits ?: ~0ul;
-    BOOL digits = _unitsStyle == 0, words = _unitsStyle >= 3, begun = NO;
-    for (int i = 0; i < 4; i++) {
-        if (!(allowed & u[i].unit)) continue;
-        long n = left / u[i].s; BOOL last = i == 3 || !(allowed & (i == 0 ? NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond : i == 1 ? NSCalendarUnitMinute | NSCalendarUnitSecond : NSCalendarUnitSecond));
-        if (!n && !(last && !a.count) && !(digits && begun)) continue;
-        left -= n * u[i].s;
-        [a addObject:digits ? [NSString stringWithFormat:begun ? @"%02ld" : @"%ld", n] : words ? [NSString stringWithFormat:@"%ld %s%s", n, u[i].full, n == 1 ? "" : "s"] : [NSString stringWithFormat:@"%ld%s", n, u[i].abbr]];
-        begun = YES;
-        if (_maximumUnitCount > 0 && (NSInteger)a.count >= _maximumUnitCount) break;
-    }
-    return [NSString stringWithFormat:@"%s%@", t < 0 ? "-" : "", [a componentsJoinedByString:digits ? @":" : words ? @", " : @" "]];
+/* Existing AppKit export provider retained for two-level guest bindings.
+ * Public Foundation API is declared once in the public header. */
+#include "durationformat_model.h"
+static NSString *mw_duration_spell(uint64_t x) {
+    static NSString *const small[]={@"zero",@"one",@"two",@"three",@"four",@"five",@"six",@"seven",@"eight",@"nine",@"ten",@"eleven",@"twelve",@"thirteen",@"fourteen",@"fifteen",@"sixteen",@"seventeen",@"eighteen",@"nineteen"};
+    static NSString *const tens[]={@"",@"",@"twenty",@"thirty",@"forty",@"fifty",@"sixty",@"seventy",@"eighty",@"ninety"};
+    if(x<20)return small[x];
+    if(x<100)return x%10?[NSString stringWithFormat:@"%@-%@",tens[x/10],small[x%10]]:tens[x/10];
+    return [NSString stringWithFormat:@"%llu",(unsigned long long)x];
 }
-- (NSString *)stringFromDate:(NSDate *)a toDate:(NSDate *)b { return [self stringFromTimeInterval:[b timeIntervalSinceDate:a]]; }
+@implementation NSDateComponentsFormatter
+- (instancetype)init {
+    if((self=[super init])) {
+        _allowedUnits=NSCalendarUnitDay|NSCalendarUnitHour|NSCalendarUnitMinute|NSCalendarUnitSecond;
+        _zeroFormattingBehavior=NSDateComponentsFormatterZeroFormattingBehaviorDefault;
+    }
+    return self;
+}
+- (void)dealloc { [_calendar release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)zone {
+    NSDateComponentsFormatter *f=[[[self class] allocWithZone:zone] init];
+    f.allowedUnits=_allowedUnits;f.unitsStyle=_unitsStyle;f.zeroFormattingBehavior=_zeroFormattingBehavior;
+    f.maximumUnitCount=_maximumUnitCount;f.collapsesLargestUnit=_collapsesLargestUnit;
+    f.allowsFractionalUnits=_allowsFractionalUnits;f.includesApproximationPhrase=_includesApproximationPhrase;
+    f.includesTimeRemainingPhrase=_includesTimeRemainingPhrase;f.calendar=_calendar;
+    return f;
+}
+- (NSString *)stringFromTimeInterval:(NSTimeInterval)t {
+    static const NSUInteger units[]={NSCalendarUnitDay,NSCalendarUnitHour,NSCalendarUnitMinute,NSCalendarUnitSecond};
+    static const char *full[]={"day","hour","minute","second"}, *shortNames[]={"day","hr","min","sec"}, *abbr[]={"d","h","m","s"};
+    unsigned mask=0;for(unsigned i=0;i<4;++i)if(_allowedUnits&units[i])mask|=1u<<i;
+    if(!mask&&_allowedUnits==0)mask=15; // original default four fixed units
+    BOOL positional=_unitsStyle==NSDateComponentsFormatterUnitsStylePositional;
+    MWDuration d;
+    unsigned limit=_maximumUnitCount>0&&_maximumUnitCount<4?(unsigned)_maximumUnitCount:0;
+    if(!mw_duration_parts(t,mask,(unsigned)_zeroFormattingBehavior,positional,limit,&d))return nil;
+    NSMutableString *s=[NSMutableString string];
+    if(_includesApproximationPhrase)[s appendString:@"About "];
+    if(d.negative)[s appendString:@"-"];
+    for(unsigned i=0;i<d.count;++i) {
+        MWDurationPart p=d.parts[i];unsigned k=p.unit;unsigned long long n=p.amount;
+        if(i) {
+            BOOL daysBefore=positional&&d.parts[i-1].unit==0;
+            [s appendString:positional?(daysBefore?@" ":@":"):
+              (_unitsStyle==NSDateComponentsFormatterUnitsStyleAbbreviated||_unitsStyle==NSDateComponentsFormatterUnitsStyleBrief?@" ":@", ")];
+        }
+        if(positional) {
+            if(k==0)[s appendFormat:@"%llud",n];
+            else {
+                BOOL afterTime=i&&d.parts[i-1].unit!=0;
+                BOOL padding=_zeroFormattingBehavior!=NSDateComponentsFormatterZeroFormattingBehaviorNone;
+                [s appendFormat:afterTime&&padding?@"%02llu":@"%llu",n];
+            }
+        } else if(_unitsStyle==NSDateComponentsFormatterUnitsStyleAbbreviated) [s appendFormat:@"%llu%s",n,abbr[k]];
+        else if(_unitsStyle==NSDateComponentsFormatterUnitsStyleBrief) [s appendFormat:@"%llu%s",n,shortNames[k]];
+        else if(_unitsStyle==NSDateComponentsFormatterUnitsStyleShort) [s appendFormat:@"%llu %s",n,shortNames[k]];
+        else if(_unitsStyle==NSDateComponentsFormatterUnitsStyleSpellOut) [s appendFormat:@"%@ %s%s",mw_duration_spell(n),full[k],n==1?"":"s"];
+        else [s appendFormat:@"%llu %s%s",n,full[k],n==1?"":"s"];
+    }
+    if(_includesTimeRemainingPhrase)[s appendString:@" remaining"];
+    return [[s copy] autorelease];
+}
+- (NSString *)stringFromDate:(NSDate *)a toDate:(NSDate *)b {
+    if(!a||!b)return nil;
+    return [self stringFromTimeInterval:[b timeIntervalSinceDate:a]];
+}
 - (NSString *)stringFromDateComponents:(NSDateComponents *)c {
-    double t = 0; NSInteger v[4] = {c.day, c.hour, c.minute, c.second}; static const long s[4] = {86400, 3600, 60, 1};
-    for (int i = 0; i < 4; i++) if (v[i] != NSIntegerMax) t += (double)v[i] * s[i];
+    if(!c)return nil;
+    double t=0;NSInteger v[]={c.day,c.hour,c.minute,c.second};
+    for(unsigned i=0;i<4;++i)if(v[i]!=NSDateComponentUndefined)t+=(double)v[i]*mw_duration_seconds[i];
     return [self stringFromTimeInterval:t];
 }
-- (NSString *)stringForObjectValue:(id)o { return [o isKindOfClass:[NSDateComponents class]] ? [self stringFromDateComponents:o] : [o respondsToSelector:@selector(doubleValue)] ? [self stringFromTimeInterval:[o doubleValue]] : nil; }
-+ (NSString *)localizedStringFromDateComponents:(NSDateComponents *)c unitsStyle:(NSInteger)s { NSDateComponentsFormatter *f = [[[self alloc] init] autorelease]; f.unitsStyle = s; return [f stringFromDateComponents:c]; }
+- (NSString *)stringForObjectValue:(id)o {
+    if([o isKindOfClass:[NSDateComponents class]])return [self stringFromDateComponents:o];
+    return [o isKindOfClass:[NSNumber class]]?[self stringFromTimeInterval:[o doubleValue]]:nil;
+}
++ (NSString *)localizedStringFromDateComponents:(NSDateComponents *)c unitsStyle:(NSDateComponentsFormatterUnitsStyle)s {
+    NSDateComponentsFormatter *f=[[[self alloc]init]autorelease];f.unitsStyle=s;return [f stringFromDateComponents:c];
+}
 @end
 /* the tabs of a settings window: a row of buttons over the chosen controller's view */
 @interface NSTabViewController : NSViewController
@@ -573,13 +625,6 @@ int TransformProcessType(const void *psn, uint32_t type) { [NSApp setActivationP
 CFTypeRef CFNotificationCenterGetDistributedCenter(void) { static id c; return (CFTypeRef)(c ?: (c = [[NSObject alloc] init])); }   /* nobody posts to it */
 void CFNotificationCenterAddObserver(CFTypeRef c, const void *o, void *cb, CFStringRef n, const void *obj, long b) { }
 void CFNotificationCenterRemoveObserver(CFTypeRef c, const void *o, CFStringRef n, const void *obj) { }
-void NSDrawThreePartImage(NSRect f, NSImage *a, NSImage *m, NSImage *b, BOOL vertical, NSCompositingOperation op, CGFloat alpha, BOOL flipped) {
-    CGFloat x = f.origin.x, w1 = a.size.width, w2 = b.size.width;
-    if (vertical) { [m drawInRect:f fromRect:NSZeroRect operation:op fraction:alpha]; return; }
-    [a drawInRect:NSMakeRect(x, f.origin.y, w1, f.size.height) fromRect:NSZeroRect operation:op fraction:alpha];
-    [m drawInRect:NSMakeRect(x + w1, f.origin.y, f.size.width - w1 - w2, f.size.height) fromRect:NSZeroRect operation:op fraction:alpha];
-    [b drawInRect:NSMakeRect(x + f.size.width - w2, f.origin.y, w2, f.size.height) fromRect:NSZeroRect operation:op fraction:alpha];
-}
 @implementation NSString (MWUserNotifications)
 + (NSString *)localizedUserNotificationStringForKey:(NSString *)k arguments:(NSArray *)a {   /* each %@ in turn */
     NSArray *parts = [[[NSBundle mainBundle] localizedStringForKey:k value:nil table:nil] componentsSeparatedByString:@"%@"];

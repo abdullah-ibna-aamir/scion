@@ -3,7 +3,7 @@
  * Device space is y-up in pixels; memory row 0 is the top, as in CG. Paths are stored in device space (transformed by the
  * CTM when they are built, like CG). Filling: scanlines with 4 sub-rows and exact horizontal coverage (antialiased),
  * nonzero or even-odd. Strokes become consistently oriented polygons (segments, joins, caps) filled nonzero.
- * ponytail: no shadows; every edge is visited per sub-row
+ * Every edge is visited per sub-row
  * (fine for UI paths; an active-edge list if huge paths show up). */
 #import "internal.h"
 #include "cgcolorvalues.h"
@@ -24,8 +24,11 @@
 #include "cgpath_rect.h"
 #include "cgbitmap_sampling.h"
 #include "cgimage_mask_model.h"
+#include "cgshadow_model.h"
 #define MW_BEZIER_POINT CGPoint
 #include "bezieredit_model.h"
+#include "beziertransform_model.h"
+#include "cgclipreset_model.h"
 #undef MW_BEZIER_POINT
 #include <limits.h>
 #include <stdlib.h>
@@ -270,6 +273,33 @@ __attribute__((visibility("hidden"))) bool mw_appkit_path_set_element(CGMutableP
     if(!p||!mw_bezier_replace(P(p)->_e,P(p)->_n,i,points))return false;
     return mw_bezier_tail(P(p)->_e,P(p)->_n,&P(p)->_start,&P(p)->_cur);
 }
+/* Checked output growth for ordinary derived paths. A failure discards
+ * the candidate rather than mutating the source or returning a partial
+ * flattened path. */
+static bool mw_appkit_transform_emit(void *ctx,int type,const CGPoint *points,unsigned n){
+    _MWCGPath *p=ctx;
+    if(p->_n>=1048576)return false;
+    for(unsigned j=0;j<n;j++)if(!mw_bezier_finite(points[j]))return false;
+    if(p->_n==p->_cap){
+        size_t cap=p->_cap?p->_cap*2:16;
+        Elem *next=realloc(p->_e,cap*sizeof *next);if(!next)return false;
+        p->_e=next;p->_cap=cap;
+    }
+    pelem(p,type,(int)n,points,NULL);return true;
+}
+__attribute__((visibility("hidden"))) CGMutablePathRef mw_appkit_path_flatten(CGPathRef p,double tolerance){
+    if(!p)return NULL;
+    _MWCGPath *out=[[_MWCGPath alloc]init];if(!out)return NULL;
+    if(!mw_bezier_flatten(P(p)->_e,P(p)->_n,tolerance,mw_appkit_transform_emit,out)){[out release];return NULL;}
+    return (CGMutablePathRef)out;
+}
+__attribute__((visibility("hidden"))) CGMutablePathRef mw_appkit_path_reverse(CGPathRef p){
+    if(!p)return NULL;
+    _MWCGPath *out=[[_MWCGPath alloc]init];if(!out)return NULL;
+    if(!mw_bezier_reverse(P(p)->_e,P(p)->_n,mw_appkit_transform_emit,out)){[out release];return NULL;}
+    return (CGMutablePathRef)out;
+}
+
 
 static CGRect pbounds(_MWCGPath *p, const CGAffineTransform *t) {
     if (!p->_n) return CGRectNull;
@@ -630,6 +660,7 @@ typedef struct GState {
     CGColorSpaceRef fillSpace, strokeSpace; /* explicit spaces, owned by this state */
     size_t fillComponents, strokeComponents; /* implicit device models when space is NULL */
     CGFloat alpha, lw, miter;
+    double shadowDX, shadowDY, shadowBlur; float shadow[4]; /* straight RGBA */
     NSData *dash; CGFloat dashPhase;  /* immutable user-space dash pattern */
     int cap, join, blend, interp;
     BOOL aa;
@@ -881,14 +912,33 @@ void CGContextSetLineDash(CGContextRef c, CGFloat phase, const CGFloat *l, size_
     [G->dash release]; G->dash = dash; G->dashPhase = n ? phase : 0;
 }
 void CGContextSetShouldAntialias(CGContextRef c, bool f) { if (c) G->aa = f; }
+__attribute__((visibility("hidden"))) bool _mwCGContextShouldAntialias(CGContextRef c) { return c ? G->aa : true; }
 void CGContextSetAllowsAntialiasing(CGContextRef c, bool f) { if (c) C(c)->_allowsAntialiasing = f; }
 void CGContextSetShouldSmoothFonts(CGContextRef c, bool f) { }
 void CGContextSetAllowsFontSmoothing(CGContextRef c, bool f) { }
 void CGContextSetInterpolationQuality(CGContextRef c, CGInterpolationQuality q) { if (c) G->interp = q; }
 CGInterpolationQuality CGContextGetInterpolationQuality(CGContextRef c) { return c ? G->interp : 0; }
 void CGContextSetBlendMode(CGContextRef c, CGBlendMode m) { if (c) G->blend = m; }
-void CGContextSetShadow(CGContextRef c, CGSize o, CGFloat b) { }
-void CGContextSetShadowWithColor(CGContextRef c, CGSize o, CGFloat b, CGColorRef k) { }
+__attribute__((visibility("hidden"))) CGBlendMode _mwCGContextBlendMode(CGContextRef c) { return c ? G->blend : kCGBlendModeNormal; }
+/* Quartz offset/blur are in default user space, independent of custom
+ * CTM. The software surface's rows run downwards. */
+void CGContextSetShadow(CGContextRef c, CGSize o, CGFloat b) {
+    if(!c||!isfinite(o.width)||!isfinite(o.height)||!isfinite(b))return;
+    G->shadowDX=o.width;G->shadowDY=-o.height;G->shadowBlur=fmax(0,b);
+    setc(G->shadow,0,0,0,1./3.);
+}
+void CGContextSetShadowWithColor(CGContextRef c, CGSize o, CGFloat b, CGColorRef k) {
+    if(!c)return;
+    if(!k){G->shadow[3]=0;return;}
+    if(!isfinite(o.width)||!isfinite(o.height)||!isfinite(b))return;
+    size_t n=CGColorGetNumberOfComponents(k);
+    if(n!=2&&n!=4)return;
+    if(!mw_cg_components_to_rgba(G->shadow,CGColorGetComponents(k),n-1))return;
+    G->shadowDX=o.width;G->shadowDY=-o.height;G->shadowBlur=fmax(0,b);
+}
+static bool shadow_enabled(_MWCGContext *x) {
+    return x->_gs->shadow[3]>0&&x->_gs->alpha>0&&x->_gs->blend!=kCGBlendModeClear;
+}
 void CGContextSetFlatness(CGContextRef c, CGFloat f) { }
 
 /* ---------------------------------------------------------------- the current path (device space) */
@@ -931,6 +981,7 @@ struct Paint {
     float solid[4];
     _MWCGImage *img; CGAffineTransform inv; BOOL nearest; float tint[4];
     const _MWCGGradient *gradient; MWGradientProjection projection;
+    const uint8_t *groupPixels; size_t groupW,groupH;
 };
 enum { S = 4 }; /* sub-rows per pixel row */
 typedef void (*Sink)(_MWCGContext *, int y, int x0, int x1, const float *cov, void *ctx);
@@ -938,11 +989,13 @@ typedef void (*Sink)(_MWCGContext *, int y, int x0, int x1, const float *cov, vo
 static void raster(_MWCGContext *x, Edges *E, BOOL eo, BOOL aa, Sink sink, void *ctx) {
     GState *g = x->_gs;
     if (!E->n || x->_failedGroupDepth) return;
-    int y0 = (int)fmaxf(floorf(E->miny), g->cy0), y1 = (int)fminf(ceilf(E->maxy), g->cy1);
-    int x0 = (int)fmaxf(floorf(E->minx), g->cx0), x1 = (int)fminf(ceilf(E->maxx) + 1, g->cx1);
-    if (y0 >= y1 || x0 >= x1) return;
+    double ly=fmax(floor(E->miny),g->cy0),hy=fmin(ceil(E->maxy),g->cy1);
+    double lx=fmax(floor(E->minx),g->cx0),hx=fmin(ceil(E->maxx)+1,g->cx1);
+    if(!isfinite(ly)||!isfinite(hy)||!isfinite(lx)||!isfinite(hx)||ly>=hy||lx>=hx||hx-lx>INT_MAX-2)return;
+    int y0=(int)ly,y1=(int)hy,x0=(int)lx,x1=(int)hx;
     float *cov = calloc((size_t)(x1 - x0 + 2), sizeof(float));
     size_t cap = 64; struct X { float x; int d; } *xs = malloc(cap * sizeof *xs);
+    if(!cov||!xs){free(cov);free(xs);return;}
     int subs = aa ? S : 1;
     Edge *a = &E->e[0], *b = &E->e[1];
     if (E->n == 2 && a->x0 == a->x1 && b->x0 == b->x1 && a->y0 == b->y0 && a->y1 == b->y1) {
@@ -950,6 +1003,7 @@ static void raster(_MWCGContext *x, Edges *E, BOOL eo, BOOL aa, Sink sink, void 
         float xa = fminf(a->x0, b->x0), xb = fmaxf(a->x0, b->x0), ya = a->y0, yb = a->y1;
         if (!aa) { xa = roundf(xa); xb = roundf(xb); ya = roundf(ya); yb = roundf(yb); }
         float *h = malloc((size_t)(x1 - x0) * sizeof(float));
+        if(!h){free(xs);free(cov);return;}
         for (int i = x0; i < x1; i++) h[i - x0] = fmaxf(0, fminf(i + 1, xb) - fmaxf(i, xa));
         for (int y = y0; y < y1; y++) {
             float v = fmaxf(0, fminf(y + 1, yb) - fmaxf(y, ya));
@@ -968,7 +1022,11 @@ static void raster(_MWCGContext *x, Edges *E, BOOL eo, BOOL aa, Sink sink, void 
             for (size_t i = 0; i < E->n; i++) {
                 Edge *e = &E->e[i];
                 if (sy < e->y0 || sy >= e->y1) continue;
-                if (n == cap) { cap *= 2; xs = realloc(xs, cap * sizeof *xs); }
+                if(n==cap){
+                    if(cap>SIZE_MAX/(2*sizeof *xs)){free(xs);free(cov);return;}
+                    size_t nextCap=cap*2;struct X *next=realloc(xs,nextCap*sizeof *xs);
+                    if(!next){free(xs);free(cov);return;}xs=next;cap=nextCap;
+                }
                 xs[n].x = e->x0 + (sy - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0); xs[n].d = e->dir; n++;
             }
             for (size_t i = 1; i < n; i++) { struct X t = xs[i]; size_t j = i; while (j && xs[j - 1].x > t.x) { xs[j] = xs[j - 1]; j--; } xs[j] = t; }
@@ -977,11 +1035,11 @@ static void raster(_MWCGContext *x, Edges *E, BOOL eo, BOOL aa, Sink sink, void 
                 wind += xs[i].d;
                 BOOL in = eo ? (wind & 1) : wind != 0;
                 if (!in) continue;
-                float a = xs[i].x, b = xs[i + 1].x;
-                if (!aa) { a = roundf(a); b = roundf(b); }
-                a = fmaxf(a, x0); b = fminf(b, x1);
-                if (a >= b) continue;
-                int ia = (int)a, ib = (int)b;
+                double a = xs[i].x, b = xs[i + 1].x;
+                if (!aa) { a = round(a); b = round(b); }
+                a = fmax(a, x0); b = fmin(b, x1);
+                if (!isfinite(a)||!isfinite(b)||a >= b) continue;
+                int ia = (int)floor(a), ib = (int)floor(b);
                 float w = 1.f / subs;
                 if (ia == ib) cov[ia - x0] += (b - a) * w;
                 else {
@@ -1048,6 +1106,61 @@ static void blend_sink(_MWCGContext *x, int y, int x0, int x1, const float *cov,
         px_store(&x->_f, px, d);
     }
 }
+/* Capture only coverage times source alpha, without painting destination
+ * pixels. The destination clip is applied later to the translated shadow. */
+typedef struct { MWShadowBounds b; float *alpha; const Paint *paint; } ShadowCapture;
+static void shadow_capture_sink(_MWCGContext *x,int y,int x0,int x1,const float *cov,void *opaque){
+    ShadowCapture *cap=opaque;const Paint *p=cap->paint;
+    if(y<cap->b.y||y>=cap->b.y+cap->b.h)return;
+    for(int i=x0;i<x1;i++){
+        if(i<cap->b.x||i>=cap->b.x+cap->b.w||cov[i-x0]<=0)continue;
+        float rgba[4];
+        if(p->at)p->at(p,i,y,rgba);else memcpy(rgba,p->solid,sizeof rgba);
+        size_t k=(size_t)(y-cap->b.y)*cap->b.w+(i-cap->b.x);
+        cap->alpha[k]=fmaxf(0,fminf(1,cov[i-x0]*rgba[3]));
+    }
+}
+static void draw_shadow(_MWCGContext *x,Edges *E,BOOL eo,BOOL aa,const Paint *source){
+    if(!shadow_enabled(x)||x->_failedGroupDepth||!E->n)return;
+    GState *g=x->_gs;unsigned radius=mw_shadow_radius(g->shadowBlur);
+    MWShadowBounds b;
+    if(!mw_shadow_bounds(E->minx,E->miny,E->maxx,E->maxy,g->cx0,g->cy0,g->cx1,g->cy1,
+                         g->shadowDX,g->shadowDY,radius,&b))return;
+    size_t n=(size_t)b.w*b.h;
+    float *mask=calloc(n,sizeof *mask);if(!mask)return;
+    float *tmp=radius?malloc(n*sizeof *tmp):NULL;
+    if(radius&&!tmp){free(mask);return;}
+    ShadowCapture cap={b,mask,source};
+    int old[4]={g->cx0,g->cy0,g->cx1,g->cy1};
+    g->cx0=b.x;g->cy0=b.y;g->cx1=b.x+b.w;g->cy1=b.y+b.h;
+    raster(x,E,eo,aa,shadow_capture_sink,&cap);
+    g->cx0=old[0];g->cy0=old[1];g->cx1=old[2];g->cy1=old[3];
+    if(radius)for(int k=0;k<3;k++){
+        mw_shadow_box(mask,tmp,b.w,b.h,radius,false);
+        mw_shadow_box(tmp,mask,b.w,b.h,radius,true);
+    }
+    free(tmp);
+    double l=fmax(g->cx0,floor(b.x+g->shadowDX)-1),r=fmin(g->cx1,ceil(b.x+b.w+g->shadowDX)+1);
+    double t=fmax(g->cy0,floor(b.y+g->shadowDY)-1),bot=fmin(g->cy1,ceil(b.y+b.h+g->shadowDY)+1);
+    if(l<r&&t<bot){
+        Paint p={0};p.solid[3]=g->shadow[3];
+        for(int k=0;k<3;k++)p.solid[k]=g->shadow[k]*p.solid[3];
+        for(int y=(int)t;y<(int)bot;y++)for(int i=(int)l;i<(int)r;i++){
+            float cov=mw_shadow_sample(mask,b,i-g->shadowDX,y-g->shadowDY);
+            if(cov>.002f)blend_sink(x,y,i,i+1,&cov,&p);
+        }
+    }
+    free(mask);
+}
+static void paint_raster(_MWCGContext *x,Edges *E,BOOL eo,BOOL aa,Paint *p){
+    draw_shadow(x,E,eo,aa,p);
+    raster(x,E,eo,aa,blend_sink,p);
+}
+static void shadow_group_at(const Paint *p,int x,int y,float out[4]){
+    memset(out,0,4*sizeof *out);
+    if(x>=0&&y>=0&&(size_t)x<p->groupW&&(size_t)y<p->groupH)
+        out[3]=p->groupPixels[4*((size_t)y*p->groupW+x)+3]/255.f;
+}
 /* Each isolated group accumulates ordinary paints in a separate
  * premultiplied RGBA surface. The inherited alpha, blend and fractional clip
  * are used once, when the completed group is composited to its parent. */
@@ -1071,7 +1184,7 @@ static void begin_group(CGContextRef c, const CGRect *r) {
         mw_group_surface_size(x->_w,x->_h,&stride,&bytes)) layer->pixels=calloc(1,bytes);
     layer->parentData=x->_data; layer->parentStride=x->_bpr; layer->parentFormat=x->_f;
     layer->drawing=drawing; layer->prev=x->_groups; x->_groups=layer;
-    drawing->alpha=1; drawing->blend=kCGBlendModeNormal;
+    drawing->alpha=1; drawing->blend=kCGBlendModeNormal; drawing->shadow[3]=0;
     if (drawing->mask) mw_group_inner_clip(drawing->mask,x->_w*x->_h);
     if (layer->pixels) {
         x->_data=layer->pixels; x->_bpr=stride;
@@ -1091,6 +1204,13 @@ void CGContextEndTransparencyLayer(CGContextRef c) {
     x->_data=layer->parentData; x->_bpr=layer->parentStride; x->_f=layer->parentFormat;
     GState *g=x->_gs;
     if (layer->pixels) {
+        if(shadow_enabled(x)){
+            Paint source={0};source.at=shadow_group_at;source.groupPixels=layer->pixels;
+            source.groupW=x->_w;source.groupH=x->_h;
+            CGPoint q[4]={{g->cx0,g->cy0},{g->cx1,g->cy0},{g->cx1,g->cy1},{g->cx0,g->cy1}};
+            Edges E={0}; edges_poly(&E,q,4,NO);
+            draw_shadow(x,&E,NO,NO,&source);free(E.e);
+        }
         const float coverage=1;
         for (int y=g->cy0;y<g->cy1;y++) for (int i=g->cx0;i<g->cx1;i++) {
             const uint8_t *v=layer->pixels+4*((size_t)y*x->_w+i);
@@ -1275,7 +1395,7 @@ static void do_fill(_MWCGContext *x, _MWCGPath *path, BOOL eo, const float *col)
     Edges E = {0};
     edges_of_path(x, path, &E);
     Paint p; solid(&p, col);
-    raster(x, &E, eo, ctx_antialias(x), blend_sink, &p);
+    paint_raster(x,&E,eo,ctx_antialias(x),&p);
     free(E.e);
 }
 static void do_stroke(_MWCGContext *x, _MWCGPath *path) {
@@ -1284,7 +1404,7 @@ static void do_stroke(_MWCGContext *x, _MWCGPath *path) {
     if (hw <= 0) hw = 0.5; /* lineWidth 0: the thinnest line the device can draw */
     stroke_edges(x, path, hw, &E);
     Paint p; solid(&p, x->_gs->stroke);
-    raster(x, &E, NO, ctx_antialias(x), blend_sink, &p);
+    paint_raster(x,&E,NO,ctx_antialias(x),&p);
     free(E.e);
 }
 void CGContextDrawPath(CGContextRef c, CGPathDrawingMode m) {
@@ -1312,7 +1432,7 @@ void CGContextFillRect(CGContextRef c, CGRect r) {
     if (!c) return;
     _MWCGContext *x = C(c);
     if (x->_failedGroupDepth) return;
-    if (x->_f.bpp == 4 && !G->mask && G->alpha == 1 && G->fill[3] == 1 &&
+    if (!shadow_enabled(x) && x->_f.bpp == 4 && !G->mask && G->alpha == 1 && G->fill[3] == 1 &&
         G->blend == kCGBlendModeNormal && G->ctm.b == 0 && G->ctm.c == 0) {
         CGRect d = CGRectApplyAffineTransform(r, G->ctm);
         double l = d.origin.x, t = x->_h - d.origin.y - d.size.height;
@@ -1380,6 +1500,28 @@ static void clip_path(_MWCGContext *x, _MWCGPath *path, BOOL eo) {
     free(E.e);
 }
 void CGContextClip(CGContextRef c) { if (c) { clip_path(C(c), C(c)->_path, NO); C(c)->_path->_n = 0; } }
+/* Reset only clip state; the current path, transform, paint and state-stack
+ * remain untouched. A transparency group cannot reset outside its
+ * inherited composite bounds/mask (fractional coverage applied once at End). */
+void CGContextResetClip(CGContextRef c){
+    if(!c)return;
+    _MWCGContext *x=C(c);if(x->_failedGroupDepth)return;
+    GState *g=x->_gs;uint8_t *mask=NULL;MWClipResetBox inherited={0,0,0,0};
+    bool group=x->_groups!=NULL,drawable=true;
+    if(group){
+        GState *base=x->_groups->drawing->prev;
+        inherited=(MWClipResetBox){base->cx0,base->cy0,base->cx1,base->cy1};
+        drawable=x->_groups->pixels!=NULL;
+        if(drawable&&base->mask){
+            if(x->_w>SIZE_MAX/x->_h)return;
+            size_t n=x->_w*x->_h;mask=malloc(n);if(!mask)return;
+            mw_clip_reset_binary(base->mask,mask,n);
+        }
+    }
+    MWClipResetBox b=mw_clip_reset_box((int)x->_w,(int)x->_h,group,drawable,inherited);
+    free(g->mask);g->mask=mask;g->cx0=b.x0;g->cy0=b.y0;g->cx1=b.x1;g->cy1=b.y1;
+}
+
 void CGContextEOClip(CGContextRef c) { if (c) { clip_path(C(c), C(c)->_path, YES); C(c)->_path->_n = 0; } }
 /* Rectangle clipping uses its own geometry; the public operations also
  * clear the context's current path, as explicitly specified by Quartz. */
@@ -1414,7 +1556,7 @@ BOOL mw_blit_surface(CGContextRef c, CGRect r, CGImageRef image) {
     _MWCGContext *target = C(c);
     _MWCGImage *source = I(image);
     uint32_t format = kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
-    if (!target || !source || target->_groups || target->_failedGroupDepth || target->_info != format || source->_info != format ||
+    if (!target || !source || target->_groups || target->_failedGroupDepth || shadow_enabled(target) || target->_info != format || source->_info != format ||
         target->_bitsPP != 32 || source->_bpp != 32 || source->_mask ||
         target->_bpr < target->_w * 4 || source->_bpr < source->_w * 4) return NO;
     GState *g = target->_gs;
@@ -1466,7 +1608,7 @@ void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef img) {
     m = CGAffineTransformConcat(CGAffineTransformConcat(m, G->ctm), to_pixels(x));
     /* Opaque, pixel-aligned images can be copied directly. This is common
        for framebuffer presentation and avoids the floating-point rasterizer. */
-    if (i->_f.bpp == 4 && x->_f.bpp == 4 && i->_f.off[3] < 0 && !i->_mask &&
+    if (!shadow_enabled(x) && i->_f.bpp == 4 && x->_f.bpp == 4 && i->_f.off[3] < 0 && !i->_mask &&
         !G->mask && G->alpha == 1 && G->blend == kCGBlendModeNormal &&
         fabs(m.a - 1) < 1e-6 && fabs(fabs(m.d) - 1) < 1e-6 && m.b == 0 && m.c == 0 &&
         fabs(m.tx - round(m.tx)) < 1e-6 && fabs(m.ty - round(m.ty)) < 1e-6) {
@@ -1496,7 +1638,7 @@ void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef img) {
     CGPoint q[4] = {CGPointApplyAffineTransform(CGPointMake(0, 0), m), CGPointApplyAffineTransform(CGPointMake(i->_w, 0), m),
                     CGPointApplyAffineTransform(CGPointMake(i->_w, i->_h), m), CGPointApplyAffineTransform(CGPointMake(0, i->_h), m)};
     edges_poly(&E, q, 4, NO);
-    raster(x, &E, NO, ctx_antialias(x), blend_sink, &p);
+    paint_raster(x,&E,NO,ctx_antialias(x),&p);
     free(E.e);
 }
 
@@ -1558,7 +1700,7 @@ void CGContextDrawLinearGradient(CGContextRef c,CGGradientRef gradient,CGPoint s
     if(n<3)return;
     CGPoint q[8];for(size_t k=0;k<n;k++)q[k]=CGPointMake(points[k].x,points[k].y);
     Edges E={0};edges_poly(&E,q,n,NO);
-    raster(x,&E,NO,ctx_antialias(x),blend_sink,&p);free(E.e);
+    paint_raster(x,&E,NO,ctx_antialias(x),&p);free(E.e);
 }
 
 /* Pixel-center sampling or 2x2 subpixel coverage. Omitted parts of the
@@ -1697,7 +1839,7 @@ void CGContextDrawTiledImage(CGContextRef c, CGRect r, CGImageRef image) {
     }
     Edges E = {0};
     edges_poly(&E,q,4,NO);
-    raster(x,&E,NO,ctx_antialias(x),blend_sink,&p);
+    paint_raster(x,&E,NO,ctx_antialias(x),&p);
     free(E.e);
 }
 
@@ -1819,4 +1961,44 @@ void _mwCGContextClipToRectAligned(CGContextRef c, CGRect r) {
     if (x1 < g->cx1) g->cx1 = x1; if (y1 < g->cy1) g->cy1 = y1;
     if (g->cx1 < g->cx0) g->cx1 = g->cx0;
     if (g->cy1 < g->cy0) g->cy1 = g->cy0;
+}
+
+/* ======================================================================= reusable ordinary CGLayer */
+@interface _MWCGLayer : NSObject {
+@public CGContextRef context; CGSize size;
+} @end
+@implementation _MWCGLayer
+- (void)dealloc { CGContextRelease(context); [super dealloc]; }
+@end
+CGLayerRef CGLayerCreateWithContext(CGContextRef parent,CGSize size,CFDictionaryRef aux){
+    if(!parent)return NULL;
+    CGColorSpaceRef cs=CGBitmapContextGetColorSpace(parent);
+    size_t n=CGColorSpaceGetNumberOfComponents(cs),w,h;
+    CGColorSpaceRef fallback=NULL;
+    if(n!=1&&n!=3){fallback=CGColorSpaceCreateDeviceRGB();cs=fallback;n=3;}
+    if(!cs||!mw_layer_dimensions(size.width,size.height,n,&w,&h)){CGColorSpaceRelease(fallback);return NULL;}
+    CGContextRef c=CGBitmapContextCreate(NULL,w,h,8,0,cs,kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(fallback);
+    if(!c)return NULL;
+    /* Logical size, represented color space and ordinary raster defaults;
+     * no inherited transient clip, parent transform, shadow or blend. */
+    CGContextScaleCTM(c,w/size.width,h/size.height);
+    CGContextSetInterpolationQuality(c,CGContextGetInterpolationQuality(parent));
+    _MWCGLayer *layer=[[_MWCGLayer alloc]init];
+    if(!layer){CGContextRelease(c);return NULL;}
+    layer->size=size;layer->context=c;return (CGLayerRef)layer;
+}
+CGLayerRef CGLayerRetain(CGLayerRef l){if(l)[(id)l retain];return l;}
+void CGLayerRelease(CGLayerRef l){if(l)[(id)l release];}
+CGContextRef CGLayerGetContext(CGLayerRef l){return l?((_MWCGLayer*)l)->context:NULL;}
+CGSize CGLayerGetSize(CGLayerRef l){return l?((_MWCGLayer*)l)->size:CGSizeZero;}
+void CGContextDrawLayerInRect(CGContextRef c,CGRect rect,CGLayerRef l){
+    if(!c||!l||!isfinite(rect.origin.x)||!isfinite(rect.origin.y)||
+       !isfinite(rect.size.width)||!isfinite(rect.size.height)||rect.size.width==0||rect.size.height==0)return;
+    CGImageRef snapshot=CGBitmapContextCreateImage(CGLayerGetContext(l));
+    if(!snapshot)return;
+    CGContextDrawImage(c,rect,snapshot);CGImageRelease(snapshot);
+}
+void CGContextDrawLayerAtPoint(CGContextRef c,CGPoint origin,CGLayerRef l){
+    if(l){CGSize size=CGLayerGetSize(l);CGContextDrawLayerInRect(c,CGRectMake(origin.x,origin.y,size.width,size.height),l);}
 }

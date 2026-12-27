@@ -1,0 +1,2 @@
+# Selected text appearance
+Detached text-view selection foreground/background/underline appearance, dictionary snapshot filtering, display-only layering and in-memory bitmap assertions. The selected text remains unmodified; the existing LTR/UTF-16 layout and masked field limits apply. No new editing or native input behavior. Apple public contract: https://developer.apple.com/documentation/appkit/nstextview/selectedtextattributes.

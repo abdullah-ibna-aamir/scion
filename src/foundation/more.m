@@ -3,6 +3,7 @@
  * NSValueTransformer, NSByteCountFormatter, streams, URL requests and URLSession (on the host's HTTP stack), NSFileCoordinator,
  * NSArchiver, NSDistributedNotificationCenter and a few stand-ins (NSAppleScript, NSXMLDocument, Mach ports). */
 #include "internal.h"
+#include "dateintervaldisplay.h"
 #include "../hostcalls.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -1731,17 +1732,67 @@ NSRange NSUnionRange(NSRange a, NSRange b) {
     return NSMakeRange(s, e - s);
 }
 
-@implementation NSProgress { int64_t _total, _done; }
-+ (NSSet *)keyPathsForValuesAffectingFractionCompleted { return [NSSet setWithObjects:@"totalUnitCount", @"completedUnitCount", nil]; }
-+ (NSProgress *)progressWithTotalUnitCount:(int64_t)n { NSProgress *p = [[[self alloc] init] autorelease]; p.totalUnitCount = n; return p; }
+/* Explicit ordinary parent/child accounting. No current-progress stack,
+ * thread dispatch, publication or notification machinery. */
+#include "progressaggregate.h"
+@interface _MWProgressChild : NSObject { @public NSProgress *progress; int64_t pending; }
+@end
+@implementation _MWProgressChild
+- (void)dealloc { [progress release]; [super dealloc]; }
+@end
+@interface NSProgress (MWOrdinaryProgressSnapshot)
+- (MWProgressSnapshot)_mwSnapshot;
+@end
+@implementation NSProgress {
+    int64_t _total,_done; NSArray *_children; __unsafe_unretained NSProgress *_parent;
+}
++ (NSSet *)keyPathsForValuesAffectingFractionCompleted { return [NSSet setWithObjects:@"totalUnitCount",@"completedUnitCount",nil]; }
++ (NSProgress *)progressWithTotalUnitCount:(int64_t)n { NSProgress *p=[[[self alloc]init]autorelease];p.totalUnitCount=n;return p; }
 + (NSProgress *)discreteProgressWithTotalUnitCount:(int64_t)n { return [self progressWithTotalUnitCount:n]; }
-- (void)dealloc { [_cancellationHandler release]; [super dealloc]; }
-- (int64_t)totalUnitCount { return _total; } - (void)setTotalUnitCount:(int64_t)n { _total = n; }
-- (int64_t)completedUnitCount { return _done; } - (void)setCompletedUnitCount:(int64_t)n { _done = n; }
-- (double)fractionCompleted { return _total > 0 ? (double)_done / _total : 0; }
-- (BOOL)isFinished { return _total > 0 && _done >= _total; }
-- (BOOL)isIndeterminate { return _total < 0 || (!_total && !_done); }
-- (void)cancel { if (_cancelled) return; _cancelled = YES; if (_cancellationHandler) _cancellationHandler(); }
++ (NSProgress *)progressWithTotalUnitCount:(int64_t)n parent:(NSProgress *)parent pendingUnitCount:(int64_t)units {
+    if (![parent isKindOfClass:[NSProgress class]]) mw_raise("NSInvalidArgumentException","invalid progress parent");
+    NSProgress *p=[self discreteProgressWithTotalUnitCount:n];[parent addChild:p withPendingUnitCount:units];return p;
+}
+- (void)addChild:(NSProgress *)child withPendingUnitCount:(int64_t)units {
+    if (![child isKindOfClass:[NSProgress class]]||units<0||child->_parent)
+        mw_raise("NSInvalidArgumentException","invalid or already attached progress child");
+    for(NSProgress *p=self;p;p=p->_parent)if(p==child)
+        mw_raise("NSInvalidArgumentException","progress parent cycle");
+    _MWProgressChild *entry=[[[_MWProgressChild alloc]init]autorelease];
+    entry->progress=[child retain];entry->pending=units;
+    NSArray *list=_children?[[_children arrayByAddingObject:entry]copy]:[@[entry]copy];
+    [_children release];_children=list;child->_parent=self;
+}
+- (void)dealloc {
+    for(_MWProgressChild *entry in _children)if(entry->progress->_parent==self)entry->progress->_parent=nil;
+    [_children release];[_cancellationHandler release];[super dealloc];
+}
+- (MWProgressWeight)_mwWeight {
+    MWProgressWeight w={0,0};
+    for(_MWProgressChild *entry in _children) {
+        NSProgress *child=entry->progress;
+        if([child class]==[NSProgress class]) {
+            // Compute all scalar results once per child, keeping ordinary
+            // unfinished chains linear instead of revisiting each subtree.
+            MWProgressSnapshot snap=[child _mwSnapshot];
+            mw_progress_weight(&w,entry->pending,snap.fraction,snap.finished);
+        } else {
+            // Respect ordinary subclass overrides of the public getters.
+            BOOL finished=[child isFinished];
+            mw_progress_weight(&w,entry->pending,finished?1:[child fractionCompleted],finished);
+        }
+    }
+    return w;
+}
+- (MWProgressSnapshot)_mwSnapshot {return mw_progress_snapshot(_total,_done,[self _mwWeight]);}
+- (int64_t)totalUnitCount {return _total;}
+- (void)setTotalUnitCount:(int64_t)n {_total=n;}
+- (int64_t)completedUnitCount {return [self _mwSnapshot].completed;}
+- (void)setCompletedUnitCount:(int64_t)n {MWProgressWeight w=[self _mwWeight];_done=mw_progress_subtract_weight(n,w.finished);}
+- (double)fractionCompleted {return [self _mwSnapshot].fraction;}
+- (BOOL)isFinished {return [self _mwSnapshot].finished;}
+- (BOOL)isIndeterminate {return [self _mwSnapshot].indeterminate;}
+- (void)cancel {if(_cancelled)return;_cancelled=YES;if(_cancellationHandler)_cancellationHandler();}
 @end
 /* ======================================================================= NSItemProvider (drag and drop data) */
 @implementation NSItemProvider { id _object; NSString *_name; }
@@ -1787,6 +1838,15 @@ static NSProgress *item_done(void) { NSProgress *p = [NSProgress progressWithTot
 @end
 
 /* ======================================================================= NSFileWrapper (regular files and folders) */
+#include "wrapperkeys.h"
+typedef struct { NSDictionary *children; NSString *preferred; } MWWrapperNaming;
+static NSString *mw_wrapper_candidate(NSString *preferred,size_t index) {
+    return index?[NSString stringWithFormat:@"%lu__%@",(unsigned long)index,preferred]:preferred;
+}
+static bool mw_wrapper_occupied(void *ctx,size_t index) {
+    MWWrapperNaming *n=ctx;return [n->children objectForKey:mw_wrapper_candidate(n->preferred,index)]!=nil;
+}
+
 @implementation NSFileWrapper { NSData *_data; NSMutableDictionary *_children; NSString *_filename, *_preferred; NSDictionary *_attrs; }
 - (instancetype)initWithURL:(NSURL *)u options:(NSFileWrapperReadingOptions)o error:(NSError **)e {
     BOOL dir = NO;
@@ -1809,7 +1869,20 @@ static NSProgress *item_done(void) { NSProgress *p = [NSProgress progressWithTot
     return self;
 }
 - (instancetype)initRegularFileWithContents:(NSData *)d { _data = [d copy]; return self; }
-- (instancetype)initDirectoryWithFileWrappers:(NSDictionary *)c { _children = [c mutableCopy] ?: [[NSMutableDictionary alloc] init]; return self; }
+- (instancetype)initDirectoryWithFileWrappers:(NSDictionary *)c {
+    for(id key in c) {
+        if(![key isKindOfClass:[NSString class]]||![(NSString *)key length]||
+            ![[c objectForKey:key]isKindOfClass:[NSFileWrapper class]]) {
+            [self release];mw_raise("NSInvalidArgumentException","invalid document package child");
+        }
+    }
+    _children=[c mutableCopy]?:[[NSMutableDictionary alloc]init];
+    for(NSString *key in _children) {
+        NSFileWrapper *child=_children[key];
+        if(![child.preferredFilename length])child.preferredFilename=key;
+    }
+    return self;
+}
 - (void)dealloc { [_data release]; [_children release]; [_filename release]; [_preferred release]; [_attrs release]; [super dealloc]; }
 - (BOOL)isRegularFile { return _data != nil; }
 - (BOOL)isDirectory { return _children != nil; }
@@ -1819,11 +1892,45 @@ static NSProgress *item_done(void) { NSProgress *p = [NSProgress progressWithTot
 - (NSString *)filename { return _filename; } - (void)setFilename:(NSString *)f { [_filename release]; _filename = [f copy]; }
 - (NSString *)preferredFilename { return _preferred; } - (void)setPreferredFilename:(NSString *)f { [_preferred release]; _preferred = [f copy]; }
 - (NSDictionary *)fileAttributes { return _attrs ?: @{}; } - (void)setFileAttributes:(NSDictionary *)a { [_attrs release]; _attrs = [a copy]; }
-- (NSString *)addFileWrapper:(NSFileWrapper *)w { NSString *n = w.preferredFilename ?: w.filename ?: @"file"; if (_children) _children[n] = w; return n; }
+/* Dictionary keys identify child objects in-memory. Names used here
+ * are not filesystem actions, and the preferred name isn't rewritten
+ * merely because a sibling already uses it. */
+- (NSString *)keyForFileWrapper:(NSFileWrapper *)child {
+    if(!_children)mw_raise("NSInternalInconsistencyException","key lookup requires a directory wrapper");
+    for(NSString *key in _children)if([_children objectForKey:key]==child)return key;
+    return nil;
+}
+static BOOL mw_wrapper_contains(NSFileWrapper *root,NSFileWrapper *target) {
+    NSMutableArray *pending=[NSMutableArray arrayWithObject:root],*seen=[NSMutableArray array];
+    while([pending count]){
+        NSFileWrapper *node=[[[pending lastObject]retain]autorelease];[pending removeLastObject];
+        if(node==target)return YES;
+        BOOL visited=NO;for(id previous in seen)if(previous==node){visited=YES;break;}
+        if(visited)continue;[seen addObject:node];
+        if([node isDirectory])[pending addObjectsFromArray:[[node fileWrappers] allValues]];
+    }
+    return NO;
+}
+- (NSString *)addFileWrapper:(NSFileWrapper *)w {
+    if(!_children)mw_raise("NSInternalInconsistencyException","adding a child requires a directory wrapper");
+    if(![w isKindOfClass:[NSFileWrapper class]]||![w.preferredFilename length]||w==self)
+        mw_raise("NSInvalidArgumentException","invalid package child or missing preferred name");
+    NSString *existing=[self keyForFileWrapper:w];if(existing)return existing;
+    if(mw_wrapper_contains(w,self))mw_raise("NSInvalidArgumentException","document package child cycle");
+    MWWrapperNaming naming={_children,w.preferredFilename};
+    size_t index=mw_wrapper_first_free([_children count],mw_wrapper_occupied,&naming);
+    if(index==SIZE_MAX)mw_raise("NSInternalInconsistencyException","could not allocate unique package child key");
+    NSString *key=mw_wrapper_candidate(naming.preferred,index);
+    [_children setObject:w forKey:key];
+    return key;
+}
 - (NSString *)addRegularFileWithContents:(NSData *)d preferredFilename:(NSString *)n {
     NSFileWrapper *w = [[[NSFileWrapper alloc] initRegularFileWithContents:d] autorelease]; w.preferredFilename = n; return [self addFileWrapper:w];
 }
-- (void)removeFileWrapper:(NSFileWrapper *)w { for (NSString *k in [_children allKeysForObject:w]) [_children removeObjectForKey:k]; }
+- (void)removeFileWrapper:(NSFileWrapper *)w {
+    if(!_children)mw_raise("NSInternalInconsistencyException","removing a child requires a directory wrapper");
+    for(NSString *key in [[[_children allKeys]copy]autorelease])if([_children objectForKey:key]==w)[_children removeObjectForKey:key];
+}
 - (BOOL)matchesContentsOfURL:(NSURL *)u { return _data && [_data isEqualToData:[NSData dataWithContentsOfURL:u]]; }
 - (BOOL)readFromURL:(NSURL *)u options:(NSFileWrapperReadingOptions)o error:(NSError **)e {
     NSFileWrapper *n = [[NSFileWrapper alloc] initWithURL:u options:o error:e];
@@ -2035,6 +2142,65 @@ static BOOL p_eval(_MWPredNode *n, id obj, NSDictionary *vars) {
 - (NSString *)predicateFormat { return _format; }
 - (NSString *)description { return _format; }
 - (void)allowEvaluation {}
+@end
+/* Public compound filters are model objects, not a second predicate parser.
+ * Child predicates retain their own documented evaluation behavior. */
+#include "compoundpredicate.h"
+typedef struct { NSArray *children; id object; NSDictionary *variables; } MWCompoundContext;
+static bool mw_compound_child(void *context,size_t index) {
+    MWCompoundContext *c=context;
+    NSPredicate *p=[c->children objectAtIndex:index];
+    return c->variables ? [p evaluateWithObject:c->object substitutionVariables:c->variables] :
+                          [p evaluateWithObject:c->object];
+}
+@implementation NSCompoundPredicate {
+    NSCompoundPredicateType _compoundType;
+    NSArray *_children;
+}
+- (instancetype)init { return [self initWithType:NSAndPredicateType subpredicates:@[]]; }
+- (instancetype)initWithType:(NSCompoundPredicateType)type subpredicates:(NSArray *)children {
+    if (![children isKindOfClass:[NSArray class]] || type>NSOrPredicateType ||
+        !mw_compound_valid((unsigned)type,[children count])) {
+        [self release]; mw_raise("NSInvalidArgumentException","invalid compound predicate type or child count");
+    }
+    for(id child in children) {
+        if (![child isKindOfClass:[NSPredicate class]]) {
+            [self release]; mw_raise("NSInvalidArgumentException","compound predicate child is not an NSPredicate");
+        }
+    }
+    if ((self=[super init])) { _compoundType=type; _children=[children copy]; }
+    return self;
+}
++ (NSCompoundPredicate *)notPredicateWithSubpredicate:(NSPredicate *)predicate {
+    if (!predicate) mw_raise("NSInvalidArgumentException","missing NOT predicate");
+    return [[[self alloc] initWithType:NSNotPredicateType subpredicates:@[predicate]] autorelease];
+}
++ (NSCompoundPredicate *)andPredicateWithSubpredicates:(NSArray *)children {
+    return [[[self alloc] initWithType:NSAndPredicateType subpredicates:children] autorelease];
+}
++ (NSCompoundPredicate *)orPredicateWithSubpredicates:(NSArray *)children {
+    return [[[self alloc] initWithType:NSOrPredicateType subpredicates:children] autorelease];
+}
+- (void)dealloc { [_children release]; [super dealloc]; }
+- (NSCompoundPredicateType)compoundPredicateType { return _compoundType; }
+- (NSArray *)subpredicates { return _children; }
+- (BOOL)evaluateWithObject:(id)object { return [self evaluateWithObject:object substitutionVariables:nil]; }
+- (BOOL)evaluateWithObject:(id)object substitutionVariables:(NSDictionary *)variables {
+    MWCompoundContext context={_children,object,variables}; bool value=false;
+    if (!mw_compound_evaluate((unsigned)_compoundType,[_children count],mw_compound_child,&context,&value))
+        mw_raise("NSInvalidArgumentException","invalid compound predicate");
+    return value;
+}
+- (NSString *)predicateFormat {
+    if (_compoundType==NSNotPredicateType)
+        return [NSString stringWithFormat:@"NOT (%@)",[[_children firstObject] predicateFormat]];
+    if (![_children count]) return _compoundType==NSAndPredicateType?@"TRUEPREDICATE":@"FALSEPREDICATE";
+    NSMutableArray *parts=[NSMutableArray arrayWithCapacity:[_children count]];
+    for(NSPredicate *p in _children) [parts addObject:[NSString stringWithFormat:@"(%@)",[p predicateFormat]]];
+    return [parts componentsJoinedByString:_compoundType==NSAndPredicateType?@" AND ":@" OR "];
+}
+- (NSString *)description { return [self predicateFormat]; }
+- (id)copyWithZone:(NSZone *)zone { return [self retain]; }
 @end
 @implementation NSArray (MWPredicate)
 - (NSArray *)filteredArrayUsingPredicate:(NSPredicate *)p { NSMutableArray *r = [NSMutableArray array]; for (id o in self) if ([p evaluateWithObject:o]) [r addObject:o]; return r; }
@@ -2262,40 +2428,88 @@ static NSAffineTransformStruct mul(NSAffineTransformStruct a, NSAffineTransformS
 - (void)enumerateMatchesInString:(NSString *)s options:(NSMatchingOptions)o range:(NSRange)r usingBlock:(void (^)(NSTextCheckingResult *, NSMatchingFlags, BOOL *))b {}
 @end
 
-/* ---------------- NSDateIntervalFormatter: "start – end" with two date formatters ---------------- */
-@interface NSDateIntervalFormatter : NSFormatter
-@property NSDateFormatterStyle dateStyle, timeStyle;
-@property(copy) NSLocale *locale; @property(copy) NSCalendar *calendar; @property(copy) NSTimeZone *timeZone; @property(copy) NSString *dateTemplate;
-@end
-@implementation NSDateIntervalFormatter
+/* ---------------- ordinary detached date-interval labels ---------------- */
+@implementation NSDateIntervalFormatter {
+    NSDateIntervalFormatterStyle _dateStyle,_timeStyle;
+    NSLocale *_locale; NSCalendar *_calendar; NSTimeZone *_timeZone; NSString *_dateTemplate;
+}
 - (void)dealloc { [_locale release]; [_calendar release]; [_timeZone release]; [_dateTemplate release]; [super dealloc]; }
+- (NSDateIntervalFormatterStyle)dateStyle { return _dateStyle; }
+- (void)setDateStyle:(NSDateIntervalFormatterStyle)value {
+    if(value>NSDateIntervalFormatterFullStyle)mw_raise("NSInvalidArgumentException","invalid date interval date style");
+    _dateStyle=value;
+}
+- (NSDateIntervalFormatterStyle)timeStyle { return _timeStyle; }
+- (void)setTimeStyle:(NSDateIntervalFormatterStyle)value {
+    if(value>NSDateIntervalFormatterFullStyle)mw_raise("NSInvalidArgumentException","invalid date interval time style");
+    _timeStyle=value;
+}
+- (NSLocale *)locale { return _locale ?: [NSLocale currentLocale]; }
+- (void)setLocale:(NSLocale *)value { NSLocale *c=[value copy]; [_locale release]; _locale=c; }
+- (NSCalendar *)calendar {
+    return _calendar ?: [[self locale] objectForKey:NSLocaleCalendar] ?: [NSCalendar currentCalendar];
+}
+- (void)setCalendar:(NSCalendar *)value { NSCalendar *c=[value copy]; [_calendar release]; _calendar=c; }
+- (NSTimeZone *)timeZone { return _timeZone ?: [NSTimeZone defaultTimeZone]; }
+- (void)setTimeZone:(NSTimeZone *)value { NSTimeZone *c=[value copy]; [_timeZone release]; _timeZone=c; }
+- (NSString *)dateTemplate {
+    if(_dateTemplate)return _dateTemplate;
+    static NSString *const d[]={@"",@"yyMd",@"yMMMd",@"yMMMMd",@"yMMMMEEEEd"};
+    static NSString *const t[]={@"",@"jm",@"jms",@"jmsz",@"jmszzzz"};
+    return [d[_dateStyle] stringByAppendingString:t[_timeStyle]];
+}
+- (void)setDateTemplate:(NSString *)value { NSString *c=[value copy]; [_dateTemplate release]; _dateTemplate=c; }
 - (id)copyWithZone:(NSZone *)z {
     NSDateIntervalFormatter *f = [[NSDateIntervalFormatter allocWithZone:z] init];
-    f.dateStyle = _dateStyle;
-    f.timeStyle = _timeStyle;
-    f.locale = _locale;
-    f.calendar = _calendar;
-    f.timeZone = _timeZone;
-    f.dateTemplate = _dateTemplate;
+    f.dateStyle=_dateStyle; f.timeStyle=_timeStyle;
+    if(_locale)f.locale=_locale;
+    if(_calendar)f.calendar=_calendar;
+    if(_timeZone)f.timeZone=_timeZone;
+    if(_dateTemplate)f.dateTemplate=_dateTemplate;
     return f;
 }
-- (NSDateFormatter *)_mwFormatter:(NSDateFormatterStyle)ds {
-    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
-    if (_locale) f.locale = _locale;
-    if (_timeZone) f.timeZone = _timeZone;
-    if (_dateTemplate) [f setLocalizedDateFormatFromTemplate:_dateTemplate];
-    else { f.dateStyle = ds; f.timeStyle = _timeStyle; }
+- (NSDateFormatter *)_mwFormatterWithCalendar:(NSCalendar *)cal locale:(NSLocale *)loc timeZone:(NSTimeZone *)tz
+    dateStyle:(NSDateIntervalFormatterStyle)ds timeStyle:(NSDateIntervalFormatterStyle)ts template:(NSString *)tmplate {
+    NSDateFormatter *f=[[[NSDateFormatter alloc] init] autorelease];
+    f.locale=loc; f.calendar=cal; f.timeZone=tz;
+    if(tmplate)[f setLocalizedDateFormatFromTemplate:tmplate];
+    else { f.dateStyle=(NSDateFormatterStyle)ds; f.timeStyle=(NSDateFormatterStyle)ts; }
     return f;
 }
 - (NSString *)stringFromDate:(NSDate *)a toDate:(NSDate *)b {
     if (!a || !b) return @"";
-    NSCalendar *cal = _calendar ?: [NSCalendar currentCalendar];
-    BOOL sameDay = [cal isDate:a inSameDayAsDate:b];
-    NSString *s = [[self _mwFormatter:_dateStyle] stringFromDate:a];
-    if ([a isEqualToDate:b]) return s;
-    NSString *e = [[self _mwFormatter:sameDay && _timeStyle != NSDateFormatterNoStyle ? NSDateFormatterNoStyle : _dateStyle] stringFromDate:b];
-    return [NSString stringWithFormat:@"%@ – %@", s, e];
+    // Use exactly the same explicit time zone/calendar for endpoint display and
+    // the same-day calculation. The caller's calendar is never mutated.
+    NSLocale *loc=[self locale]; NSTimeZone *tz=[self timeZone];
+    NSCalendar *cal=[[[self calendar] copy] autorelease]; cal.timeZone=tz;
+    NSString *tmplate=_dateTemplate; BOOL custom=tmplate!=nil;
+    BOOL date=_dateStyle!=NSDateIntervalFormatterNoStyle,time=_timeStyle!=NSDateIntervalFormatterNoStyle;
+    if(custom){
+        date=[tmplate rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"GyYuUrQqMLlwWdDFgEec"]].location!=NSNotFound;
+        time=[tmplate rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"abBhHKkjJCmsSAzZOvVXx"]].location!=NSNotFound;
+    }
+    NSDateFormatter *f=[self _mwFormatterWithCalendar:cal locale:loc timeZone:tz dateStyle:_dateStyle timeStyle:_timeStyle template:tmplate];
+    NSString *s=[f stringFromDate:a],*e=[f stringFromDate:b];
+    BOOL sameDay=[cal isDate:a inSameDayAsDate:b];
+    switch(mw_interval_display_plan(date,time,custom,sameDay,[s isEqualToString:e])){
+        case MWIntervalSingle:return s;
+        case MWIntervalTimeSuffix:{
+            NSDateFormatter *end=[self _mwFormatterWithCalendar:cal locale:loc timeZone:tz dateStyle:0 timeStyle:_timeStyle template:nil];
+            e=[end stringFromDate:b]; break;
+        }
+        case MWIntervalAddDates:{
+            // Time-only labels on distinct civil days need dates as well, even
+            // if their clock text is identical. Use the existing short style.
+            NSDateFormatter *d=[self _mwFormatterWithCalendar:cal locale:loc timeZone:tz dateStyle:NSDateIntervalFormatterShortStyle timeStyle:0 template:nil];
+            s=[NSString stringWithFormat:@"%@, %@",[d stringFromDate:a],s];
+            e=[NSString stringWithFormat:@"%@, %@",[d stringFromDate:b],e]; break;
+        }
+        case MWIntervalTwoEndpoints:break;
+    }
+    return [NSString stringWithFormat:@"%@ – %@",s,e];
 }
-- (NSString *)stringFromDateInterval:(id)i { return [self stringFromDate:[i valueForKey:@"startDate"] toDate:[i valueForKey:@"endDate"]]; }
-- (NSString *)stringForObjectValue:(id)o { return nil; }
+- (NSString *)stringFromDateInterval:(NSDateInterval *)i {
+    return [i isKindOfClass:[NSDateInterval class]] ? [self stringFromDate:i.startDate toDate:i.endDate] : nil;
+}
+- (NSString *)stringForObjectValue:(id)o { return [o isKindOfClass:[NSDateInterval class]]?[self stringFromDateInterval:o]:nil; }
 @end

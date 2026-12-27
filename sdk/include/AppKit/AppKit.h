@@ -806,6 +806,13 @@ void NSBeep(void);
 void NSRectFill(NSRect r); void NSFrameRect(NSRect r); void NSRectFillUsingOperation(NSRect r, NSCompositingOperation op);
 void NSFrameRectWithWidth(NSRect r, CGFloat w); void NSRectClip(NSRect r); void NSEraseRect(NSRect r);
 void NSRectFillList(const NSRect *r, NSInteger n); void NSRectClipList(const NSRect *r, NSInteger n);
+APPKIT_EXTERN void NSDrawThreePartImage(NSRect frame,NSImage *_Nullable startCap,NSImage *_Nullable centerFill,NSImage *_Nullable endCap,
+                                     BOOL vertical,NSCompositingOperation op,CGFloat alphaFraction,BOOL flipped);
+APPKIT_EXTERN void NSDrawNinePartImage(NSRect frame,NSImage *_Nullable topLeft,NSImage *_Nullable top,NSImage *_Nullable topRight,
+                                    NSImage *_Nullable left,NSImage *_Nullable center,NSImage *_Nullable right,
+                                    NSImage *_Nullable bottomLeft,NSImage *_Nullable bottom,NSImage *_Nullable bottomRight,
+                                    NSCompositingOperation op,CGFloat alphaFraction,BOOL flipped);
+
 
 @interface NSRunningApplication : NSObject
 @property(class, readonly) NSRunningApplication *currentApplication;
@@ -974,6 +981,8 @@ APPKIT_EXTERN NSFontTextStyle const NSFontTextStyleLargeTitle, NSFontTextStyleTi
 @property(readonly) BOOL hasAlpha;
 @property(readonly) NSInteger bitsPerSample;
 - (BOOL)draw; - (BOOL)drawInRect:(NSRect)r; - (BOOL)drawAtPoint:(NSPoint)p;
+- (BOOL)drawInRect:(NSRect)r fromRect:(NSRect)src operation:(NSCompositingOperation)op fraction:(CGFloat)alpha
+    respectFlipped:(BOOL)respect hints:(nullable NSDictionary *)hints;
 @end
 APPKIT_EXTERN NSString *const NSImageCompressionFactor;
 @interface NSBitmapImageRep : NSImageRep
@@ -1078,13 +1087,14 @@ APPKIT_EXTERN NSString *const NSImageCompressionFactor;
 - (NSBezierPathElement)elementAtIndex:(NSInteger)i associatedPoints:(nullable NSPointArray)p;
 - (void)setAssociatedPoints:(NSPointArray)p atIndex:(NSInteger)i;
 - (void)fill; - (void)stroke; - (void)addClip; - (void)setClip;
+@property(readonly) NSBezierPath *bezierPathByFlatteningPath, *bezierPathByReversingPath;
 - (BOOL)containsPoint:(NSPoint)p;
 - (void)transformUsingAffineTransform:(nullable id)t;
 @end
-@interface NSShadow : NSObject
+@interface NSShadow : NSObject <NSCopying>
 @property NSSize shadowOffset;
 @property CGFloat shadowBlurRadius;
-@property(copy) NSColor *shadowColor;
+@property(nullable,copy) NSColor *shadowColor;
 - (void)set;
 @end
 @interface NSTextTab : NSObject <NSCopying>
@@ -1166,7 +1176,7 @@ APPKIT_EXTERN NSString *const NSImageCompressionFactor;
 @property(readonly) NSArray<NSButton *> *buttons;
 @property(nullable, retain) NSView *accessoryView;
 @property BOOL showsSuppressionButton, showsHelp;
-@property(readonly) NSButton *suppressionButton;
+@property(nullable,readonly) NSButton *suppressionButton;
 @property(nullable, readonly) NSWindow *window;
 @property(assign) id delegate; @property(copy) NSString *helpAnchor;
 - (NSButton *)addButtonWithTitle:(NSString *)t;
@@ -1223,8 +1233,88 @@ typedef NSString *NSNibName NS_SWIFT_BRIDGED_TYPEDEF;
 - (void)insertChildViewController:(NSViewController *)c atIndex:(NSInteger)i; - (void)removeChildViewControllerAtIndex:(NSInteger)i;
 - (void)transitionFromViewController:(NSViewController *)from toViewController:(NSViewController *)to options:(NSUInteger)opts completionHandler:(void (^ _Nullable)(void))h;
 @property(nullable, readonly, assign) NSViewController *parentViewController;
+- (void)preferredContentSizeDidChangeForViewController:(NSViewController *)viewController;
 - (void)presentViewControllerAsSheet:(NSViewController *)vc; - (void)presentViewControllerAsModalWindow:(NSViewController *)vc;
 - (void)dismissViewController:(NSViewController *)vc; - (void)dismissController:(nullable id)s;
+@end
+/* Programmatic collection views, item controllers and uniform flow layout. */
+@class NSCollectionView, NSCollectionViewItem, NSCollectionViewLayout, NSCollectionViewLayoutAttributes, NSTextField, NSImageView;
+@interface NSIndexPath (NSCollectionViewAdditions)
++ (instancetype)indexPathForItem:(NSInteger)item inSection:(NSInteger)section;
+@property(readonly) NSInteger item, section;
+@end
+typedef NS_ENUM(NSInteger, NSCollectionViewItemHighlightState) {
+    NSCollectionViewItemHighlightNone=0, NSCollectionViewItemHighlightForSelection=1,
+    NSCollectionViewItemHighlightForDeselection=2, NSCollectionViewItemHighlightAsDropTarget=3
+};
+typedef NS_ENUM(NSInteger, NSCollectionViewScrollDirection) {
+    NSCollectionViewScrollDirectionVertical=0, NSCollectionViewScrollDirectionHorizontal=1
+};
+typedef NS_OPTIONS(NSUInteger, NSCollectionViewScrollPosition) {
+    NSCollectionViewScrollPositionNone=0, NSCollectionViewScrollPositionTop=1<<0,
+    NSCollectionViewScrollPositionCenteredVertically=1<<1, NSCollectionViewScrollPositionBottom=1<<2,
+    NSCollectionViewScrollPositionLeft=1<<3, NSCollectionViewScrollPositionCenteredHorizontally=1<<4,
+    NSCollectionViewScrollPositionRight=1<<5
+};
+@protocol NSCollectionViewDataSource <NSObject>
+- (NSInteger)collectionView:(NSCollectionView *)collectionView numberOfItemsInSection:(NSInteger)section;
+- (NSCollectionViewItem *)collectionView:(NSCollectionView *)collectionView itemForRepresentedObjectAtIndexPath:(NSIndexPath *)indexPath;
+@optional
+- (NSInteger)numberOfSectionsInCollectionView:(NSCollectionView *)collectionView;
+@end
+@interface NSCollectionViewItem : NSViewController
+@property(nullable, readonly, assign) NSCollectionView *collectionView;
+@property(nullable, retain) NSTextField *textField;
+@property(nullable, retain) NSImageView *imageView;
+@property(copy) NSUserInterfaceItemIdentifier identifier;
+@property(getter=isSelected) BOOL selected;
+@property NSCollectionViewItemHighlightState highlightState;
+- (void)prepareForReuse;
+@end
+@interface NSCollectionViewLayoutAttributes : NSObject <NSCopying>
++ (instancetype)layoutAttributesForItemWithIndexPath:(NSIndexPath *)indexPath;
+@property(copy) NSIndexPath *indexPath;
+@property NSRect frame;
+@property NSSize size;
+@property NSPoint center;
+@property CGFloat alpha;
+@property NSInteger zIndex;
+@property(getter=isHidden) BOOL hidden;
+@end
+@interface NSCollectionViewLayout : NSObject
+@property(nullable, readonly, assign) NSCollectionView *collectionView;
+@property(readonly) NSSize collectionViewContentSize;
+- (void)prepareLayout;
+- (void)invalidateLayout;
+- (BOOL)shouldInvalidateLayoutForBoundsChange:(NSRect)newBounds;
+- (nullable NSCollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath;
+- (NSArray<NSCollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(NSRect)rect;
+@end
+@interface NSCollectionViewFlowLayout : NSCollectionViewLayout
+@property NSCollectionViewScrollDirection scrollDirection;
+@property NSSize itemSize;
+@property CGFloat minimumInteritemSpacing, minimumLineSpacing;
+@property NSEdgeInsets sectionInset;
+@end
+@interface NSCollectionView : NSView
+@property(nullable, assign) id<NSCollectionViewDataSource> dataSource;
+@property(nullable, retain) NSCollectionViewLayout *collectionViewLayout;
+@property(readonly) NSInteger numberOfSections;
+- (NSInteger)numberOfItemsInSection:(NSInteger)section;
+- (void)registerClass:(nullable Class)itemClass forItemWithIdentifier:(NSUserInterfaceItemIdentifier)identifier;
+- (NSCollectionViewItem *)makeItemWithIdentifier:(NSUserInterfaceItemIdentifier)identifier forIndexPath:(NSIndexPath *)indexPath;
+- (void)reloadData;
+- (void)reloadItemsAtIndexPaths:(NSSet<NSIndexPath *> *)indexPaths;
+@property(getter=isSelectable) BOOL selectable;
+@property BOOL allowsMultipleSelection, allowsEmptySelection;
+@property(copy) NSSet<NSIndexPath *> *selectionIndexPaths;
+- (void)selectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)indexPaths scrollPosition:(NSCollectionViewScrollPosition)scrollPosition;
+- (void)deselectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)indexPaths;
+- (nullable NSCollectionViewItem *)itemAtIndexPath:(NSIndexPath *)indexPath;
+- (nullable NSIndexPath *)indexPathForItem:(NSCollectionViewItem *)item;
+- (NSArray<NSCollectionViewItem *> *)visibleItems;
+- (NSSet<NSIndexPath *> *)indexPathsForVisibleItems;
+- (nullable NSCollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath;
 @end
 @interface NSWindowController : NSResponder
 - (instancetype)initWithWindow:(NSWindow *)w;
@@ -1339,7 +1429,15 @@ typedef NS_OPTIONS(NSUInteger, NSFontTraitMask) { NSItalicFontMask = 1, NSBoldFo
 @property(assign) id target; @property SEL action; @property(assign) id delegate; @property(getter=isEnabled) BOOL enabled;
 - (nullable NSMenu *)fontMenu:(BOOL)create;
 @end
-@class NSLayoutManager;
+@class NSLayoutManager, NSTextContainer;
+@interface NSTextAttachment : NSObject
+@property(nullable, retain) NSImage *image;
+@property NSRect bounds;
+- (NSRect)attachmentBoundsForTextContainer:(nullable NSTextContainer *)textContainer proposedLineFragment:(NSRect)lineFrag glyphPosition:(NSPoint)position characterIndex:(NSUInteger)index;
+@end
+@interface NSAttributedString (NSTextAttachmentSupport)
++ (NSAttributedString *)attributedStringWithAttachment:(NSTextAttachment *)attachment;
+@end
 typedef NS_OPTIONS(NSUInteger, NSTextStorageEditActions) {
     NSTextStorageEditedAttributes=1, NSTextStorageEditedCharacters=2
 };
@@ -1371,11 +1469,18 @@ APPKIT_EXTERN NSNotificationName const NSTextStorageWillProcessEditingNotificati
 - (NSRange)glyphRangeForTextContainer:(NSTextContainer *)c; - (NSRect)usedRectForTextContainer:(NSTextContainer *)c;
 - (void)ensureLayoutForTextContainer:(NSTextContainer *)c; @property(readonly) NSUInteger numberOfGlyphs;
 - (NSRect)boundingRectForGlyphRange:(NSRange)r inTextContainer:(NSTextContainer *)c;
+- (NSRange)glyphRangeForBoundingRect:(NSRect)r inTextContainer:(NSTextContainer *)c;
 - (NSRect)lineFragmentRectForGlyphAtIndex:(NSUInteger)i effectiveRange:(nullable NSRange *)range;
 - (NSRect)lineFragmentUsedRectForGlyphAtIndex:(NSUInteger)i effectiveRange:(nullable NSRange *)range;
 - (NSPoint)locationForGlyphAtIndex:(NSUInteger)i;
 - (void)enumerateLineFragmentsForGlyphRange:(NSRange)range usingBlock:(void (^)(NSRect rect, NSRect usedRect, NSTextContainer *container, NSRange glyphRange, BOOL *stop))block;
 - (void)drawGlyphsForGlyphRange:(NSRange)r atPoint:(NSPoint)p; - (void)drawBackgroundForGlyphRange:(NSRange)r atPoint:(NSPoint)p;
+- (NSDictionary *)temporaryAttributesAtCharacterIndex:(NSUInteger)i effectiveRange:(nullable NSRange *)range;
+- (nullable id)temporaryAttribute:(NSString *)name atCharacterIndex:(NSUInteger)i effectiveRange:(nullable NSRange *)range;
+- (void)setTemporaryAttributes:(NSDictionary *)attrs forCharacterRange:(NSRange)range;
+- (void)addTemporaryAttributes:(NSDictionary *)attrs forCharacterRange:(NSRange)range;
+- (void)addTemporaryAttribute:(NSString *)name value:(id)value forCharacterRange:(NSRange)range;
+- (void)removeTemporaryAttribute:(NSString *)name forCharacterRange:(NSRange)range;
 @end
 @interface NSController : NSObject <NSCoding> - (BOOL)commitEditing; - (void)discardEditing; @property(readonly, getter=isEditing) BOOL editing; @end
 @interface NSObjectController : NSController
@@ -1880,6 +1985,34 @@ typedef NS_ENUM(NSInteger, NSToolbarItemGroupControlRepresentation) {
 @property(getter=isVertical) BOOL vertical;
 @property(retain) NSColor *trackFillColor;
 @end
+typedef NS_ENUM(NSUInteger, NSDatePickerStyle) {
+    NSTextFieldAndStepperDatePickerStyle=0, NSClockAndCalendarDatePickerStyle=1, NSTextFieldDatePickerStyle=2,
+    NSDatePickerStyleTextFieldAndStepper=0, NSDatePickerStyleClockAndCalendar=1, NSDatePickerStyleTextField=2
+};
+typedef NS_ENUM(NSUInteger, NSDatePickerMode) {
+    NSSingleDateMode=0, NSRangeDateMode=1
+};
+typedef NS_OPTIONS(NSUInteger, NSDatePickerElementFlags) {
+    NSHourMinuteDatePickerElementFlag=0x000c, NSHourMinuteSecondDatePickerElementFlag=0x000e,
+    NSTimeZoneDatePickerElementFlag=0x0010, NSYearMonthDatePickerElementFlag=0x00c0,
+    NSYearMonthDayDatePickerElementFlag=0x00e0, NSEraDatePickerElementFlag=0x0100
+};
+@interface NSDatePicker : NSControl
+@property(copy) NSDate *dateValue;
+@property(nullable, copy) NSDate *minDate, *maxDate;
+@property NSTimeInterval timeInterval;
+@property NSDatePickerStyle datePickerStyle;
+@property NSDatePickerMode datePickerMode;
+@property NSDatePickerElementFlags datePickerElements;
+@property(nullable, copy) NSCalendar *calendar;
+@property(nullable, copy) NSLocale *locale;
+@property(nullable, copy) NSTimeZone *timeZone;
+@property(nullable, retain) NSColor *textColor, *backgroundColor;
+@property BOOL drawsBackground, presentsCalendarOverlay;
+@property(getter=isBezeled) BOOL bezeled;
+@property(getter=isBordered) BOOL bordered;
+@property(nullable, assign) id delegate;
+@end
 @interface NSStepper : NSControl
 @property double minValue, maxValue, increment;
 @property BOOL valueWraps, autorepeat;
@@ -1911,6 +2044,24 @@ typedef NS_ENUM(NSInteger, NSToolbarItemGroupControlRepresentation) {
 @property(readonly, getter=isActive) BOOL active;
 - (void)activate:(BOOL)exclusive; - (void)deactivate;
 - (IBAction)takeColorFrom:(nullable id)sender;
+@end
+typedef NS_ENUM(NSUInteger, NSLevelIndicatorStyle) {
+    NSRelevancyLevelIndicatorStyle=0, NSContinuousCapacityLevelIndicatorStyle=1,
+    NSDiscreteCapacityLevelIndicatorStyle=2, NSRatingLevelIndicatorStyle=3
+};
+typedef NS_ENUM(NSUInteger, NSTickMarkPosition) {
+    NSTickMarkBelow=0, NSTickMarkAbove=1, NSTickMarkLeft=0, NSTickMarkRight=1,
+    NSTickMarkLeading=0, NSTickMarkTrailing=1
+};
+@interface NSLevelIndicator : NSControl
+@property double minValue, maxValue, warningValue, criticalValue;
+@property NSLevelIndicatorStyle levelIndicatorStyle;
+@property NSInteger numberOfTickMarks, numberOfMajorTickMarks;
+@property NSTickMarkPosition tickMarkPosition;
+@property(nullable, retain) NSColor *fillColor, *warningFillColor, *criticalFillColor;
+@property(getter=isEditable) BOOL editable;
+- (double)tickMarkValueAtIndex:(NSInteger)index;
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)index;
 @end
 @interface NSProgressIndicator : NSView
 @property double doubleValue, minValue, maxValue;
@@ -1998,6 +2149,34 @@ typedef NS_ENUM(NSUInteger, NSUsableScrollerParts) { NSNoScrollerParts = 0, NSOn
 
 /* ============================================================================================ cells and tables (nib.m, table.m) */
 @interface NSActionCell : NSCell @end
+@interface NSStepperCell : NSActionCell
+@property double minValue, maxValue, increment;
+@property BOOL valueWraps, autorepeat;
+@end
+@interface NSDatePickerCell : NSActionCell
+@property(copy) NSDate *dateValue;
+@property(nullable, copy) NSDate *minDate, *maxDate;
+@property NSTimeInterval timeInterval;
+@property NSDatePickerStyle datePickerStyle;
+@property NSDatePickerMode datePickerMode;
+@property NSDatePickerElementFlags datePickerElements;
+@property(nullable, copy) NSCalendar *calendar;
+@property(nullable, copy) NSLocale *locale;
+@property(nullable, copy) NSTimeZone *timeZone;
+@property(nullable, retain) NSColor *textColor, *backgroundColor;
+@property BOOL drawsBackground, presentsCalendarOverlay;
+@property(nullable, assign) id delegate;
+@end
+@interface NSLevelIndicatorCell : NSActionCell
+- (instancetype)initWithLevelIndicatorStyle:(NSLevelIndicatorStyle)style;
+@property NSLevelIndicatorStyle levelIndicatorStyle;
+@property double minValue, maxValue, warningValue, criticalValue;
+@property NSInteger numberOfTickMarks, numberOfMajorTickMarks;
+@property NSTickMarkPosition tickMarkPosition;
+@property(nullable, retain) NSColor *fillColor, *warningFillColor, *criticalFillColor;
+- (double)tickMarkValueAtIndex:(NSInteger)index;
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)index;
+@end
 @interface NSTextFieldCell : NSActionCell @property(retain) NSColor *textColor, *backgroundColor; @property BOOL drawsBackground; @property(nullable, copy) NSString *placeholderString;
 @property(nullable, copy) NSAttributedString *placeholderAttributedString; @property NSInteger bezelStyle; @property(copy) NSArray *allowedInputSourceLocales;
 - (void)setWantsNotificationForMarkedText:(BOOL)f; @end
@@ -2216,6 +2395,7 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 - (void)scrollRangeToVisible:(NSRange)r;
 - (NSUInteger)characterIndexForInsertionAtPoint:(NSPoint)p;
 @property NSSize textContainerInset;
+@property(readonly) NSPoint textContainerOrigin;
 @property(nullable, assign) id<NSTextViewDelegate> delegate;
 @property(nullable, readonly) NSTextStorage *textStorage;
 @property(nullable, readonly) NSLayoutManager *layoutManager;
@@ -2223,6 +2403,7 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 - (void)replaceTextContainer:(NSTextContainer *)c;
 @property(copy) NSDictionary<NSAttributedStringKey, id> *typingAttributes;
 @property(copy) NSArray<NSValue *> *selectedRanges;
+@property(copy) NSDictionary<NSAttributedStringKey, id> *selectedTextAttributes;
 @property(retain) NSColor *insertionPointColor;
 @property BOOL allowsUndo, fieldEditor, verticallyResizable, horizontallyResizable;
 @property(nullable, readonly) NSUndoManager *undoManager;
@@ -2315,6 +2496,30 @@ typedef NS_ENUM(NSInteger, NSSplitViewDividerStyle) {
 - (void)setPosition:(CGFloat)position ofDividerAtIndex:(NSInteger)index;
 - (BOOL)isSubviewCollapsed:(NSView *)subview;
 - (void)drawDividerInRect:(NSRect)rect;
+@end
+typedef NS_ENUM(NSInteger, NSSplitViewItemBehavior) {
+    NSSplitViewItemBehaviorDefault=0, NSSplitViewItemBehaviorSidebar=1,
+    NSSplitViewItemBehaviorContentList=2
+};
+APPKIT_EXTERN const CGFloat NSSplitViewItemUnspecifiedDimension;
+@interface NSSplitViewItem : NSObject
++ (instancetype)splitViewItemWithViewController:(NSViewController *)viewController;
++ (instancetype)sidebarWithViewController:(NSViewController *)viewController;
++ (instancetype)contentListWithViewController:(NSViewController *)viewController;
+@property(retain) NSViewController *viewController;
+@property(readonly) NSSplitViewItemBehavior behavior;
+@property BOOL canCollapse, canCollapseFromWindowResize;
+@property(getter=isCollapsed) BOOL collapsed;
+@property NSLayoutPriority holdingPriority;
+@property CGFloat minimumThickness, maximumThickness, preferredThicknessFraction;
+@end
+@interface NSSplitViewController : NSViewController
+@property(retain) NSSplitView *splitView;
+@property(copy) NSArray<NSSplitViewItem *> *splitViewItems;
+- (void)addSplitViewItem:(NSSplitViewItem *)item;
+- (void)insertSplitViewItem:(NSSplitViewItem *)item atIndex:(NSInteger)index;
+- (void)removeSplitViewItem:(NSSplitViewItem *)item;
+- (nullable NSSplitViewItem *)splitViewItemForViewController:(NSViewController *)viewController;
 @end
 @class NSTabView, NSTabViewItem;
 @protocol NSTabViewDelegate <NSObject>

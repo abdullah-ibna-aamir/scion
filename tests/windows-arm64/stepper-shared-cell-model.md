@@ -1,0 +1,2 @@
+# Stepper shared cell model
+Ordinary detached NSStepper/NSStepperCell control/cell value/range/configuration correspondence, numeric conversion, formatter text read/write, copy/replacement and bounded arrow drawing in an in-memory bitmap. The existing input method only reads the shared cell state; no new native event handling, autorepeat or user interaction is implemented or tested. AppKit contract: https://developer.apple.com/documentation/appkit/nsstepper. No native app/window is launched.

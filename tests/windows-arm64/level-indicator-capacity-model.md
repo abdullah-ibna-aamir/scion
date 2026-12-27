@@ -1,0 +1,2 @@
+# Level indicator capacity model
+Public detached NSLevelIndicator and NSLevelIndicatorCell cover methods, bounded numeric model, ordinary thresholds, tick values/geometry, copy and replacement ownership. Continuous/discrete capacity drawing uses the existing graphics context; synthetic in-memory pixels check custom fill colors and distinct segment gaps. NSLevelIndicatorCell is used by WebKit meter rendering and wxWidgets Cocoa data-view progress rows. Native appearance, rating stars, editable tracking and input are not covered. No application/window is launched.

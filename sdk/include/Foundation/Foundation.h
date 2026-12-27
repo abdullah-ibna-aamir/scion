@@ -440,10 +440,27 @@ enum { NSFileNoSuchFileError = 4, NSFileLockingError = 255, NSFileReadUnknownErr
 @end
 
 @class NSRegularExpression;
+typedef NS_OPTIONS(uint64_t, NSTextCheckingType) {
+    NSTextCheckingTypeOrthography=1ULL<<0, NSTextCheckingTypeSpelling=1ULL<<1,
+    NSTextCheckingTypeGrammar=1ULL<<2, NSTextCheckingTypeDate=1ULL<<3,
+    NSTextCheckingTypeAddress=1ULL<<4, NSTextCheckingTypeLink=1ULL<<5,
+    NSTextCheckingTypeQuote=1ULL<<6, NSTextCheckingTypeDash=1ULL<<7,
+    NSTextCheckingTypeReplacement=1ULL<<8, NSTextCheckingTypeCorrection=1ULL<<9,
+    NSTextCheckingTypeRegularExpression=1ULL<<10, NSTextCheckingTypePhoneNumber=1ULL<<11,
+    NSTextCheckingTypeTransitInformation=1ULL<<12
+} NS_SWIFT_NAME(NSTextCheckingResult.CheckingType);
+FOUNDATION_EXPORT NSString *const NSGrammarRange, *const NSGrammarUserDescription, *const NSGrammarCorrections;
 @interface NSTextCheckingResult : NSObject <NSCopying>
 @property (readonly) NSRange range; @property (readonly) NSUInteger numberOfRanges;
+@property (readonly) NSTextCheckingType resultType;
 - (NSRange)rangeAtIndex:(NSUInteger)i; - (NSRange)rangeWithName:(NSString *)name;
 @property (nullable, readonly) NSRegularExpression *regularExpression;
+@property (nullable, readonly, copy) NSString *replacementString;
+@property (nullable, readonly, copy) NSArray<NSDictionary<NSString *, id> *> *grammarDetails;
++ (NSTextCheckingResult *)regularExpressionCheckingResultWithRanges:(NSRangePointer)ranges count:(NSUInteger)count regularExpression:(NSRegularExpression *)regularExpression;
++ (NSTextCheckingResult *)spellCheckingResultWithRange:(NSRange)range;
++ (NSTextCheckingResult *)grammarCheckingResultWithRange:(NSRange)range details:(NSArray<NSDictionary<NSString *,id> *> *)details;
++ (NSTextCheckingResult *)replacementCheckingResultWithRange:(NSRange)range replacementString:(NSString *)replacement;
 - (NSTextCheckingResult *)resultByAdjustingRangesWithOffset:(NSInteger)offset;
 @end
 typedef NSUInteger NSRegularExpressionOptions;
@@ -1154,6 +1171,9 @@ NS_SWIFT_BRIDGE(IndexSet)
 - (NSUInteger)indexAtPosition:(NSUInteger)position;
 @property (readonly) NSUInteger length;
 - (void)getIndexes:(NSUInteger *)indexes range:(NSRange)positionRange;
+- (void)getIndexes:(NSUInteger *)indexes;
+- (NSIndexPath *)indexPathByAddingIndex:(NSUInteger)index NS_SWIFT_NAME(adding(_:));
+- (NSIndexPath *)indexPathByRemovingLastIndex NS_SWIFT_NAME(removingLastIndex());
 - (NSComparisonResult)compare:(NSIndexPath *)otherObject;
 @end
 
@@ -1512,6 +1532,20 @@ NS_SWIFT_NAME(DateFormatter)
 + (nullable NSString *)dateFormatFromTemplate:(NSString *)tmplate options:(NSUInteger)opts locale:(nullable NSLocale *)locale;
 - (void)setLocalizedDateFormatFromTemplate:(NSString *)dateFormatTemplate;
 @end
+typedef NS_ENUM(NSUInteger, NSDateIntervalFormatterStyle) {
+    NSDateIntervalFormatterNoStyle=0, NSDateIntervalFormatterShortStyle=1,
+    NSDateIntervalFormatterMediumStyle=2, NSDateIntervalFormatterLongStyle=3,
+    NSDateIntervalFormatterFullStyle=4
+};
+@interface NSDateIntervalFormatter : NSFormatter
+@property NSDateIntervalFormatterStyle dateStyle, timeStyle;
+@property (null_resettable, copy) NSLocale *locale;
+@property (null_resettable, copy) NSCalendar *calendar;
+@property (null_resettable, copy) NSTimeZone *timeZone;
+@property (null_resettable, copy) NSString *dateTemplate;
+- (NSString *)stringFromDate:(NSDate *)fromDate toDate:(NSDate *)toDate;
+- (nullable NSString *)stringFromDateInterval:(NSDateInterval *)dateInterval;
+@end
 typedef NS_ENUM(NSInteger, NSFormattingContext) {
     NSFormattingContextUnknown=0, NSFormattingContextDynamic=1, NSFormattingContextStandalone=2,
     NSFormattingContextListItem=3, NSFormattingContextBeginningOfSentence=4, NSFormattingContextMiddleOfSentence=5
@@ -1532,6 +1566,30 @@ typedef NS_ENUM(NSInteger, NSRelativeDateTimeFormatterDateTimeStyle) {
 - (NSString *)localizedStringForDate:(NSDate *)date relativeToDate:(NSDate *)referenceDate;
 - (NSString *)localizedStringFromTimeInterval:(NSTimeInterval)interval;
 - (NSString *)localizedStringFromDateComponents:(NSDateComponents *)components;
+@end
+typedef NS_ENUM(NSInteger, NSDateComponentsFormatterUnitsStyle) {
+    NSDateComponentsFormatterUnitsStylePositional=0, NSDateComponentsFormatterUnitsStyleAbbreviated=1,
+    NSDateComponentsFormatterUnitsStyleShort=2, NSDateComponentsFormatterUnitsStyleFull=3,
+    NSDateComponentsFormatterUnitsStyleSpellOut=4, NSDateComponentsFormatterUnitsStyleBrief=5
+} NS_SWIFT_NAME(DateComponentsFormatter.UnitsStyle);
+typedef NS_OPTIONS(NSUInteger, NSDateComponentsFormatterZeroFormattingBehavior) {
+    NSDateComponentsFormatterZeroFormattingBehaviorNone=0, NSDateComponentsFormatterZeroFormattingBehaviorDefault=1,
+    NSDateComponentsFormatterZeroFormattingBehaviorDropLeading=2, NSDateComponentsFormatterZeroFormattingBehaviorDropMiddle=4,
+    NSDateComponentsFormatterZeroFormattingBehaviorDropTrailing=8, NSDateComponentsFormatterZeroFormattingBehaviorDropAll=14,
+    NSDateComponentsFormatterZeroFormattingBehaviorPad=1UL<<16
+} NS_SWIFT_NAME(DateComponentsFormatter.ZeroFormattingBehavior);
+NS_SWIFT_NAME(DateComponentsFormatter)
+@interface NSDateComponentsFormatter : NSFormatter
+@property NSDateComponentsFormatterUnitsStyle unitsStyle;
+@property NSCalendarUnit allowedUnits;
+@property NSDateComponentsFormatterZeroFormattingBehavior zeroFormattingBehavior;
+@property NSInteger maximumUnitCount;
+@property BOOL collapsesLargestUnit, allowsFractionalUnits, includesApproximationPhrase, includesTimeRemainingPhrase;
+@property (nullable, copy) NSCalendar *calendar;
+- (nullable NSString *)stringFromTimeInterval:(NSTimeInterval)interval;
+- (nullable NSString *)stringFromDate:(NSDate *)startDate toDate:(NSDate *)endDate;
+- (nullable NSString *)stringFromDateComponents:(NSDateComponents *)components;
++ (nullable NSString *)localizedStringFromDateComponents:(NSDateComponents *)components unitsStyle:(NSDateComponentsFormatterUnitsStyle)style;
 @end
 typedef NS_OPTIONS(NSUInteger, NSISO8601DateFormatOptions) {
     NSISO8601DateFormatWithYear = 1, NSISO8601DateFormatWithMonth = 2, NSISO8601DateFormatWithWeekOfYear = 4,
@@ -2171,6 +2229,7 @@ NS_SWIFT_NAME(FileWrapper)
 @property (nullable, readonly, copy) NSData *regularFileContents; @property (nullable, readonly, copy) NSDictionary<NSString *, NSFileWrapper *> *fileWrappers;
 @property (nullable, copy) NSString *filename, *preferredFilename; @property (copy) NSDictionary<NSString *, id> *fileAttributes;
 - (NSString *)addFileWrapper:(NSFileWrapper *)w; - (NSString *)addRegularFileWithContents:(NSData *)d preferredFilename:(NSString *)n;
+- (nullable NSString *)keyForFileWrapper:(NSFileWrapper *)child NS_SWIFT_NAME(keyForChildFileWrapper(_:));
 - (void)removeFileWrapper:(NSFileWrapper *)w; - (BOOL)matchesContentsOfURL:(NSURL *)u;
 - (BOOL)readFromURL:(NSURL *)u options:(NSFileWrapperReadingOptions)o error:(NSError **)e;
 - (BOOL)writeToURL:(NSURL *)u options:(NSFileWrapperWritingOptions)o originalContentsURL:(nullable NSURL *)orig error:(NSError **)e;
@@ -2185,8 +2244,10 @@ NS_SWIFT_NAME(_UTTypeReference)
 @property(nullable, readonly) NSString *preferredFilenameExtension;
 @end
 NS_SWIFT_NAME(Progress)
-@interface NSProgress : NSObject   /* ponytail: a count; no tree of children, no current progress */
+@interface NSProgress : NSObject   /* explicit ordinary progress tree; no implicit current progress */
 + (NSProgress *)progressWithTotalUnitCount:(int64_t)n; + (NSProgress *)discreteProgressWithTotalUnitCount:(int64_t)n;
++ (NSProgress *)progressWithTotalUnitCount:(int64_t)n parent:(NSProgress *)parent pendingUnitCount:(int64_t)units;
+- (void)addChild:(NSProgress *)child withPendingUnitCount:(int64_t)units;
 @property int64_t totalUnitCount, completedUnitCount; @property (readonly) double fractionCompleted;
 @property (readonly, getter=isFinished) BOOL finished; @property (readonly, getter=isCancelled) BOOL cancelled; @property (readonly, getter=isIndeterminate) BOOL indeterminate;
 @property (nullable, copy) void (^cancellationHandler)(void); - (void)cancel;
@@ -2231,6 +2292,17 @@ NS_SWIFT_NAME(NSPredicate)
 @property (readonly, copy) NSString *predicateFormat;
 - (BOOL)evaluateWithObject:(nullable id)o; - (BOOL)evaluateWithObject:(nullable id)o substitutionVariables:(nullable NSDictionary<NSString *, id> *)v;
 - (void)allowEvaluation;
+@end
+typedef NS_ENUM(NSUInteger, NSCompoundPredicateType) {
+    NSNotPredicateType=0, NSAndPredicateType=1, NSOrPredicateType=2
+} NS_SWIFT_NAME(NSCompoundPredicate.LogicalType);
+@interface NSCompoundPredicate : NSPredicate
+@property (readonly) NSCompoundPredicateType compoundPredicateType;
+@property (readonly, copy) NSArray<NSPredicate *> *subpredicates;
+- (instancetype)initWithType:(NSCompoundPredicateType)type subpredicates:(NSArray<NSPredicate *> *)subpredicates;
++ (NSCompoundPredicate *)notPredicateWithSubpredicate:(NSPredicate *)predicate;
++ (NSCompoundPredicate *)andPredicateWithSubpredicates:(NSArray<NSPredicate *> *)subpredicates;
++ (NSCompoundPredicate *)orPredicateWithSubpredicates:(NSArray<NSPredicate *> *)subpredicates;
 @end
 @interface NSArray<ObjectType> (MWPredicate) - (NSArray<ObjectType> *)filteredArrayUsingPredicate:(NSPredicate *)p; @end
 @interface NSMutableArray<ObjectType> (MWPredicate) - (void)filterUsingPredicate:(NSPredicate *)p; @end

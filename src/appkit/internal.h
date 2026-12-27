@@ -63,16 +63,28 @@ NSSize mw_attr_size(NSAttributedString *s, CGFloat maxWidth);
 /* a string's lines wrapped at a width (0: not wrapped); positions are from the text's top-left, y down */
 @interface _MWTextLayout : NSObject { @public NSArray *lines; CGFloat *base, *x, height; NSUInteger length; BOOL trailing_newline; } @end
 _MWTextLayout *mw_text_layout(NSAttributedString *s, CGFloat width);
+__attribute__((visibility("hidden"))) _MWTextLayout *mw_text_layout_allocated(NSAttributedString *s,CGFloat width,CGFloat height,NSUInteger maximumLines);
+__attribute__((visibility("hidden"))) NSRect mw_text_layout_used_rect(_MWTextLayout *t,CGFloat padding,CGFloat width,CGFloat height);
+@interface NSTextView (MWContainerTracking)
+- (void)_mwUpdateContainerTracking;
+@end
 void mw_text_layout_draw(_MWTextLayout *t, NSPoint topLeft);
 NSRect mw_text_caret(_MWTextLayout *t, NSUInteger index, NSFont *emptyFont);
 NSUInteger mw_text_index(_MWTextLayout *t, NSPoint p);
 NSUInteger mw_text_vertical(_MWTextLayout *t, NSUInteger index, int dir, NSFont *f);
 NSArray<NSValue *> *mw_text_rects(_MWTextLayout *t, NSRange r);
 __attribute__((visibility("hidden"))) NSRect mw_text_glyph_range_bounds(_MWTextLayout *t, NSRange range, CGFloat padding);
+__attribute__((visibility("hidden"))) NSRange mw_text_glyph_range_in_viewport(_MWTextLayout *t,NSRect viewport,CGFloat padding);
 __attribute__((visibility("hidden"))) NSUInteger mw_text_glyph_at(_MWTextLayout *t, NSPoint point, double *fraction);
 __attribute__((visibility("hidden"))) BOOL mw_text_line_fragment(_MWTextLayout *t, NSUInteger idx, CGFloat width, CGFloat padding,
     NSRange *range, NSRect *fragment, NSRect *used, NSPoint *location);
 __attribute__((visibility("hidden"))) void mw_text_layout_draw_range(_MWTextLayout *t, NSRange r, NSPoint at, BOOL background);
+__attribute__((visibility("hidden"))) NSRect mw_text_drawing_bounds(NSAttributedString *text,NSSize size,NSStringDrawingOptions options);
+__attribute__((visibility("hidden"))) void mw_text_drawing_render(NSAttributedString *text,NSRect rect,NSStringDrawingOptions options);
+@interface NSLayoutManager (MWTemporaryDrawing)
+- (NSAttributedString *)_mwTemporaryDrawingText;
+- (void)_mwTemporaryStorageEdited:(NSRange)range change:(NSInteger)delta;
+@end
 /* text in a rect of the current context: wraps unless lb truncates or clips; vcenter centers the block vertically */
 void mw_draw_text_in(NSString *s, NSRect r, NSFont *f, NSColor *c, NSTextAlignment a, NSLineBreakMode lb, BOOL wrap, BOOL vcenter);
 NSImage *mw_catalog_image(NSString *name, NSBundle *bundle);   /* assets.m: an image of a bundle's Assets.car (nil: main) */

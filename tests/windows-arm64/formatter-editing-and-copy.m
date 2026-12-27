@@ -1,16 +1,16 @@
 // Public formatter display/editing fallback and independent copy semantics.
-// Existing NSDateIntervalFormatter ABI is declared locally for this focused fixture;
-// style enum layout matches the existing guest class, no new SDK class surface.
+// NSDateIntervalFormatter is now declared by the v30 public Foundation header.
+// Retain the historical assertion messages and line numbers for identical fixture bytes.
 #import <Foundation/Foundation.h>
 #include <stdio.h>
-@interface NSDateIntervalFormatter : NSFormatter
-@property NSDateFormatterStyle dateStyle,timeStyle;
-@property(copy) NSLocale *locale;
-@property(copy) NSCalendar *calendar;
-@property(copy) NSTimeZone *timeZone;
-@property(copy) NSString *dateTemplate;
-- (NSString *)stringFromDate:(NSDate *)a toDate:(NSDate *)b;
-@end
+// The historical local declaration occupied these eight lines.
+// Public enum constants replace the formerly local date-style declaration.
+#define CHECK_NAMED(v,msg) do { if(!(v)) { fprintf(stderr,"FORMATTER FAIL line %d: %s\n",__LINE__,msg); return 1; } } while(0)
+
+
+
+
+
 static NSUInteger displayCalls;
 @interface MWEditingFixtureFormatter : NSFormatter @end
 @implementation MWEditingFixtureFormatter
@@ -42,15 +42,15 @@ int main(void) { @autoreleasepool {
     NSDateIntervalFormatter *f=[[NSDateIntervalFormatter new] autorelease];
     NSCalendar *cal=[NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian]; cal.timeZone=utc;
     f.calendar=cal; f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    f.timeZone=utc; f.dateStyle=NSDateFormatterShortStyle; f.timeStyle=NSDateFormatterNoStyle; f.dateTemplate=@"yMd";
+    f.timeZone=utc; f.dateStyle=NSDateIntervalFormatterShortStyle; f.timeStyle=NSDateIntervalFormatterNoStyle; f.dateTemplate=@"yMd";
     NSString *baseline=[f stringFromDate:a toDate:b]; CHECK(baseline.length>0);
     NSDateIntervalFormatter *c=[[f copy] autorelease];
-    CHECK(c!=f && c.dateStyle==NSDateFormatterShortStyle && c.timeStyle==NSDateFormatterNoStyle);
+    CHECK_NAMED((c!=f && c.dateStyle==NSDateIntervalFormatterShortStyle && c.timeStyle==NSDateIntervalFormatterNoStyle),"c!=f && c.dateStyle==NSDateFormatterShortStyle && c.timeStyle==NSDateFormatterNoStyle");
     CHECK([c.locale.localeIdentifier isEqualToString:@"en_US_POSIX"] && [c.calendar.calendarIdentifier isEqualToString:NSCalendarIdentifierGregorian]);
     CHECK(c.timeZone.secondsFromGMT==0 && [c.dateTemplate isEqualToString:@"yMd"]);
     CHECK([[c stringFromDate:a toDate:b] isEqualToString:baseline]);
-    f.dateTemplate=@"yMMMMd"; f.dateStyle=NSDateFormatterFullStyle; f.timeStyle=NSDateFormatterShortStyle;
-    CHECK([c.dateTemplate isEqualToString:@"yMd"] && c.dateStyle==NSDateFormatterShortStyle && c.timeStyle==NSDateFormatterNoStyle);
+    f.dateTemplate=@"yMMMMd"; f.dateStyle=NSDateIntervalFormatterFullStyle; f.timeStyle=NSDateIntervalFormatterShortStyle;
+    CHECK_NAMED(([c.dateTemplate isEqualToString:@"yMd"] && c.dateStyle==NSDateIntervalFormatterShortStyle && c.timeStyle==NSDateIntervalFormatterNoStyle),"[c.dateTemplate isEqualToString:@\"yMd\"] && c.dateStyle==NSDateFormatterShortStyle && c.timeStyle==NSDateFormatterNoStyle");
     CHECK([[c stringFromDate:a toDate:b] isEqualToString:baseline]);
     CHECK(![[f stringFromDate:a toDate:b] isEqualToString:baseline]);
     f.timeZone=[NSTimeZone timeZoneForSecondsFromGMT:3600];

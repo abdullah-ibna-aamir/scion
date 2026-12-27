@@ -1,0 +1,2 @@
+# Aligned tab fields
+Ordinary LTR right and centered tab anchors with styled following fields, measured public CTLine positions, typesetter offset/fit and rendered bitmap assertions. Measures existing scalar advances until next tab/newline/explicit line end. Overlapping anchors skip to a usable stop or repeating interval. Complex shaping, wrapped column continuations and decimal/Bidi alignment remain unsupported. Apple public contract: https://developer.apple.com/documentation/appkit/nstexttab.

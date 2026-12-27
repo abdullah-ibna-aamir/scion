@@ -510,24 +510,102 @@ done:
 @interface NSRegularExpression (MWPrivate) - (NSInteger)_groupIndexForName:(NSString *)n; @end
 @interface NSTextCheckingResult (MWPrivate) - (instancetype)_initWithRanges:(NSRange *)r count:(NSUInteger)n regex:(NSRegularExpression *)re; @end
 static void append_ch(NSMutableString *s, unichar c) { [s appendString:[NSString stringWithCharacters:&c length:1]]; }
-@implementation NSTextCheckingResult { NSRange *_r; NSUInteger _n; NSRegularExpression *_re; }
+/* Public checking-result model only; no matcher, parser or engine changes. */
+#include "textcheckingrange.h"
+NSString *const NSGrammarRange=@"NSGrammarRange", *const NSGrammarUserDescription=@"NSGrammarUserDescription",
+    *const NSGrammarCorrections=@"NSGrammarCorrections";
+@implementation NSTextCheckingResult {
+    NSRange *_r; NSUInteger _n; NSRegularExpression *_re;
+    NSTextCheckingType _type; NSString *_replacement; NSArray *_details;
+}
 - (instancetype)_initWithRanges:(NSRange *)r count:(NSUInteger)n regex:(NSRegularExpression *)re {
-    _r = malloc(n * sizeof(NSRange)); memcpy(_r, r, n * sizeof(NSRange)); _n = n; _re = [re retain]; return self;
+    if (!r || !n || n>SIZE_MAX/sizeof(NSRange)) {
+        [self release]; mw_raise("NSInvalidArgumentException","missing or invalid checking-result ranges");
+    }
+    for(NSUInteger i=0;i<n;++i) {
+        if(!mw_checking_range_valid((MWCheckingRange){r[i].location,r[i].length},NSNotFound,i!=0)) {
+            [self release]; mw_raise("NSRangeException","invalid checking-result range");
+        }
+    }
+    if ((self=[super init])) {
+        _r=malloc(n*sizeof(NSRange));
+        if(!_r){[self release]; mw_raise("NSMallocException","checking-result range allocation failed");}
+        memcpy(_r,r,n*sizeof(NSRange)); _n=n; _re=[re retain]; _type=NSTextCheckingTypeRegularExpression;
+    }
+    return self;
 }
-- (void)dealloc { free(_r); [_re release]; [super dealloc]; }
-- (uint64_t)resultType { return 1ull << 10; } /* NSTextCheckingTypeRegularExpression */
-- (NSRange)range { return _r[0]; }
++ (NSTextCheckingResult *)regularExpressionCheckingResultWithRanges:(NSRangePointer)ranges count:(NSUInteger)count regularExpression:(NSRegularExpression *)re {
+    if (![re isKindOfClass:[NSRegularExpression class]]) mw_raise("NSInvalidArgumentException","missing regular expression");
+    return [[[self alloc] _initWithRanges:ranges count:count regex:re] autorelease];
+}
++ (NSTextCheckingResult *)spellCheckingResultWithRange:(NSRange)range {
+    NSTextCheckingResult *r=[[[self alloc] _initWithRanges:&range count:1 regex:nil] autorelease];
+    r->_type=NSTextCheckingTypeSpelling;
+    return r;
+}
++ (NSTextCheckingResult *)replacementCheckingResultWithRange:(NSRange)range replacementString:(NSString *)replacement {
+    if (![replacement isKindOfClass:[NSString class]]) mw_raise("NSInvalidArgumentException","missing replacement text");
+    NSTextCheckingResult *r=[[[self alloc] _initWithRanges:&range count:1 regex:nil] autorelease];
+    r->_type=NSTextCheckingTypeReplacement; r->_replacement=[replacement copy];
+    return r;
+}
++ (NSTextCheckingResult *)grammarCheckingResultWithRange:(NSRange)range details:(NSArray *)details {
+    if (![details isKindOfClass:[NSArray class]]) mw_raise("NSInvalidArgumentException","missing grammar details");
+    NSMutableArray *snapshot=[NSMutableArray arrayWithCapacity:[details count]];
+    for(id detail in details) {
+        if (![detail isKindOfClass:[NSDictionary class]]) mw_raise("NSInvalidArgumentException","grammar detail must be a dictionary");
+        /* The sentence-relative range, user-facing message and candidate
+         * correction array are ordinary immutable model values. */
+        NSMutableDictionary *entry=[[detail mutableCopy] autorelease];
+        id message=entry[NSGrammarUserDescription], corrections=entry[NSGrammarCorrections];
+        if ([message isKindOfClass:[NSString class]]) entry[NSGrammarUserDescription]=[[message copy] autorelease];
+        if ([corrections isKindOfClass:[NSArray class]]) {
+            NSMutableArray *words=[NSMutableArray arrayWithCapacity:[corrections count]];
+            for(id word in corrections) {
+                if (![word isKindOfClass:[NSString class]]) mw_raise("NSInvalidArgumentException","grammar correction is not text");
+                [words addObject:[[word copy] autorelease]];
+            }
+            entry[NSGrammarCorrections]=[[words copy] autorelease];
+        }
+        [snapshot addObject:[[entry copy] autorelease]];
+    }
+    NSTextCheckingResult *r=[[[self alloc] _initWithRanges:&range count:1 regex:nil] autorelease];
+    r->_type=NSTextCheckingTypeGrammar; r->_details=[snapshot copy];
+    return r;
+}
+- (void)dealloc { free(_r); [_re release]; [_replacement release]; [_details release]; [super dealloc]; }
+- (NSTextCheckingType)resultType { return _type; }
+- (NSRange)range { return [self rangeAtIndex:0]; }
 - (NSUInteger)numberOfRanges { return _n; }
-- (NSRange)rangeAtIndex:(NSUInteger)i { if (i >= _n) mw_raise("NSRangeException", "-[NSTextCheckingResult rangeAtIndex:]: index out of bounds"); return _r[i]; }
-- (NSRange)rangeWithName:(NSString *)name { NSInteger i = [_re _groupIndexForName:name]; return i >= 0 && (NSUInteger)i < _n ? _r[i] : NSMakeRange(NSNotFound, 0); }
-- (NSRegularExpression *)regularExpression { return _re; }
-- (NSTextCheckingResult *)resultByAdjustingRangesWithOffset:(NSInteger)off {
-    NSRange *r = malloc(_n * sizeof(NSRange));
-    for (NSUInteger i = 0; i < _n; i++) r[i] = _r[i].location == NSNotFound ? _r[i] : NSMakeRange(_r[i].location + off, _r[i].length);
-    NSTextCheckingResult *t = [[[NSTextCheckingResult alloc] _initWithRanges:r count:_n regex:_re] autorelease]; free(r); return t;
+- (NSRange)rangeAtIndex:(NSUInteger)i { if(i>=_n)mw_raise("NSRangeException","checking-result index out of bounds");return _r[i]; }
+- (NSRange)rangeWithName:(NSString *)name {
+    if(!_re||!name)return NSMakeRange(NSNotFound,0);
+    NSInteger i=[_re _groupIndexForName:name];
+    return i>=0&&(NSUInteger)i<_n?_r[i]:NSMakeRange(NSNotFound,0);
 }
-- (id)copyWithZone:(NSZone *)z { return [self retain]; }
-- (NSString *)description { return [NSString stringWithFormat:@"<NSRegularExpressionCheckingResult: %p>{%lu, %lu}", self, (unsigned long)_r[0].location, (unsigned long)_r[0].length]; }
+- (NSRegularExpression *)regularExpression { return _re; }
+- (NSString *)replacementString { return _replacement; }
+- (NSArray *)grammarDetails { return _details; }
+- (NSTextCheckingResult *)resultByAdjustingRangesWithOffset:(NSInteger)off {
+    if(!_n)mw_raise("NSRangeException","checking result has no range");
+    NSRange *ranges=malloc(_n*sizeof(NSRange));
+    if(!ranges)mw_raise("NSMallocException","checking-result range allocation failed");
+    for(NSUInteger i=0;i<_n;++i) {
+        MWCheckingRange adjusted;
+        if(!mw_checking_shift((MWCheckingRange){_r[i].location,_r[i].length},off,NSNotFound,i!=0,&adjusted)) {
+            free(ranges); mw_raise("NSRangeException","checking-result offset outside valid range");
+        }
+        ranges[i]=NSMakeRange(adjusted.location,adjusted.length);
+    }
+    NSTextCheckingResult *t=nil;
+    @try {
+        t=[[[NSTextCheckingResult alloc] _initWithRanges:ranges count:_n regex:_re] autorelease];
+        t->_type=[self resultType]; t->_replacement=[_replacement retain]; t->_details=[_details retain];
+    } @finally { free(ranges); }
+    return t;
+}
+- (id)copyWithZone:(NSZone *)zone { return [self retain]; }
+- (NSString *)description { return [NSString stringWithFormat:@"<NSTextCheckingResult: %p>{%lu, %lu}", self, (unsigned long)[self range].location, (unsigned long)[self range].length]; }
 @end
 
 NSString *const NSRegularExpressionErrorDomain = @"NSCocoaErrorDomain";

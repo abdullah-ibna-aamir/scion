@@ -8,6 +8,7 @@
  * Lines are left to right (ponytail: no bidirectional reordering). */
 #import "internal.h"
 #import "bundledfont.h"
+#include "textkit_model.h"
 #include <pthread.h>
 
 /* ======================================================================= attribute names */
@@ -123,6 +124,26 @@ static BOOL inside_scalar(NSString *s, NSUInteger offset) {
            CFStringIsSurrogateHighCharacter([s characterAtIndex:offset - 1]) &&
            CFStringIsSurrogateLowCharacter([s characterAtIndex:offset]);
 }
+@implementation NSTextAttachment
+- (void)dealloc {[_image release];[super dealloc];}
+- (NSRect)attachmentBoundsForTextContainer:(NSTextContainer *)container proposedLineFragment:(NSRect)lineFrag glyphPosition:(NSPoint)position characterIndex:(NSUInteger)index {
+    NSSize imageSize=_image.size;
+    MWTKAttachment b=mw_tk_attachment(_bounds.origin.x,_bounds.origin.y,_bounds.size.width,_bounds.size.height,imageSize.width,imageSize.height);
+    return NSMakeRect(b.x,b.y,b.width,b.height);
+}
+@end
+@implementation NSAttributedString (NSTextAttachmentSupport)
++ (NSAttributedString *)attributedStringWithAttachment:(NSTextAttachment *)attachment {
+    if(!attachment){[NSException raise:NSInvalidArgumentException format:@"Text attachment is nil"];return nil;}
+    return [[[NSAttributedString alloc]initWithString:@"￼" attributes:@{NSAttachmentAttributeName:attachment}] autorelease];
+}
+@end
+static NSTextAttachment *attachment_at(NSDictionary *attrs,unichar c) {
+    id a=attrs[NSAttachmentAttributeName];return c==0xfffc&&[a isKindOfClass:[NSTextAttachment class]]?a:nil;
+}
+static NSRect attachment_rect(NSTextAttachment *a,NSUInteger idx,CGFloat pen){
+    return [a attachmentBoundsForTextContainer:nil proposedLineFragment:NSZeroRect glyphPosition:NSMakePoint(pen,0) characterIndex:idx];
+}
 static BOOL is_newline(unichar c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 || c == 0x85; }
 static NSParagraphStyle *para_at(NSAttributedString *s, NSUInteger i) {
     NSParagraphStyle *p = [s length] ? [s attribute:NSParagraphStyleAttributeName atIndex:MIN(i, [s length] - 1) effectiveRange:NULL] : nil;
@@ -231,8 +252,35 @@ static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, 
     return mw_text_width([NSString stringWithCharacters:&c length:1], f) + kern;
 }
 
+/* Measure the field following a tab through the next tab, newline, or
+ * explicit line end using ordinary attributed scalar advances. This is
+ * deliberately not decimal alignment or bidirectional/native shaping. */
+static CGFloat tab_field_width(NSAttributedString *as,NSUInteger begin,NSUInteger end){
+    NSString *s=as.string;NSRange ar=NSMakeRange(0,0);NSDictionary *a=nil;
+    NSFont *f=nil;CGFloat kern=0,width=0;_MWAdvanceTable *table=nil;
+    for(NSUInteger i=begin;i<end;i++){
+        unichar ch=[s characterAtIndex:i];if(ch=='\t'||is_newline(ch))break;
+        if(!NSLocationInRange(i,ar)){a=[as attributesAtIndex:i effectiveRange:&ar];f=attr_font(a);kern=[a[NSKernAttributeName] doubleValue];table=advance_table(f);}
+        NSTextAttachment *attach=attachment_at(a,ch);
+        if(attach){NSRect rect=attachment_rect(attach,i,width);CGFloat w=0,up=0,down=0;mw_tk_attachment_advance((MWTKAttachment){rect.origin.x,rect.origin.y,rect.size.width,rect.size.height},&w,&up,&down);width+=w;}
+        else width+=char_advance(s,i,f,kern,width,para_at(as,i),table);
+    }
+    return fmax(0,width);
+}
+static CGFloat aligned_tab_advance(NSAttributedString *as,NSUInteger i,NSUInteger end,CGFloat position,NSParagraphStyle *p){
+    MWCTAlignedTab best={INFINITY,INFINITY};CGFloat width=0;BOOL measured=NO;
+    for(NSTextTab *tab in p.tabStops){
+        if(![tab isKindOfClass:[NSTextTab class]])continue;
+        NSTextAlignment a=tab.alignment;int align=a==NSTextAlignmentLeft?0:a==NSTextAlignmentRight?1:a==NSTextAlignmentCenter?2:-1;
+        if(align<0||!isfinite(tab.location)||tab.location<=position||tab.location>=best.anchor)continue;
+        if(align&&!measured){width=tab_field_width(as,i+1,end);measured=YES;}
+        best=mw_ct_aligned_tab_consider(best,position,tab.location,align?width:0,align);
+    }
+    return mw_ct_aligned_tab_advance(best,position,tab_interval(p));
+}
+
 /* a run of characters [r] with attributes a, starting at pen x within its line */
-static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CGFloat x, CGFloat offset) {
+static _MWCTRun *make_run(NSAttributedString *as,NSRange r,NSDictionary *a,CGFloat x,CGFloat offset,NSUInteger lineEnd){
     _MWCTRun *run = [[[_MWCTRun alloc] init] autorelease];
     NSString *s = as.string;
     run->attrs = [a retain]; run->font = [attr_font(a) retain]; run->color = attr_color(a);
@@ -244,11 +292,19 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
     NSMutableString *text = [NSMutableString string];
     BOOL tabs = NO;
     NSUInteger drawnScalars = 0;
+    CGFloat attachmentAsc=0,attachmentDesc=0;
     _MWAdvanceTable *table = advance_table(run->font);
     for (NSUInteger k = 0; k < r.length; k++) {
         NSUInteger i = r.location + k;
         unichar c = [s characterAtIndex:i];
-        CGFloat w = char_advance(s, i, run->font, kern, offset + x + pen, p, table);
+        NSTextAttachment *attach=attachment_at(a,c);
+        CGFloat w=0;
+        if(attach){
+            NSRect b=attachment_rect(attach,i,offset+x+pen);
+            mw_tk_attachment_advance((MWTKAttachment){b.origin.x,b.origin.y,b.size.width,b.size.height},&w,&attachmentAsc,&attachmentDesc);
+            tabs=YES; /* drawable objects retain their own positioned advances */
+        } else if(c=='\t')w=aligned_tab_advance(as,i,lineEnd,offset+x+pen,p);
+        else w=char_advance(s, i, run->font, kern, offset + x + pen, p, table);
         run->chars[k] = is_newline(c) || c == '\t' ? 0xFFFF : c;
         /* Preserve the UTF-16 slots used by selection geometry, but map a complete scalar
          * to the same bundled glyph ID as CTFontGetGlyphsForCharacters. */
@@ -256,7 +312,7 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
                          CFStringIsSurrogateLowCharacter([s characterAtIndex:i+1]);
         BOOL pairEnd = CFStringIsSurrogateLowCharacter(c) && k > 0 &&
                        CFStringIsSurrogateHighCharacter([s characterAtIndex:i-1]);
-        if (run->chars[k] == 0xFFFF) run->glyphs[k] = 0xFFFF;
+        if (run->chars[k] == 0xFFFF || attach) run->glyphs[k] = 0xFFFF;
         else if (mw_bfont_enabled()) {
             uint32_t scalar = pairStart ? 0x10000u + (((uint32_t)c-0xD800u)<<10) +
                                           ((uint32_t)[s characterAtIndex:i+1]-0xDC00u) : c;
@@ -266,6 +322,7 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
         pen += w;
         if (c == '\t') tabs = YES;
         if (!pairEnd && !is_newline(c)) drawnScalars++;
+        if(attach)continue;
         if (pairStart) [text appendString:[s substringWithRange:NSMakeRange(i,2)]];
         else if (!pairEnd && !is_newline(c)) [text appendFormat:@"%C", (unichar)(c == '\t' ? ' ' : c)];
     }
@@ -281,7 +338,7 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
     mw_font_metrics(run->font, &ascent, &descent);
     run->baseline = [a[(id)kCTBaselineOffsetAttributeName] doubleValue] + [a[kBaselineNS] doubleValue]
                   + [a[(id)kCTSuperscriptAttributeName] intValue] * run->font.pointSize * 0.33;
-    run->ascent = ascent; run->descent = descent;
+    run->ascent = fmax(ascent,attachmentAsc); run->descent = fmax(descent,attachmentDesc);
     /* Public run positions are relative to the containing line. Finish the
      * geometry once, after local advance rescaling and baseline calculation. */
     for (CFIndex j = 0; j < run->n; j++) {
@@ -305,7 +362,7 @@ static _MWCTLine *make_line_at_offset(NSAttributedString *as, NSRange r, CGFloat
         if (lo > r.location && inside_scalar(string, lo)) lo++;
         if (hi < NSMaxRange(r) && inside_scalar(string, hi)) hi++;
         if (lo >= hi) return;
-        _MWCTRun *run = make_run(as, NSMakeRange(lo, hi - lo), a, x, offset);
+        _MWCTRun *run = make_run(as,NSMakeRange(lo,hi-lo),a,x,offset,NSMaxRange(r));
         x += run->width;
         [runs addObject:run];
     }];
@@ -345,7 +402,11 @@ static CFIndex suggest_break_at_offset(NSAttributedString *as, CFIndex start, do
         unichar c = [s characterAtIndex:(NSUInteger)i];
         if (is_newline(c)) return i + 1 - start + (c == '\r' && i + 1 < n && [s characterAtIndex:(NSUInteger)i + 1] == '\n');
         if (!NSLocationInRange((NSUInteger)i, ar)) { a = [as attributesAtIndex:(NSUInteger)i effectiveRange:&ar]; f = attr_font(a); kern = [a[NSKernAttributeName] doubleValue]; table = advance_table(f); }
-        CGFloat w = char_advance(s, (NSUInteger)i, f, kern, offset + pen, p, table);
+        NSTextAttachment *attach=attachment_at(a,c);
+        CGFloat w=0;
+        if(attach){NSRect rect=attachment_rect(attach,(NSUInteger)i,offset+pen);CGFloat asc=0,desc=0;mw_tk_attachment_advance((MWTKAttachment){rect.origin.x,rect.origin.y,rect.size.width,rect.size.height},&w,&asc,&desc);}
+        else if(c=='\t')w=aligned_tab_advance(as,(NSUInteger)i,(NSUInteger)n,offset+pen,p);
+        else w=char_advance(s,(NSUInteger)i,f,kern,offset+pen,p,table);
         BOOL space = c == ' ' || c == '\t' || c == 0x3000;
         BOOL continuation = i > start && CFStringIsSurrogateLowCharacter(c) &&
                             CFStringIsSurrogateHighCharacter([s characterAtIndex:(NSUInteger)i-1]);
@@ -463,6 +524,21 @@ static void draw_run_slice(CGContextRef c, _MWCTRun *run, CGAffineTransform plac
         CGContextSaveGState(c); CGContextSetFillColorWithColor(c, bg); CGContextFillRect(c, r); CGContextRestoreGState(c);
     }
     if(!(parts&2))return;
+    /* An attachment is an in-memory image, not a font glyph. Apply the same
+     * line transform as glyph positions, without accessing files or services. */
+    for(CFIndex k=from;k<end;k++){
+        NSTextAttachment *a=attachment_at(run->attrs,run->chars[k]);if(!a)continue;
+        NSRect b=attachment_rect(a,(NSUInteger)run->idx[k],run->pos[k].x);
+        if(b.size.width<=0||b.size.height<=0)continue;
+        CGImageRef img=[a.image CGImageForProposedRect:&b context:nil hints:nil];
+        /* Image representation selection may mutate its proposed rect;
+         * preserve attachment's separately declared baseline geometry. */
+        if(img){
+            b=attachment_rect(a,(NSUInteger)run->idx[k],run->pos[k].x);
+            b.origin.x+=run->pos[k].x;b.origin.y+=run->pos[k].y;
+            CGContextSaveGState(c);CGContextConcatCTM(c,place);CGContextDrawImage(c,b,img);CGContextRestoreGState(c);
+        }
+    }
     CGPoint p = CGPointApplyAffineTransform(CGPointMake(x, run->baseline), place);
     if (mw_bfont_enabled() && (!whole || run->positioned || [run->attrs[NSKernAttributeName] doubleValue] != 0)) {
         /* Partial runs use existing glyph positions instead of reshaping a
@@ -473,7 +549,7 @@ static void draw_run_slice(CGContextRef c, _MWCTRun *run, CGAffineTransform plac
         CGPoint *positions = [posData mutableBytes];
         size_t count = 0;
         for (CFIndex k = from; k < end; k++) {
-            if (!mw_ct_run_drawable_slot(run->chars[k], k ? run->chars[k-1] : 0, k > 0)) continue;
+            if (!mw_ct_run_drawable_slot(run->chars[k], k ? run->chars[k-1] : 0, k > 0) || attachment_at(run->attrs,run->chars[k])) continue;
             glyphs[count] = run->glyphs[k];
             positions[count++] = CGPointApplyAffineTransform(run->pos[k], place);
         }
@@ -495,7 +571,7 @@ static void draw_run_slice(CGContextRef c, _MWCTRun *run, CGAffineTransform plac
         if (textEnd < run->n && CFStringIsSurrogateHighCharacter(run->chars[textEnd-1]) &&
             CFStringIsSurrogateLowCharacter(run->chars[textEnd])) textEnd++;
         for (CFIndex k = start, piece = start; k <= textEnd; k++) {
-            if (k < textEnd && run->chars[k] != 0xFFFF && !(run->positioned && run->chars[k] == ' ')) continue;
+            if (k < textEnd && run->chars[k] != 0xFFFF && !attachment_at(run->attrs,run->chars[k]) && !(run->positioned && run->chars[k] == ' ')) continue;
             if (k > piece) {
                 NSString *text = [NSString stringWithCharacters:run->chars + piece length:(NSUInteger)(k-piece)];
                 mw_draw_text_line(c, text, run->font, run->color, CGPointApplyAffineTransform(run->pos[piece], place));
@@ -560,6 +636,13 @@ double CTLineGetTrailingWhitespaceWidth(CTLineRef l) { return LINE(l)->trailing;
 static void add_run_ink(MWCTInkExtent *extent, _MWCTRun *run, CFIndex first, CFIndex last,
                         CGAffineTransform place, BOOL omitShift) {
     for (CFIndex k=first; k<last; k++) {
+        NSTextAttachment *a=attachment_at(run->attrs,run->chars[k]);
+        if(a){
+            NSRect b=attachment_rect(a,(NSUInteger)run->idx[k],run->pos[k].x);
+            b.origin.x+=run->pos[k].x;b.origin.y+=omitShift?0:run->pos[k].y;
+            b=CGRectApplyAffineTransform(b,place);
+            mw_ct_ink_add(extent,b.origin.x,b.origin.y,b.size.width,b.size.height);continue;
+        }
         if (!mw_ct_run_drawable_slot(run->chars[k], k ? run->chars[k-1] : 0, k>0)) continue;
         CGPoint p=run->pos[k];
         CGAffineTransform glyph=CGAffineTransformTranslate(place,p.x,omitShift?0:p.y);
@@ -922,6 +1005,34 @@ _MWTextLayout *mw_text_layout(NSAttributedString *s, CGFloat width) {
     free(o);
     return t;
 }
+/* Only complete lines are allocated in the existing rectangular,
+ * single-container LTR model. Unallocated glyphs remain in the storage. */
+_MWTextLayout *mw_text_layout_allocated(NSAttributedString *s,CGFloat width,CGFloat h,NSUInteger maximum){
+    _MWTextLayout *t=mw_text_layout(s,width);NSUInteger count=t->lines.count,k=0,end=0;
+    CGFloat bottom=0;
+    for(;k<count;k++){
+        _MWCTLine *l=LINE(t->lines[k]);CGFloat next=t->base[k]+l->descent+l->leading;
+        if(!mw_tk_allocate_line(k,maximum,next,h))break;
+        bottom=fmax(bottom,next);end=(NSUInteger)(l->range.location+l->range.length);
+    }
+    if(k<count){
+        NSArray *prefix=[[t->lines subarrayWithRange:NSMakeRange(0,k)] retain];[t->lines release];t->lines=prefix;
+        t->length=MIN(t->length,end);t->height=bottom;t->trailing_newline=NO;
+    }else if(t->trailing_newline && (!mw_tk_allocate_line(k,maximum,t->height,h))){
+        t->trailing_newline=NO;t->height=bottom;
+    }
+    return t;
+}
+NSRect mw_text_layout_used_rect(_MWTextLayout *t,CGFloat pad,CGFloat w,CGFloat h){
+    if(!t||!t->length||!t->lines.count)return NSZeroRect;
+    CGFloat right=0,bottom=0;
+    for(NSUInteger k=0;k<t->lines.count;k++){
+        _MWCTLine *l=LINE(t->lines[k]);
+        right=fmax(right,t->x[k]+fmax(0,l->width-l->trailing)+2*pad);
+        bottom=fmax(bottom,t->base[k]+l->descent+l->leading);
+    }
+    return NSMakeRect(0,0,w>0?fmin(w,right):right,h>0?fmin(h,bottom):bottom);
+}
 static void layout_draw(_MWTextLayout *t, CGContextRef c, NSPoint at, BOOL flipped, CGFloat clip_h) {
     for (NSUInteger k = 0; k < t->lines.count; k++) {
         _MWCTLine *l = t->lines[k];
@@ -993,39 +1104,60 @@ NSArray *mw_text_rects(_MWTextLayout *t, NSRange r) {
 /* TextKit uses the same UTF-16 glyph-slot model as CoreText above.
  * Return an enclosing rect limited to selected slots, not the whole text.
  * Include the actual bundled outline overhang and rendered decorations. */
-#include "textkit_model.h"
-NSRect mw_text_glyph_range_bounds(_MWTextLayout *t, NSRange r, CGFloat padding) {
+
+/* Compute the same bounds for direct range queries and inverse viewport
+ * queries, including attached images, bundled outline ink and decorations. */
+static MWTKBounds tk_run_bounds(_MWCTRun *run,CFIndex first,CFIndex end,CGFloat left,CGFloat base){
+    MWTKBounds b={0};
+    CGFloat x=run->pos[first].x,right=end<run->n?run->pos[end].x:run->x+run->width;
+    CGFloat w=mw_ct_run_slice_width(x,right);
+    mw_tk_include(&b,left+x,base-run->baseline-run->ascent,w,run->ascent+run->descent);
+    if(mw_bfont_enabled()){
+        MWCTInkExtent ink={0};
+        add_run_ink(&ink,run,first,end,CGAffineTransformMake(1,0,0,-1,left,base),NO);
+        if(ink.hasInk)mw_tk_include(&b,ink.minX,ink.minY,ink.maxX-ink.minX,ink.maxY-ink.minY);
+    }
+    int styles[]={[run->attrs[NSUnderlineStyleAttributeName] intValue],[run->attrs[kStrikeNS] intValue]};
+    for(int i=0;i<2;i++){
+        int s=styles[i]&0xff;if(!s)continue;
+        CGFloat th=s==kCTUnderlineStyleThick?2:1,y=i?run->ascent*0.3:-fmax(1,run->descent*0.4);
+        CGFloat top=base-run->baseline-y-th/2;
+        mw_tk_include(&b,left+x,top,w,th+(s==kCTUnderlineStyleDouble?2:0));
+    }
+    return b;
+}
+NSRect mw_text_glyph_range_bounds(_MWTextLayout *t,NSRange r,CGFloat padding){
     MWTKRange q=mw_tk_clip((MWTKRange){r.location,r.length},t->length);
     if(!q.length)return NSZeroRect;
     MWTKBounds b={0};
     for(NSUInteger k=0;k<t->lines.count;k++){
-        _MWCTLine *line=t->lines[k]; CGFloat left=padding+t->x[k],base=t->base[k];
+        _MWCTLine *line=t->lines[k];CGFloat left=padding+t->x[k],base=t->base[k];
         for(_MWCTRun *run in line->runs){
             CFIndex first=(CFIndex)MAX(q.location,(NSUInteger)run->range.location)-run->range.location;
             CFIndex end=(CFIndex)MIN(q.location+q.length,(NSUInteger)(run->range.location+run->n))-run->range.location;
             if(first>=end||first>=run->n||end<=0)continue;
             if(run_pair_continuation(run,first))first--;
-            if(end<run->n && run_pair_continuation(run,end))end++;
-            CGFloat x=run->pos[first].x;
-            CGFloat right=end<run->n?run->pos[end].x:run->x+run->width;
-            CGFloat w=mw_ct_run_slice_width(x,right);
-            /* Enclose typographic span and background even for glyphs without ink. */
-            mw_tk_include(&b,left+x,base-run->baseline-run->ascent,w,run->ascent+run->descent);
-            if(mw_bfont_enabled()){
-                MWCTInkExtent ink={0};
-                add_run_ink(&ink,run,first,end,CGAffineTransformMake(1,0,0,-1,left,base),NO);
-                if(ink.hasInk)mw_tk_include(&b,ink.minX,ink.minY,ink.maxX-ink.minX,ink.maxY-ink.minY);
-            }
-            int styles[]={[run->attrs[NSUnderlineStyleAttributeName] intValue],[run->attrs[kStrikeNS] intValue]};
-            for(int i=0;i<2;i++){
-                int s=styles[i]&0xff;if(!s)continue;
-                CGFloat th=s==kCTUnderlineStyleThick?2:1,y=i?run->ascent*0.3:-fmax(1,run->descent*0.4);
-                CGFloat top=base-run->baseline-y-th/2;
-                mw_tk_include(&b,left+x,top,w,th+(s==kCTUnderlineStyleDouble?2:0));
-            }
+            if(end<run->n&&run_pair_continuation(run,end))end++;
+            MWTKBounds slice=tk_run_bounds(run,first,end,left,base);
+            if(slice.valid)mw_tk_include(&b,slice.minx,slice.miny,slice.maxx-slice.minx,slice.maxy-slice.miny);
         }
     }
     return b.valid?NSMakeRect(b.minx,b.miny,b.maxx-b.minx,b.maxy-b.miny):NSZeroRect;
+}
+NSRange mw_text_glyph_range_in_viewport(_MWTextLayout *t,NSRect viewport,CGFloat padding){
+    if(!t||!t->length||NSIsEmptyRect(viewport))return NSMakeRange(0,0);
+    MWTKRangeHull hull={0};
+    MWTKRect v={viewport.origin.x,viewport.origin.y,viewport.size.width,viewport.size.height};
+    for(NSUInteger k=0;k<t->lines.count;k++){
+        _MWCTLine *line=t->lines[k];CGFloat left=padding+t->x[k],base=t->base[k];
+        for(_MWCTRun *run in line->runs)for(CFIndex i=0;i<run->n;){
+            CFIndex end=i+1;if(end<run->n&&run_pair_continuation(run,end))end++;
+            MWTKRange q=mw_tk_clip((MWTKRange){(NSUInteger)(run->range.location+i),(NSUInteger)(end-i)},t->length);
+            if(q.length)mw_tk_viewport_add(&hull,tk_run_bounds(run,i,end,left,base),v,q);
+            i=end;
+        }
+    }
+    return hull.valid?NSMakeRange(hull.lo,hull.hi-hull.lo):NSMakeRange(0,0);
 }
 /* Read-only inverse geometry, not event handling. Use the same positioned
  * line/run glyph advances as the renderer; return a fractional advance
@@ -1091,6 +1223,105 @@ void mw_text_layout_draw_range(_MWTextLayout *t,NSRange r,NSPoint at,BOOL backgr
             if(end<run->n&&run_pair_continuation(run,end))end++;
             draw_run_slice(c,run,place,first,end,run==[l->runs lastObject]?l->trailing:0,background?1:2);
         }
+    }
+    CGContextRestoreGState(c);
+}
+/* Ordinary NSStringDrawingOptions share this layout for measurements
+ * and rendering. Without line-fragment origin, render first line only
+ * from its baseline; with it, use top-left and bounded line widths.
+ * Nonzero height constrains only multiline rendering, not size reporting. */
+static CGFloat drawing_extra_leading(_MWCTLine *l,BOOL include){
+    CGFloat leading=0;for(_MWCTRun *r in l->runs)leading=fmax(leading,CTFontGetLeading((CTFontRef)r->font));
+    return mw_tk_include_line_leading(leading,l->leading,include);
+}
+static NSUInteger drawing_visible_count(_MWTextLayout *t,CGFloat height,BOOL leading){
+    if(height<=0)return t->lines.count;
+    CGFloat extra=0;NSUInteger visible=0;
+    for(NSUInteger k=0;k<t->lines.count;k++){
+        _MWCTLine *l=LINE(t->lines[k]);CGFloat add=drawing_extra_leading(l,leading);
+        if(!mw_tk_line_fits(t->base[k]+l->descent+l->leading+extra+add,height))break;
+        visible++;extra+=add;
+    }
+    /* A clipped first line is possible in a tiny positive-height rect. */
+    return visible?visible:MIN((NSUInteger)1,t->lines.count);
+}
+static BOOL drawing_truncates(NSAttributedString *text,_MWTextLayout *t,NSSize size,NSStringDrawingOptions opts,BOOL leading,NSUInteger *limit){
+    *limit=t->lines.count;
+    if(!mw_tk_truncate_enabled((opts&NSStringDrawingUsesLineFragmentOrigin)!=0,
+        (opts&NSStringDrawingTruncatesLastVisibleLine)!=0,YES,size.width,size.height))return NO;
+    NSUInteger visible=drawing_visible_count(t,size.height,leading);
+    if(!visible||visible>=t->lines.count)return NO;
+    _MWCTLine *last=LINE(t->lines[visible-1]);NSParagraphStyle *p=para_at(text,(NSUInteger)last->range.location);
+    if(p.lineBreakMode!=NSLineBreakByWordWrapping&&p.lineBreakMode!=NSLineBreakByCharWrapping)return NO;
+    *limit=visible;return YES;
+}
+static _MWCTLine *drawing_ellipsis(NSAttributedString *text,_MWCTLine *line,CGFloat fullWidth,CGFloat *x){
+    NSUInteger start=(NSUInteger)line->range.location,n=(NSUInteger)line->range.length;
+    n=MIN(n,text.length-start);NSString *str=text.string;
+    while(n){unichar c=[str characterAtIndex:start+n-1];if(!is_newline(c)&&c!=' '&&c!='	')break;n--;}
+    NSParagraphStyle *p=para_at(text,start);BOOL first=start==0||is_newline([str characterAtIndex:start-1]);
+    CGFloat indent=first?p.firstLineHeadIndent:p.headIndent,right=p.tailIndent>0?p.tailIndent:fullWidth+p.tailIndent;
+    CGFloat available=fmax(0,right-indent);
+    if(available<=0)return nil;
+    NSMutableDictionary *attrs=[[[text attributesAtIndex:MIN(text.length-1,start+(n?n-1:0)) effectiveRange:NULL] mutableCopy] autorelease];
+    [attrs removeObjectForKey:NSAttachmentAttributeName];
+    NSAttributedString *token=[[[NSAttributedString alloc]initWithString:@"…" attributes:attrs] autorelease];
+    NSMutableAttributedString *candidate=[[[NSMutableAttributedString alloc]initWithAttributedString:[text attributedSubstringFromRange:NSMakeRange(start,n)]] autorelease];
+    [candidate appendAttributedString:token];
+    _MWCTLine *l=make_line(candidate,NSMakeRange(0,candidate.length));
+    if(l->width-l->trailing>available){
+        _MWCTLine *tok=make_line(token,NSMakeRange(0,token.length));
+        l=truncated_line(l,available,kCTLineTruncationEnd,tok,candidate);
+    }
+    if(l)*x=indent+flush_offset(l,flush_factor(p.alignment),available);
+    return l;
+}
+NSRect mw_text_drawing_bounds(NSAttributedString *text,NSSize size,NSStringDrawingOptions options){
+    if(!text.length)return NSZeroRect;
+    BOOL multi=(options&NSStringDrawingUsesLineFragmentOrigin)!=0,leading=(options&NSStringDrawingUsesFontLeading)!=0;
+    _MWTextLayout *t=mw_text_layout(text,multi?size.width:0);
+    if(!t->lines.count)return NSZeroRect;
+    if(!multi){
+        _MWCTLine *l=LINE(t->lines[0]);
+        MWTKDrawing b=mw_tk_drawing_single(l->width,l->ascent,l->descent,drawing_extra_leading(l,leading),size.width,leading);
+        return NSMakeRect(0,b.y,b.width,b.height);
+    }
+    CGFloat w=0,h=0,extra=0;NSUInteger limit=0;
+    BOOL truncate=drawing_truncates(text,t,size,options,leading,&limit);
+    for(NSUInteger k=0;k<limit;k++){
+        _MWCTLine *l=LINE(t->lines[k]);CGFloat x=t->x[k],base=t->base[k];
+        if(truncate&&k+1==limit)l=drawing_ellipsis(text,l,size.width,&x);
+        if(!l)continue;
+        extra+=drawing_extra_leading(l,leading);
+        w=fmax(w,x+l->width-l->trailing);h=fmax(h,base+l->descent+l->leading+extra);
+    }
+    return NSMakeRect(0,0,w,h);
+}
+void mw_text_drawing_render(NSAttributedString *text,NSRect rect,NSStringDrawingOptions options){
+    CGContextRef c=mw_cg();if(!c||!text.length)return;
+    BOOL multi=(options&NSStringDrawingUsesLineFragmentOrigin)!=0,leading=(options&NSStringDrawingUsesFontLeading)!=0;
+    BOOL flipped=[[NSGraphicsContext currentContext] isFlipped];
+    _MWTextLayout *t=mw_text_layout(text,multi?rect.size.width:0);
+    CGContextSaveGState(c);
+    /* Positive width/height constrain the advertised rendering rectangle.
+     * For baseline drawing the height is intentionally ignored. */
+    if(rect.size.width>0||(multi&&rect.size.height>0)){
+        CGRect clip=CGContextGetClipBoundingBox(c);
+        if(rect.size.width>0){clip.origin.x=rect.origin.x;clip.size.width=rect.size.width;}
+        if(multi&&rect.size.height>0){clip.origin.y=flipped?rect.origin.y:rect.origin.y-rect.size.height;clip.size.height=rect.size.height;}
+        CGContextClipToRect(c,clip);
+    }
+    CGFloat extra=0;NSUInteger limit=0;
+    BOOL truncate=drawing_truncates(text,t,rect.size,options,leading,&limit);
+    for(NSUInteger k=0;k<limit;k++){
+        _MWCTLine *l=LINE(t->lines[k]);if(!multi&&k)break;
+        CGFloat down=multi?t->base[k]+extra:0,lineX=multi?t->x[k]:0;
+        if(multi&&rect.size.height>0&&down-l->ascent>=rect.size.height)break;
+        if(truncate&&k+1==limit)l=drawing_ellipsis(text,l,rect.size.width,&lineX);
+        if(!l)continue;
+        CGFloat x=rect.origin.x+lineX,y=rect.origin.y+(flipped?down:-down);
+        draw_line_runs(c,l,flipped?CGAffineTransformMake(1,0,0,-1,x,y):CGAffineTransformMake(1,0,0,1,x,y),CFRangeMake(0,0));
+        extra+=drawing_extra_leading(l,leading);
     }
     CGContextRestoreGState(c);
 }

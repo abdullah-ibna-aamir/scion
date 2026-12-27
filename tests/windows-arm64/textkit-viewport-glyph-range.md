@@ -1,0 +1,2 @@
+# TextKit viewport glyph range
+Ordinary single-container glyphRangeForBoundingRect queries return the enclosing allocated UTF-16 glyph span for intersecting positioned advances, bundled outline overhangs, and decorations; surrogate pairs stay together, finite line limits apply. No lazy layout/cache contract, no bidirectional shaping or multiple-container flow. Apple public contract: https://developer.apple.com/documentation/appkit/nslayoutmanager/glyphrange(forboundingrect:in:).

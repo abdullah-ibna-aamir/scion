@@ -232,11 +232,17 @@ NSString *const NSValueTransformerBindingOption = @"NSValueTransformer", *const 
 void NSShowAnimationEffect(NSUInteger effect, NSPoint center, NSSize size, id delegate, SEL didEnd, void *context) {
     if (delegate && didEnd) ((void (*)(id, SEL, void *))objc_msgSend)(delegate, didEnd, context);
 }
-void NSFrameRectWithWidthUsingOperation(NSRect r, CGFloat w, NSCompositingOperation op) { NSFrameRectWithWidth(r, w); }
-void NSRectFillListWithColors(const NSRect *r, NSColor *const *c, NSInteger n) { for (NSInteger i = 0; i < n; i++) { [c[i] set]; NSRectFill(r[i]); } }
-void NSRectFillListWithColorsUsingOperation(const NSRect *r, NSColor *const *c, NSInteger n, NSCompositingOperation op) { NSRectFillListWithColors(r, c, n); }
-void NSRectFillListWithGrays(const NSRect *r, const CGFloat *g, NSInteger n) { for (NSInteger i = 0; i < n; i++) { [[NSColor colorWithWhite:g[i] alpha:1] set]; NSRectFill(r[i]); } }
-void NSRectFillListUsingOperation(const NSRect *r, NSInteger n, NSCompositingOperation op) { NSRectFillList(r, n); }
+void NSRectFillListWithColorsUsingOperation(const NSRect *r,NSColor *const *c,NSInteger n,NSCompositingOperation op) {
+    if(!r||!c||n<=0)return;
+    for(NSInteger i=0;i<n;i++)if(c[i]){[c[i] setFill];NSRectFillUsingOperation(r[i],op);}
+}
+void NSRectFillListWithColors(const NSRect *r,NSColor *const *c,NSInteger n) {
+    NSRectFillListWithColorsUsingOperation(r,c,n,NSCompositingOperationCopy);
+}
+void NSRectFillListWithGrays(const NSRect *r,const CGFloat *g,NSInteger n) {
+    if(!r||!g||n<=0)return;
+    for(NSInteger i=0;i<n;i++){[[NSColor colorWithWhite:g[i] alpha:1] setFill];NSRectFill(r[i]);}
+}
 void NSSetFocusRingStyle(NSFocusRingPlacement p) { }
 
 /* ======================================================================= gesture recognizers (state only: views get the mouse events) */
@@ -445,6 +451,24 @@ static NSColorPanel *color_panel;
 - (void)setPanelFont:(NSFont *)f isMultiple:(BOOL)m {}
 - (NSFont *)panelConvertFont:(NSFont *)f { return f; }
 @end
+#include "font_manager_model.h"
+static NSFontTraitMask mw_font_traits(NSFont *f){
+    if(!f)return 0;
+    CTFontSymbolicTraits t=CTFontGetSymbolicTraits((CTFontRef)f);NSFontTraitMask out=0;
+    if(t&kCTFontTraitBold)out|=NSBoldFontMask;if(t&kCTFontTraitItalic)out|=NSItalicFontMask;
+    if(t&kCTFontTraitMonoSpace)out|=NSFixedPitchFontMask;
+    if(t&kCTFontTraitCondensed)out|=NSCondensedFontMask;if(t&kCTFontTraitExpanded)out|=NSExpandedFontMask;
+    return out;
+}
+static CTFontSymbolicTraits mw_font_ct_mask(NSFontTraitMask mask){
+    CTFontSymbolicTraits t=0;
+    if(mask&(NSBoldFontMask|NSUnboldFontMask))t|=kCTFontTraitBold;
+    if(mask&(NSItalicFontMask|NSUnitalicFontMask))t|=kCTFontTraitItalic;
+    if(mask&NSFixedPitchFontMask)t|=kCTFontTraitMonoSpace;
+    if(mask&NSCondensedFontMask)t|=kCTFontTraitCondensed;
+    if(mask&NSExpandedFontMask)t|=kCTFontTraitExpanded;
+    return t;
+}
 @implementation NSFontManager { NSFont *_selected; }
 + (NSFontManager *)sharedFontManager { static NSFontManager *m; if (!m) m = [[self alloc] init]; return m; }
 + (void)setFontManagerFactory:(Class)c {} + (void)setFontPanelFactory:(Class)c {}
@@ -501,15 +525,52 @@ static NSColorPanel *color_panel;
     CFRelease(matches);
     return [NSArray arrayWithArray:members];
 }
-- (NSArray *)availableFontNamesWithTraits:(NSFontTraitMask)t { return (t & NSFixedPitchFontMask) ? @[@"Menlo-Regular", @"Courier", @"Monaco"] : [self availableFonts]; }
+- (NSArray *)availableFontNamesWithTraits:(NSFontTraitMask)t {
+    NSArray *names=(NSArray *)CTFontManagerCopyAvailablePostScriptNames();
+    NSMutableArray *out=[NSMutableArray array];
+    for(NSString *name in names){
+        NSFont *f=[NSFont fontWithName:name size:12];
+        if(f&&[f.fontName isEqual:name]&&mw_font_manager_match((uint32_t)mw_font_traits(f),(uint32_t)t))[out addObject:name];
+    }
+    [names release];return [[out copy] autorelease];
+}
 - (NSFont *)convertFont:(NSFont *)f { return f; }
-- (NSFont *)convertFont:(NSFont *)f toSize:(CGFloat)s { return [NSFont fontWithName:f.fontName size:s] ?: f; }
-- (NSFont *)convertFont:(NSFont *)f toHaveTrait:(NSFontTraitMask)t { return (t & NSBoldFontMask) ? ([NSFont fontWithName:[f.familyName stringByAppendingString:@"-Bold"] size:f.pointSize] ?: [NSFont boldSystemFontOfSize:f.pointSize]) : f; }
-- (NSFont *)convertFont:(NSFont *)f toNotHaveTrait:(NSFontTraitMask)t { return f; }
-- (NSFont *)convertFont:(NSFont *)f toFamily:(NSString *)fam { return [NSFont fontWithName:fam size:f.pointSize] ?: f; }
-- (NSFontTraitMask)traitsOfFont:(NSFont *)f { return (f.isFixedPitch ? NSFixedPitchFontMask : 0) | ([f.fontName rangeOfString:@"Bold"].location != NSNotFound ? NSBoldFontMask : 0); }
-- (NSInteger)weightOfFont:(NSFont *)f { return [f.fontName rangeOfString:@"Bold"].location != NSNotFound ? 9 : 5; }
-- (NSFont *)fontWithFamily:(NSString *)fam traits:(NSFontTraitMask)t weight:(NSInteger)w size:(CGFloat)s { return [NSFont fontWithName:fam size:s]; }
+- (NSFont *)convertFont:(NSFont *)f toSize:(CGFloat)s {
+    if(!f||!isfinite(s)||s<=0)return f;
+    return [(NSFont *)CTFontCreateCopyWithAttributes((CTFontRef)f,s,NULL,NULL) autorelease]?:f;
+}
+- (NSFont *)convertFont:(NSFont *)f toHaveTrait:(NSFontTraitMask)t {
+    if(!f||!t||mw_font_manager_match((uint32_t)mw_font_traits(f),(uint32_t)t))return f;
+    NSFontTraitMask supported=NSBoldFontMask|NSItalicFontMask|NSUnboldFontMask|NSUnitalicFontMask|NSFixedPitchFontMask|NSCondensedFontMask|NSExpandedFontMask;
+    if((t&~supported)||((t&NSBoldFontMask)&&(t&NSUnboldFontMask))||((t&NSItalicFontMask)&&(t&NSUnitalicFontMask)))return f;
+    CTFontSymbolicTraits mask=mw_font_ct_mask(t),value=mw_font_ct_mask(t&~(NSUnboldFontMask|NSUnitalicFontMask));
+    return [(NSFont *)CTFontCreateCopyWithSymbolicTraits((CTFontRef)f,0,NULL,value,mask) autorelease]?:f;
+}
+- (NSFont *)convertFont:(NSFont *)f toNotHaveTrait:(NSFontTraitMask)t {
+    if(!f||!t||!(mw_font_traits(f)&t))return f;
+    CTFontSymbolicTraits mask=mw_font_ct_mask(t);
+    return [(NSFont *)CTFontCreateCopyWithSymbolicTraits((CTFontRef)f,0,NULL,0,mask) autorelease]?:f;
+}
+- (NSFont *)convertFont:(NSFont *)f toFamily:(NSString *)fam {
+    if(!f||!fam.length)return f;
+    NSFont *matched=[(NSFont *)CTFontCreateCopyWithFamily((CTFontRef)f,0,NULL,(CFStringRef)fam) autorelease];
+    if(matched)return matched;
+    NSFontTraitMask traits=mw_font_traits(f);
+    NSFontTraitMask style=(traits&NSBoldFontMask?NSBoldFontMask:NSUnboldFontMask)|(traits&NSItalicFontMask?NSItalicFontMask:NSUnitalicFontMask);
+    return [self fontWithFamily:fam traits:style weight:[self weightOfFont:f] size:f.pointSize]?:f;
+}
+- (NSFontTraitMask)traitsOfFont:(NSFont *)f { return mw_font_traits(f); }
+- (NSInteger)weightOfFont:(NSFont *)f { return mw_font_manager_weight(f.weight,(mw_font_traits(f)&NSBoldFontMask)!=0); }
+- (NSFont *)fontWithFamily:(NSString *)fam traits:(NSFontTraitMask)t weight:(NSInteger)w size:(CGFloat)s {
+    if(!fam.length||!isfinite(s)||s<=0)return nil;
+    NSArray *members=[self availableMembersOfFontFamily:fam];NSString *name=nil;int best=100;
+    for(NSArray *face in members){
+        if(!mw_font_manager_match([face[3] unsignedIntValue],(uint32_t)t))continue;
+        int distance=mw_font_manager_weight_distance([face[2] intValue],(int)(w<0?0:w>15?15:w));
+        if(distance<best){best=distance;name=face[0];}
+    }
+    return name?[NSFont fontWithName:name size:s]:nil;
+}
 - (NSFont *)selectedFont { return _selected; }
 - (void)setSelectedFont:(NSFont *)f isMultiple:(BOOL)m { [f retain]; [_selected release]; _selected = f; }
 - (void)orderFrontFontPanel:(id)s { [[NSFontPanel sharedFontPanel] makeKeyAndOrderFront:s]; }
@@ -536,7 +597,11 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
     @try {
         [[NSNotificationCenter defaultCenter] postNotificationName:NSTextStorageWillProcessEditingNotification object:self];
         [[NSNotificationCenter defaultCenter] postNotificationName:NSTextStorageDidProcessEditingNotification object:self];
-        for (NSLayoutManager *m in _layoutManagers) for (NSTextContainer *c in m.textContainers) [c.textView _mwLayout];
+        for (NSLayoutManager *m in _layoutManagers) {
+            if(_editState.mask&NSTextStorageEditedCharacters)
+                [m _mwTemporaryStorageEdited:self.editedRange change:self.changeInLength];
+            for (NSTextContainer *c in m.textContainers) [c.textView _mwLayout];
+        }
     } @finally { _editState=(MWTKEdit){0}; }
 }
 - (void)edited:(NSTextStorageEditActions)mask range:(NSRange)r changeInLength:(NSInteger)delta {
@@ -591,16 +656,79 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
 }
 @end
 @implementation NSTextContainer
+@synthesize widthTracksTextView=_widthTracksTextView,heightTracksTextView=_heightTracksTextView,size=_size,maximumNumberOfLines=_maximumNumberOfLines,lineFragmentPadding=_lineFragmentPadding,textView=_textView;
 - (instancetype)initWithSize:(NSSize)s { if ((self = [super init])) { _size = s; _lineFragmentPadding = 5; } return self; }
 - (instancetype)initWithContainerSize:(NSSize)s { return [self initWithSize:s]; }
 - (instancetype)init { return [self initWithSize:NSMakeSize(1e7, 1e7)]; }
-- (NSSize)containerSize { return _size; } - (void)setContainerSize:(NSSize)s { _size = s; }
+- (NSSize)containerSize { return _size; } - (void)setContainerSize:(NSSize)s { self.size=s; }
+- (void)setSize:(NSSize)s { if(!NSEqualSizes(_size,s)){_size=s;_textView.needsDisplay=YES;} }
+- (void)setTextView:(NSTextView *)v {_textView=v;[v _mwUpdateContainerTracking];}
+- (void)setWidthTracksTextView:(BOOL)v {_widthTracksTextView=v;[_textView _mwUpdateContainerTracking];}
+- (void)setHeightTracksTextView:(BOOL)v {_heightTracksTextView=v;[_textView _mwUpdateContainerTracking];}
+- (void)setMaximumNumberOfLines:(NSUInteger)v {_maximumNumberOfLines=v;_textView.needsDisplay=YES;}
+- (void)setLineFragmentPadding:(CGFloat)v {_lineFragmentPadding=v;_textView.needsDisplay=YES;}
 @end
-@implementation NSLayoutManager { NSMutableArray *_containers; }
+@implementation NSLayoutManager { NSMutableArray *_containers; NSMutableAttributedString *_mwTemporary; }
+- (void)setTextStorage:(NSTextStorage *)s {
+    if(_textStorage==s)return;
+    _textStorage=s;[_mwTemporary release];_mwTemporary=nil;
+}
+- (NSMutableAttributedString *)_mwTemporaryAttributesModel {
+    if(!_mwTemporary||_mwTemporary.length!=_textStorage.length){
+        [_mwTemporary release];_mwTemporary=[[NSMutableAttributedString alloc]initWithString:_textStorage.string?:@""];
+    }
+    return _mwTemporary;
+}
+- (void)_mwTemporaryDirty {
+    for(NSTextContainer *c in _containers)c.textView.needsDisplay=YES;
+}
+- (NSDictionary *)temporaryAttributesAtCharacterIndex:(NSUInteger)i effectiveRange:(NSRange *)range {
+    return [[self _mwTemporaryAttributesModel] attributesAtIndex:i effectiveRange:range];
+}
+- (id)temporaryAttribute:(NSString *)name atCharacterIndex:(NSUInteger)i effectiveRange:(NSRange *)range {
+    return [[self _mwTemporaryAttributesModel] attribute:name atIndex:i effectiveRange:range];
+}
+- (void)setTemporaryAttributes:(NSDictionary *)a forCharacterRange:(NSRange)r {
+    [[self _mwTemporaryAttributesModel] setAttributes:a?:@{} range:r];[self _mwTemporaryDirty];
+}
+- (void)addTemporaryAttributes:(NSDictionary *)a forCharacterRange:(NSRange)r {
+    [[self _mwTemporaryAttributesModel] addAttributes:a range:r];[self _mwTemporaryDirty];
+}
+- (void)addTemporaryAttribute:(NSString *)n value:(id)v forCharacterRange:(NSRange)r {
+    [[self _mwTemporaryAttributesModel] addAttribute:n value:v range:r];[self _mwTemporaryDirty];
+}
+- (void)removeTemporaryAttribute:(NSString *)n forCharacterRange:(NSRange)r {
+    [[self _mwTemporaryAttributesModel] removeAttribute:n range:r];[self _mwTemporaryDirty];
+}
+- (void)_mwTemporaryStorageEdited:(NSRange)r change:(NSInteger)delta {
+    if(!_mwTemporary)return;
+    MWTKRange old;
+    if(mw_tk_temp_splice((MWTKRange){r.location,r.length},delta,_mwTemporary.length,_textStorage.length,&old)){
+        NSAttributedString *blank=[[[NSAttributedString alloc]initWithString:[_textStorage.string substringWithRange:r]] autorelease];
+        [_mwTemporary replaceCharactersInRange:NSMakeRange(old.location,old.length) withAttributedString:blank];
+    } else {[_mwTemporary release];_mwTemporary=nil;}
+}
+- (NSAttributedString *)_mwTemporaryDrawingText {
+    if(!_mwTemporary||!_textStorage.length)return _textStorage;
+    NSMutableAttributedString *overlay=nil;
+    NSArray *keys=@[NSForegroundColorAttributeName,NSBackgroundColorAttributeName,NSUnderlineStyleAttributeName,NSUnderlineColorAttributeName,NSStrikethroughStyleAttributeName];
+    NSMutableAttributedString *temp=[self _mwTemporaryAttributesModel];
+    /* Color/decoration attributes only: never vary glyph layout or write
+     * temporary attributes back into the underlying document. */
+    for(NSUInteger i=0;i<temp.length;){
+        NSRange r;NSDictionary *attrs=[temp attributesAtIndex:i effectiveRange:&r];
+        for(NSString *key in keys)if(attrs[key]){
+            if(!overlay)overlay=[[_textStorage mutableCopy] autorelease];
+            [overlay addAttribute:key value:attrs[key] range:r];
+        }
+        if(NSMaxRange(r)<=i)break;i=NSMaxRange(r);
+    }
+    return overlay?:_textStorage;
+}
 - (instancetype)init { if ((self = [super init])) _containers = [[NSMutableArray alloc] init]; return self; }
 - (void)dealloc {
     for(NSTextContainer *c in _containers)if(c.layoutManager==self)c.layoutManager=nil;
-    [_containers release];[super dealloc];
+    [_mwTemporary release];[_containers release];[super dealloc];
 }
 - (NSArray *)textContainers { return [[_containers copy] autorelease]; }
 - (void)addTextContainer:(NSTextContainer *)c { [self insertTextContainer:c atIndex:_containers.count]; }
@@ -618,10 +746,12 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
 }
 - (CGFloat)defaultLineHeightForFont:(NSFont *)f { CGFloat a, d; mw_font_metrics(f, &a, &d); return ceil(a + d); }
 - (CGFloat)defaultBaselineOffsetForFont:(NSFont *)f { CGFloat a, d; mw_font_metrics(f, &a, &d); return ceil(a); }
-- (NSRange)glyphRangeForTextContainer:(NSTextContainer *)c { return NSMakeRange(0, [_textStorage length]); }
+- (NSRange)glyphRangeForTextContainer:(NSTextContainer *)c {
+    _MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:NULL];return NSMakeRange(0,t?t->length:0);
+}
 - (NSRect)usedRectForTextContainer:(NSTextContainer *)c {
-    NSSize s = mw_attr_size(_textStorage, c.size.width < 1e6 ? c.size.width - 2 * c.lineFragmentPadding : 0);
-    return NSMakeRect(0, 0, s.width + 2 * c.lineFragmentPadding, s.height);
+    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:&pad];
+    return mw_text_layout_used_rect(t,pad,c.size.width,c.size.height);
 }
 - (void)ensureLayoutForTextContainer:(NSTextContainer *)c {}
 - (NSUInteger)numberOfGlyphs { return [_textStorage length]; }
@@ -629,10 +759,12 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
     /* Detached single-container TextKit, like our existing layout manager.
      * Compute current layout on demand; no new input or notification hooks. */
     if(!c || ![_containers containsObject:c] || ![_textStorage length] || !r.length)return NSZeroRect;
-    CGFloat pad=fmax(0,c.lineFragmentPadding);
-    CGFloat w=c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
-    _MWTextLayout *t=mw_text_layout(_textStorage,w);
-    return mw_text_glyph_range_bounds(t,r,pad);
+    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:&pad];
+    return t?mw_text_glyph_range_bounds(t,r,pad):NSZeroRect;
+}
+- (NSRange)glyphRangeForBoundingRect:(NSRect)r inTextContainer:(NSTextContainer *)c {
+    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:&pad];
+    return mw_text_glyph_range_in_viewport(t,r,pad);
 }
 - (NSUInteger)glyphIndexForPoint:(NSPoint)p inTextContainer:(NSTextContainer *)c {
     return [self glyphIndexForPoint:p inTextContainer:c fractionOfDistanceThroughGlyph:NULL];
@@ -640,9 +772,8 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
 - (NSUInteger)glyphIndexForPoint:(NSPoint)p inTextContainer:(NSTextContainer *)c fractionOfDistanceThroughGlyph:(CGFloat *)fraction {
     if(fraction)*fraction=0;
     if(!c||![_containers containsObject:c]||![_textStorage length])return 0;
-    CGFloat pad=fmax(0,c.lineFragmentPadding);
-    CGFloat w=c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
-    return mw_text_glyph_at(mw_text_layout(_textStorage,w),NSMakePoint(p.x-pad,p.y),fraction);
+    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:c padding:&pad];
+    return t?mw_text_glyph_at(t,NSMakePoint(p.x-pad,p.y),fraction):0;
 }
 static BOOL mw_tk_pair_inside(NSString *s,NSUInteger p) {
     if(!p||p>=s.length)return NO;
@@ -661,10 +792,10 @@ static NSRange mw_tk_slot_range(NSTextStorage *storage,NSRange r,NSRange *actual
     return mw_tk_slot_range(_textStorage,r,actual);
 }
 - (_MWTextLayout *)_mwTextLayoutForContainer:(NSTextContainer *)c padding:(CGFloat *)padOut {
-    if(!c||![_textStorage length])return nil;
-    CGFloat pad=fmax(0,c.lineFragmentPadding),w=c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
+    if(!c||![_containers containsObject:c]||![_textStorage length])return nil;
+    CGFloat pad=fmax(0,c.lineFragmentPadding),w=c.size.width>0&&c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
     if(padOut)*padOut=pad;
-    return mw_text_layout(_textStorage,w);
+    return mw_text_layout_allocated(_textStorage,w,c.size.height,c.maximumNumberOfLines);
 }
 - (NSRect)lineFragmentRectForGlyphAtIndex:(NSUInteger)i effectiveRange:(NSRange *)range {
     NSTextContainer *c=_containers.firstObject;CGFloat pad=0;
@@ -703,14 +834,14 @@ static NSRange mw_tk_slot_range(NSTextStorage *storage,NSRange r,NSRange *actual
         }
     } @finally {[t release];[c release];[self release];}
 }
-- (void)drawGlyphsForGlyphRange:(NSRange)r atPoint:(NSPoint)p {
-    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:_containers.firstObject padding:&pad];
-    if(t)mw_text_layout_draw_range(t,r,NSMakePoint(p.x+pad,p.y),NO);
+- (void)_mwDrawTemporaryRange:(NSRange)r atPoint:(NSPoint)p background:(BOOL)background {
+    NSTextContainer *c=_containers.firstObject;if(!c||!_textStorage.length)return;
+    CGFloat pad=fmax(0,c.lineFragmentPadding),w=c.size.width>0&&c.size.width<1e6?fmax(0.001,c.size.width-2*pad):0;
+    _MWTextLayout *t=mw_text_layout_allocated([self _mwTemporaryDrawingText],w,c.size.height,c.maximumNumberOfLines);
+    if(t)mw_text_layout_draw_range(t,r,NSMakePoint(p.x+pad,p.y),background);
 }
-- (void)drawBackgroundForGlyphRange:(NSRange)r atPoint:(NSPoint)p {
-    CGFloat pad=0;_MWTextLayout *t=[self _mwTextLayoutForContainer:_containers.firstObject padding:&pad];
-    if(t)mw_text_layout_draw_range(t,r,NSMakePoint(p.x+pad,p.y),YES);
-}
+- (void)drawGlyphsForGlyphRange:(NSRange)r atPoint:(NSPoint)p {[self _mwDrawTemporaryRange:r atPoint:p background:NO];}
+- (void)drawBackgroundForGlyphRange:(NSRange)r atPoint:(NSPoint)p {[self _mwDrawTemporaryRange:r atPoint:p background:YES];}
 @end
 
 /* ======================================================================= controllers for bindings */
@@ -1471,29 +1602,165 @@ static NSInteger mw_toolbar_group_remap(NSArray *old, NSArray *next, NSInteger i
 }
 @end
 
-/* NSDatePicker: shows the date as text (ponytail: no stepper or calendar to pick with) */
-@interface NSDatePicker : NSControl
-@property(copy) NSDate *dateValue, *minDate, *maxDate; @property NSTimeInterval timeInterval;
-@property NSInteger datePickerStyle, datePickerMode, datePickerElements;
-@property(copy) NSCalendar *calendar; @property(copy) NSLocale *locale; @property(copy) NSTimeZone *timeZone;
-@property(retain) NSColor *textColor, *backgroundColor; @property BOOL drawsBackground, bezeled, bordered, presentsCalendarOverlay;
-@property(assign) id delegate;
+/* NSDatePicker: detached date/range model and the existing text presentation.
+ * Graphical calendars, editing and overlays are not approximated here. */
+#include "date_picker_model.h"
+@implementation NSDatePickerCell {NSTimeInterval _mwExtent;}
+- (instancetype)init {
+    if((self=[super init])){
+        _datePickerStyle=NSTextFieldAndStepperDatePickerStyle;
+        _datePickerElements=NSYearMonthDayDatePickerElementFlag;
+        [super setObjectValue:[NSDate date]];
+    }
+    return self;
+}
+- (void)dealloc {
+    [_minDate release];[_maxDate release];[_calendar release];[_locale release];[_timeZone release];
+    [_textColor release];[_backgroundColor release];[super dealloc];
+}
+- (void)_mwDateChanged {[self.controlView invalidateIntrinsicContentSize];[self.controlView setNeedsDisplay:YES];}
+- (NSDate *)dateValue {return [super objectValue];}
+- (void)setDateValue:(NSDate *)d {
+    if(![d isKindOfClass:[NSDate class]]||!isfinite(d.timeIntervalSinceReferenceDate))return;
+    MWDatePickerRange r=mw_date_picker_bound(d.timeIntervalSinceReferenceDate,_mwExtent,_minDate!=nil,_minDate.timeIntervalSinceReferenceDate,
+                                              _maxDate!=nil,_maxDate.timeIntervalSinceReferenceDate);
+    NSDate *bounded=r.start==d.timeIntervalSinceReferenceDate?d:[NSDate dateWithTimeIntervalSinceReferenceDate:r.start];
+    _mwExtent=r.extent;[super setObjectValue:[[bounded copy]autorelease]];[self _mwDateChanged];
+}
+- (void)setObjectValue:(id)value {if([value isKindOfClass:[NSDate class]])self.dateValue=value;}
+- (void)setMinDate:(NSDate *)d {
+    if(d&&(![d isKindOfClass:[NSDate class]]||!isfinite(d.timeIntervalSinceReferenceDate)))return;
+    if(d&&_maxDate&&[d compare:_maxDate]==NSOrderedDescending) {
+        [NSException raise:NSInvalidArgumentException format:@"Date picker minimum exceeds maximum"];return;
+    }
+    NSDate *next=[d copy];[_minDate release];_minDate=next;self.dateValue=self.dateValue;
+}
+- (void)setMaxDate:(NSDate *)d {
+    if(d&&(![d isKindOfClass:[NSDate class]]||!isfinite(d.timeIntervalSinceReferenceDate)))return;
+    if(d&&_minDate&&[d compare:_minDate]==NSOrderedAscending) {
+        [NSException raise:NSInvalidArgumentException format:@"Date picker maximum precedes minimum"];return;
+    }
+    NSDate *next=[d copy];[_maxDate release];_maxDate=next;self.dateValue=self.dateValue;
+}
+- (NSTimeInterval)timeInterval {return _datePickerMode==NSRangeDateMode?_mwExtent:0;}
+- (void)setTimeInterval:(NSTimeInterval)v {
+    _mwExtent=isfinite(v)&&v>=0?v:0;self.dateValue=self.dateValue;
+}
+- (void)setDatePickerMode:(NSDatePickerMode)v {
+    if(v!=NSSingleDateMode&&v!=NSRangeDateMode)return;
+    _datePickerMode=v;self.dateValue=self.dateValue;
+}
+- (void)setDatePickerStyle:(NSDatePickerStyle)v {if(v<=NSTextFieldDatePickerStyle){_datePickerStyle=v;[self _mwDateChanged];}}
+- (void)setDatePickerElements:(NSDatePickerElementFlags)v {_datePickerElements=v;[self _mwDateChanged];}
+#define MW_DATE_COPY(Type,Name,Ivar) - (void)set##Name:(Type *)v {Type *next=[v copy];[Ivar release];Ivar=next;[self _mwDateChanged];}
+MW_DATE_COPY(NSCalendar,Calendar,_calendar)
+MW_DATE_COPY(NSLocale,Locale,_locale)
+MW_DATE_COPY(NSTimeZone,TimeZone,_timeZone)
+#undef MW_DATE_COPY
+#define MW_DATE_RETAIN(Type,Name,Ivar) - (void)set##Name:(Type *)v {[v retain];[Ivar release];Ivar=v;[self _mwDateChanged];}
+MW_DATE_RETAIN(NSColor,TextColor,_textColor)
+MW_DATE_RETAIN(NSColor,BackgroundColor,_backgroundColor)
+#undef MW_DATE_RETAIN
+- (void)setDrawsBackground:(BOOL)v {_drawsBackground=v;[self _mwDateChanged];}
+- (void)setBordered:(BOOL)v {[super setBordered:v];[self _mwDateChanged];}
+- (void)setBezeled:(BOOL)v {[super setBezeled:v];[self _mwDateChanged];}
+- (NSDateFormatter *)_mwDateDisplayFormatter {
+    NSDateFormatter *f=[[[NSDateFormatter alloc]init]autorelease];
+    if(_locale)f.locale=_locale;if(_calendar)f.calendar=_calendar;
+    if(_timeZone)f.timeZone=_timeZone;else if(_calendar.timeZone)f.timeZone=_calendar.timeZone;
+    MWDatePickerElements flags=mw_date_picker_elements(_datePickerElements);
+    NSString *date=flags.date==MWDateDay?@"yyyyMMdd":flags.date==MWDateMonth?@"yyyyMM":@"";
+    NSString *time=flags.time==MWTimeSecond?@"jjmmss":flags.time==MWTimeMinute?@"jjmm":@"";
+    NSString *skeleton=[date stringByAppendingString:time];
+    NSString *format=skeleton.length?[NSDateFormatter dateFormatFromTemplate:skeleton options:0 locale:f.locale]:@"";
+    if(flags.era)format=format.length?[format stringByAppendingString:@" G"]:@"G";
+    f.dateFormat=format?:@"";return f;
+}
+- (NSString *)stringValue {
+    NSDateFormatter *f=[self _mwDateDisplayFormatter];
+    NSString *start=[f stringFromDate:self.dateValue]?:@"";
+    if(_datePickerMode!=NSRangeDateMode||_mwExtent<=0||!start.length)return start;
+    NSString *end=[f stringFromDate:[self.dateValue dateByAddingTimeInterval:_mwExtent]];
+    return end?[NSString stringWithFormat:@"%@ – %@",start,end]:start;
+}
+- (void)setStringValue:(NSString *)v {
+    /* Accept a complete ordinary date string, not an interactive partial edit. */
+    MWDatePickerElements flags=mw_date_picker_elements(_datePickerElements);
+    if(_datePickerMode!=NSSingleDateMode||flags.date!=MWDateDay)return;
+    NSDate *d=[[self _mwDateDisplayFormatter]dateFromString:v];if(d)self.dateValue=d;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    NSDatePickerCell *c=[super copyWithZone:zone];c.controlView=nil;
+    c.minDate=_minDate;c.maxDate=_maxDate;c.dateValue=self.dateValue;
+    c.datePickerMode=_datePickerMode;c.timeInterval=_mwExtent;c.datePickerStyle=_datePickerStyle;
+    c.datePickerElements=_datePickerElements;c.calendar=_calendar;c.locale=_locale;c.timeZone=_timeZone;
+    c.textColor=_textColor;c.backgroundColor=_backgroundColor;c.drawsBackground=_drawsBackground;
+    c.bezeled=self.isBezeled;c.bordered=self.isBordered;c.presentsCalendarOverlay=_presentsCalendarOverlay;c.delegate=_delegate;
+    return c;
+}
+- (NSSize)cellSizeForBounds:(NSRect)r {
+    NSView *view=self.controlView;NSFont *font=[view isKindOfClass:[NSControl class]]?[(NSControl *)view font]:self.font;
+    NSSize text=mw_text_size(self.stringValue,font?:[NSFont systemFontOfSize:13]);
+    return NSMakeSize(fmin(fmax(120,ceil(text.width)+8),fmax(0,r.size.width)),fmin(22,fmax(0,r.size.height)));
+}
+- (void)drawWithFrame:(NSRect)r inView:(NSView *)view {
+    if(NSIsEmptyRect(r))return;
+    if(_drawsBackground){[(_backgroundColor?:[NSColor controlBackgroundColor]) setFill];NSRectFill(r);}
+    if(self.isBezeled||self.isBordered){[[NSColor separatorColor]setStroke];NSFrameRect(r);}
+    NSFont *font=[view isKindOfClass:[NSControl class]]?[(NSControl *)view font]:self.font;
+    NSRect text=NSInsetRect(r,4,2);if(NSIsEmptyRect(text))return;
+    mw_draw_text_in(self.stringValue,text,font?:[NSFont systemFontOfSize:13],
+                    self.isEnabled?(_textColor?:[NSColor controlTextColor]):[NSColor disabledControlTextColor],
+                    NSTextAlignmentLeft,NSLineBreakByTruncatingTail,NO,YES);
+}
+- (void)drawInteriorWithFrame:(NSRect)r inView:(NSView *)view {[self drawWithFrame:r inView:view];}
 @end
 @implementation NSDatePicker
-- (void)dealloc { [_dateValue release]; [_minDate release]; [_maxDate release]; [_calendar release]; [_locale release]; [_timeZone release]; [_textColor release]; [_backgroundColor release]; [super dealloc]; }
-- (id)objectValue { return _dateValue; }
-- (void)setObjectValue:(id)v { if ([v isKindOfClass:[NSDate class]]) self.dateValue = v; }
-- (void)setDateValue:(NSDate *)d { [_dateValue release]; _dateValue = [d copy]; self.needsDisplay = YES; }
-- (NSSize)intrinsicContentSize { return NSMakeSize(120, 22); }
-- (void)drawRect:(NSRect)r {
-    if (!_dateValue) return;
-    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
-    BOOL date = (_datePickerElements & 0xe0) != 0 || !_datePickerElements, time = (_datePickerElements & 0x0c) != 0;
-    f.dateStyle = date ? NSDateFormatterMediumStyle : NSDateFormatterNoStyle; f.timeStyle = time ? NSDateFormatterShortStyle : NSDateFormatterNoStyle;
-    if (_locale) f.locale = _locale;
-    if (_timeZone) f.timeZone = _timeZone;
-    mw_draw_text_in([f stringFromDate:_dateValue], NSInsetRect(self.bounds, 4, 2), self.font ?: [NSFont systemFontOfSize:13], _textColor ?: [NSColor controlTextColor], NSTextAlignmentLeft, NSLineBreakByTruncatingTail, NO, YES);
++ (Class)cellClass {return [NSDatePickerCell class];}
+- (instancetype)initWithFrame:(NSRect)r {
+    if((self=[super initWithFrame:r])){
+        NSDatePickerCell *c=[[[self class]cellClass]new];self.cell=c;[c release];
+    }
+    return self;
 }
+- (void)dealloc {if([super cell].controlView==self)[super cell].controlView=nil;[super dealloc];}
+- (void)setCell:(NSCell *)cell {
+    if(cell==[super cell])return;
+    if(cell&&(![cell isKindOfClass:[NSDatePickerCell class]]||(cell.controlView&&cell.controlView!=self))){
+        [NSException raise:NSInvalidArgumentException format:@"Date picker requires an unattached date picker cell"];return;
+    }
+    if([super cell].controlView==self)[super cell].controlView=nil;
+    [super setCell:cell];cell.controlView=self;[self invalidateIntrinsicContentSize];self.needsDisplay=YES;
+}
+- (NSDatePickerCell *)_mwDateCell {
+    if(![super cell]){NSDatePickerCell *c=[[[self class]cellClass]new];self.cell=c;[c release];}
+    return (NSDatePickerCell *)[super cell];
+}
+#define MW_DATE_FWD(Type,Name,Getter) - (Type)Getter {return [self _mwDateCell].Getter;} - (void)set##Name:(Type)v {[[self _mwDateCell]set##Name:v];}
+MW_DATE_FWD(NSDate *,DateValue,dateValue)
+MW_DATE_FWD(NSDate *,MinDate,minDate)
+MW_DATE_FWD(NSDate *,MaxDate,maxDate)
+MW_DATE_FWD(NSTimeInterval,TimeInterval,timeInterval)
+MW_DATE_FWD(NSDatePickerStyle,DatePickerStyle,datePickerStyle)
+MW_DATE_FWD(NSDatePickerMode,DatePickerMode,datePickerMode)
+MW_DATE_FWD(NSDatePickerElementFlags,DatePickerElements,datePickerElements)
+MW_DATE_FWD(NSCalendar *,Calendar,calendar)
+MW_DATE_FWD(NSLocale *,Locale,locale)
+MW_DATE_FWD(NSTimeZone *,TimeZone,timeZone)
+MW_DATE_FWD(NSColor *,TextColor,textColor)
+MW_DATE_FWD(NSColor *,BackgroundColor,backgroundColor)
+MW_DATE_FWD(BOOL,DrawsBackground,drawsBackground)
+MW_DATE_FWD(BOOL,PresentsCalendarOverlay,presentsCalendarOverlay)
+MW_DATE_FWD(BOOL,Bezeled,isBezeled)
+MW_DATE_FWD(BOOL,Bordered,isBordered)
+MW_DATE_FWD(id,Delegate,delegate)
+MW_DATE_FWD(id,ObjectValue,objectValue)
+MW_DATE_FWD(NSString *,StringValue,stringValue)
+#undef MW_DATE_FWD
+- (BOOL)isEnabled {return [self _mwDateCell].isEnabled;}
+- (void)setEnabled:(BOOL)v {[super setEnabled:v];[self _mwDateCell].enabled=v;}
+- (NSSize)intrinsicContentSize {return [[self _mwDateCell] cellSize];}
+- (void)drawRect:(NSRect)r {[[self _mwDateCell]drawWithFrame:self.bounds inView:self];}
 @end
 
 /* WebKit 2 (WKWebView): like WebView, an empty view */
@@ -1534,53 +1801,6 @@ static NSInteger mw_toolbar_group_remap(NSArray *old, NSArray *next, NSInteger i
 
 /* Child view controller hierarchy (AppKit container view controllers) */
 @implementation NSViewController (MWChildControllers)
-- (NSMutableArray *)_mwChildren:(BOOL)create {
-    NSMutableArray *a = objc_getAssociatedObject(self, "mw_children");
-    if (!a && create) {
-        a = [NSMutableArray array];
-        objc_setAssociatedObject(self, "mw_children", a, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    return a;
-}
-- (NSArray *)childViewControllers {
-    NSMutableArray *a = [self _mwChildren:NO];
-    return a ? [[a copy] autorelease] : @[];
-}
-- (void)setChildViewControllers:(NSArray *)children {
-    NSMutableArray *a = [self _mwChildren:NO];
-    while ([a count]) [self removeChildViewControllerAtIndex:(NSInteger)[a count] - 1];
-    for (NSViewController *c in children) [self addChildViewController:c];
-}
-- (NSViewController *)parentViewController {
-    return objc_getAssociatedObject(self, "mw_parent");
-}
-- (void)insertChildViewController:(NSViewController *)c atIndex:(NSInteger)i {
-    if (!c || c == self) return;
-    if ([c parentViewController]) [c removeFromParentViewController];
-    NSMutableArray *a = [self _mwChildren:YES];
-    NSUInteger idx = i < 0 ? 0 : (NSUInteger)i > [a count] ? [a count] : (NSUInteger)i;
-    [a insertObject:c atIndex:idx];
-    objc_setAssociatedObject(c, "mw_parent", self, OBJC_ASSOCIATION_ASSIGN);
-}
-- (void)addChildViewController:(NSViewController *)c {
-    NSMutableArray *a = [self _mwChildren:YES];
-    [self insertChildViewController:c atIndex:(NSInteger)[a count]];
-}
-- (void)removeChildViewControllerAtIndex:(NSInteger)i {
-    NSMutableArray *a = [self _mwChildren:NO];
-    if (!a || i < 0 || (NSUInteger)i >= [a count]) return;
-    NSViewController *c = [a objectAtIndex:(NSUInteger)i];
-    objc_setAssociatedObject(c, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
-    [a removeObjectAtIndex:(NSUInteger)i];
-}
-- (void)removeFromParentViewController {
-    NSViewController *p = [self parentViewController];
-    if (!p) return;
-    NSMutableArray *a = [p _mwChildren:NO];
-    NSUInteger idx = [a indexOfObjectIdenticalTo:self];
-    if (idx != NSNotFound) [p removeChildViewControllerAtIndex:(NSInteger)idx];
-    else objc_setAssociatedObject(self, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
-}
 - (void)transitionFromViewController:(NSViewController *)fromVC toViewController:(NSViewController *)toVC options:(NSUInteger)opts completionHandler:(void (^)(void))h {
     if (fromVC && toVC && fromVC != toVC) {
         NSView *container = fromVC.view.superview ?: self.view;

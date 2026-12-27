@@ -325,8 +325,20 @@ static NSAppearance *g_current;
 - (void)performAsCurrentDrawingAppearance:(void (^)(void))b { NSAppearance *was = [g_current retain]; [NSAppearance setCurrentAppearance:self]; b(); [NSAppearance setCurrentAppearance:was]; [was release]; }
 @end
 @implementation NSShadow
+- (instancetype)init {
+    if((self=[super init]))_shadowColor=[[NSColor colorWithWhite:0 alpha:1./3.] retain];
+    return self;
+}
 - (void)dealloc { [_shadowColor release]; [super dealloc]; }
-- (void)set { }
+- (id)copyWithZone:(NSZone *)zone {
+    NSShadow *copy=[[NSShadow allocWithZone:zone] init];
+    copy.shadowOffset=_shadowOffset;copy.shadowBlurRadius=_shadowBlurRadius;copy.shadowColor=_shadowColor;return copy;
+}
+- (void)set {
+    /* Modern AppKit shadow y offsets point down, unlike CoreGraphics. */
+    CGContextSetShadowWithColor(mw_cg(),CGSizeMake(_shadowOffset.width,-_shadowOffset.height),
+                                _shadowBlurRadius,[_shadowColor CGColor]);
+}
 @end
 @interface NSParagraphStyle (MW) - (void)_mwCopyFrom:(NSParagraphStyle *)p; @end
 @implementation NSTextTab { NSTextAlignment _a; CGFloat _l; NSDictionary *_o; }
@@ -465,19 +477,51 @@ static BOOL is_text(NSString *t) { return [t isEqualToString:NSPasteboardTypeStr
 @end
 
 /* ======================================================================= NSAlert (a Windows message box), panels */
-@implementation NSAlert { NSMutableArray *_btns; }
+#include "alert_controller_model.h"
+@implementation NSAlert { NSMutableArray *_btns; NSButton *_mwSuppressionButton; }
 @synthesize delegate = _mwDelegate, helpAnchor = _mwHelpAnchor;
 + (NSAlert *)alertWithError:(NSError *)e {
     NSAlert *a = [[[self alloc] init] autorelease];
-    a.messageText = e.localizedDescription ? e.localizedDescription : @"Error";
-    a.alertStyle = NSAlertStyleCritical;
+    a.messageText=e.localizedDescription?:@"Error";
+    a.informativeText=e.localizedRecoverySuggestion?:@"";
+    a.alertStyle=NSAlertStyleCritical;
+    /* Earlier Foundation implementations expose the values in userInfo;
+       honor a subclass's localized recovery accessor where it exists. */
+    NSArray *options=[e respondsToSelector:@selector(localizedRecoveryOptions)]?
+        e.localizedRecoveryOptions:e.userInfo[NSLocalizedRecoveryOptionsErrorKey];
+    if([options isKindOfClass:[NSArray class]])
+        for(id title in options)if([title isKindOfClass:[NSString class]])[a addButtonWithTitle:title];
+    if(!a.buttons.count)[a addButtonWithTitle:@"OK"];
     return a;
 }
 - (instancetype)init { if ((self = [super init])) { _btns = [[NSMutableArray alloc] init]; _messageText = @""; _informativeText = @""; } return self; }
-- (void)dealloc { [_btns release]; [_messageText release]; [_informativeText release]; [_icon release]; [_accessoryView release]; [super dealloc]; }
+- (void)dealloc { [_btns release]; [_messageText release]; [_informativeText release]; [_icon release]; [_accessoryView release]; [_mwSuppressionButton release];[_mwHelpAnchor release];[super dealloc]; }
 - (NSArray *)buttons { return [[_btns copy] autorelease]; }
-- (NSButton *)addButtonWithTitle:(NSString *)t { NSButton *b = [NSButton buttonWithTitle:t target:nil action:NULL]; b.tag = NSAlertFirstButtonReturn + (NSInteger)[_btns count]; [_btns addObject:b]; return b; }
-- (NSButton *)suppressionButton { return nil; }
+- (NSString *)_mwSuppressionDefaultTitle {
+    return _btns.count>1?@"Do not ask again":@"Do not show this message again";
+}
+- (NSButton *)addButtonWithTitle:(NSString *)t {
+    if(!t){[NSException raise:NSInvalidArgumentException format:@"Alert button title is nil"];return nil;}
+    if(_btns.count>(NSUInteger)(NSIntegerMax-NSAlertFirstButtonReturn)){
+        [NSException raise:NSRangeException format:@"Too many alert buttons"];return nil;
+    }
+    BOOL defaultSuppression=_mwSuppressionButton&&[_mwSuppressionButton.title isEqual:[self _mwSuppressionDefaultTitle]];
+    NSButton *b=[NSButton buttonWithTitle:t target:nil action:NULL];
+    b.tag=NSAlertFirstButtonReturn+(NSInteger)_btns.count;
+    MWAlertKey key=mw_alert_key(_btns.count,[t isEqual:@"Cancel"],[t isEqual:@"Don't Save"]||[t isEqual:@"Don’t Save"]);
+    if(key==MWAlertReturnKey)b.keyEquivalent=@"\r";
+    else if(key==MWAlertEscapeKey)b.keyEquivalent=@"\033";
+    else if(key==MWAlertDiscardKey){b.keyEquivalent=@"d";b.keyEquivalentModifierMask=NSEventModifierFlagCommand;}
+    [_btns addObject:b];
+    if(defaultSuppression)_mwSuppressionButton.title=[self _mwSuppressionDefaultTitle];
+    return b;
+}
+- (void)setShowsSuppressionButton:(BOOL)show {
+    _showsSuppressionButton=show;
+    if(show&&!_mwSuppressionButton)
+        _mwSuppressionButton=[[NSButton checkboxWithTitle:[self _mwSuppressionDefaultTitle] target:nil action:NULL]retain];
+}
+- (NSButton *)suppressionButton { return _showsSuppressionButton?_mwSuppressionButton:nil; }
 - (NSWindow *)window { return nil; }
 - (void)layout { }
 - (NSModalResponse)runModal {
@@ -576,20 +620,84 @@ NSString *mw_dialog_filter_types(NSArray *legacyTypes, NSArray *contentTypes) {
 @end
 
 /* ======================================================================= controllers */
-@implementation NSViewController
+@implementation NSViewController { NSMutableArray *_mwChildControllers; NSViewController *_mwParentController; }
 @synthesize view = _view, preferredContentSize = _preferredContentSize;
 - (instancetype)initWithNibName:(NSString *)n bundle:(NSBundle *)b { if ((self = [super init])) { _nibName = [n copy]; _nibBundle = [b retain]; } return self; }
 - (instancetype)init { return [self initWithNibName:nil bundle:nil]; }
-- (void)dealloc { [_view release]; [_title release]; [_representedObject release]; [_nibName release]; [_nibBundle release]; [super dealloc]; }
+- (void)dealloc {
+    for(NSViewController *child in _mwChildControllers)
+        if(child->_mwParentController==self)child->_mwParentController=nil;
+    [_mwChildControllers release];[_view release];[_title release];[_representedObject release];[_nibName release];[_nibBundle release];[super dealloc];
+}
 - (NSView *)view { if (!_view) { [self loadView]; [self viewDidLoad]; } return _view; }
 - (void)setView:(NSView *)v { [v retain]; [_view release]; _view = v; }
 - (BOOL)isViewLoaded { return _view != nil; }
 /* a popover follows its content controller's preferred size (NSHostingController keeps it up to date) */
 - (NSSize)preferredContentSize { return _preferredContentSize; }
 - (void)setPreferredContentSize:(NSSize)s {
+    BOOL changed=!NSEqualSizes(s,_preferredContentSize);
     _preferredContentSize = s;
     id pop = objc_getAssociatedObject(self, "mw_popover");
     if (pop) [pop performSelector:@selector(_mwContentSizeChanged)];
+    if(changed&&_mwParentController) {
+        [self retain];NSViewController *parent=[_mwParentController retain];
+        @try {[parent preferredContentSizeDidChangeForViewController:self];}
+        @finally {[parent release];[self release];}
+    }
+}
+- (void)preferredContentSizeDidChangeForViewController:(NSViewController *)viewController {}
+- (NSArray *)childViewControllers {return _mwChildControllers?[[_mwChildControllers copy]autorelease]:@[];}
+- (NSViewController *)parentViewController {return _mwParentController;}
+- (void)_mwCheckChildController:(NSViewController *)child {
+    if(![child isKindOfClass:[NSViewController class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Child is not a view controller"];return;
+    }
+    for(NSViewController *ancestor=self;ancestor;ancestor=ancestor->_mwParentController)
+        if(ancestor==child){[NSException raise:NSInvalidArgumentException format:@"Child controller would create a cycle"];return;}
+}
+- (void)setChildViewControllers:(NSArray *)children {
+    NSArray *desired=[[children?:@[] copy]autorelease];
+    NSMutableArray *seen=[NSMutableArray array];
+    for(NSViewController *child in desired){
+        [self _mwCheckChildController:child];
+        if([seen indexOfObjectIdenticalTo:child]!=NSNotFound) {
+            [NSException raise:NSInvalidArgumentException format:@"Duplicate child view controller"];return;
+        }
+        [seen addObject:child];
+    }
+    while(_mwChildControllers.count)[self removeChildViewControllerAtIndex:(NSInteger)_mwChildControllers.count-1];
+    for(NSViewController *child in desired)[self addChildViewController:child];
+}
+- (void)addChildViewController:(NSViewController *)child {
+    [self insertChildViewController:child atIndex:(NSInteger)_mwChildControllers.count];
+}
+- (void)insertChildViewController:(NSViewController *)child atIndex:(NSInteger)index {
+    [self _mwCheckChildController:child];
+    if(index<0||(NSUInteger)index>_mwChildControllers.count) {
+        [NSException raise:NSRangeException format:@"Child controller index out of range"];return;
+    }
+    [child retain];[self retain];
+    @try {
+        if(child.parentViewController)[child removeFromParentViewController];
+        if(child.parentViewController) {
+            [NSException raise:NSInternalInconsistencyException format:@"Child did not detach from its parent"];return;
+        }
+        if(!_mwChildControllers)_mwChildControllers=[NSMutableArray new];
+        NSUInteger slot=mw_controller_insertion_slot((NSUInteger)index,_mwChildControllers.count);
+        [_mwChildControllers insertObject:child atIndex:slot];child->_mwParentController=self;
+    } @finally {[child release];[self release];}
+}
+- (void)removeChildViewControllerAtIndex:(NSInteger)index {
+    if(index<0||(NSUInteger)index>=_mwChildControllers.count)return;
+    NSViewController *child=_mwChildControllers[(NSUInteger)index];
+    if(child->_mwParentController==self)child->_mwParentController=nil;
+    [_mwChildControllers removeObjectAtIndex:(NSUInteger)index];
+}
+- (void)removeFromParentViewController {
+    NSViewController *parent=_mwParentController;if(!parent)return;
+    NSUInteger i=[parent.childViewControllers indexOfObjectIdenticalTo:self];
+    if(i!=NSNotFound)[parent removeChildViewControllerAtIndex:(NSInteger)i];
+    else _mwParentController=nil;
 }
 - (void)loadView {
     /* the named nib, or one named after the class (and without its "Controller" suffix), with the controller as File's Owner */
@@ -1670,27 +1778,113 @@ SET_OBJ(TrackFillColor, _trackFillColor, NSColor *)
     if (!mw_dark()) { [W(0.3) setStroke]; [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(c.x - k + 0.5, c.y - k + 0.5, 2 * k - 1, 2 * k - 1)] stroke]; }   /* white on a light window */
 }
 @end
+#include "stepper_cell_model.h"
+@implementation NSStepperCell
+- (instancetype)init {
+    if((self=[super init])) {_maxValue=59;_increment=1;_autorepeat=YES;_valueWraps=YES;[super setObjectValue:@0];}
+    return self;
+}
+- (void)_mwStepperChanged {[self.controlView setNeedsDisplay:YES];}
+- (void)setObjectValue:(id)o {
+    if(![o respondsToSelector:@selector(doubleValue)])return;
+    [super setObjectValue:@(mw_stepper_bound([o doubleValue],_minValue,_maxValue))];
+}
+- (void)setStringValue:(NSString *)s {
+    if(self.formatter) {
+        id value=nil;
+        if([self.formatter getObjectValue:&value forString:s errorDescription:NULL])self.objectValue=value;
+    } else self.objectValue=s;
+}
+- (NSString *)stringValue {
+    NSString *formatted=self.formatter?[self.formatter stringForObjectValue:self.objectValue]:nil;
+    return formatted?:[super stringValue];
+}
+- (void)setFormatter:(id)f {[super setFormatter:f];[self _mwStepperChanged];}
+- (void)setMinValue:(double)v {
+    MWStepperValue result=mw_stepper_min((MWStepperValue){_minValue,_maxValue,self.doubleValue},v);
+    _minValue=result.lo;_maxValue=result.hi;self.doubleValue=result.value;
+}
+- (void)setMaxValue:(double)v {
+    MWStepperValue result=mw_stepper_max((MWStepperValue){_minValue,_maxValue,self.doubleValue},v);
+    _minValue=result.lo;_maxValue=result.hi;self.doubleValue=result.value;
+}
+- (void)setIncrement:(double)v {if(isfinite(v)&&v>0){_increment=v;[self _mwStepperChanged];}}
+- (void)setValueWraps:(BOOL)v {_valueWraps=v;}
+- (void)setAutorepeat:(BOOL)v {_autorepeat=v;}
+- (id)copyWithZone:(NSZone *)zone {
+    NSStepperCell *c=[super copyWithZone:zone];c.controlView=nil;
+    c.minValue=_minValue;c.maxValue=_maxValue;c.increment=_increment;
+    c.valueWraps=_valueWraps;c.autorepeat=_autorepeat;c.doubleValue=self.doubleValue;
+    return c;
+}
+- (NSSize)cellSizeForBounds:(NSRect)r {return NSMakeSize(fmax(0,fmin(r.size.width,15)),fmax(0,fmin(r.size.height,22)));}
+- (void)drawWithFrame:(NSRect)r inView:(NSView *)view {
+    MWStepperRect b=mw_stepper_center((MWStepperRect){r.origin.x,r.origin.y,r.size.width,r.size.height});
+    if(b.w<=0||b.h<=0)return;
+    mw_fill_round(NSMakeRect(b.x,b.y,b.w,b.h),fmin(4,fmin(b.w,b.h)/2),W(.2));
+    NSColor *fg=self.isEnabled?[NSColor controlTextColor]:[NSColor disabledControlTextColor];
+    [fg setStroke];
+    for(int up=0;up<=1;up++){
+        MWStepperRect part=mw_stepper_half(b,up,view.isFlipped);
+        CGFloat x=part.x+part.w/2,y=part.y+part.h/2,dx=fmin(3,part.w/3),dy=fmin(2,part.h/3);
+        CGFloat sign=(up!=view.isFlipped)?1:-1;
+        NSBezierPath *arrow=[NSBezierPath bezierPath];arrow.lineWidth=1;
+        arrow.lineCapStyle=NSLineCapStyleRound;arrow.lineJoinStyle=NSLineJoinStyleRound;
+        [arrow moveToPoint:NSMakePoint(x-dx,y-sign*dy)];
+        [arrow lineToPoint:NSMakePoint(x,y+sign*dy)];
+        [arrow lineToPoint:NSMakePoint(x+dx,y-sign*dy)];[arrow stroke];
+    }
+}
+- (void)drawInteriorWithFrame:(NSRect)r inView:(NSView *)view {[self drawWithFrame:r inView:view];}
+@end
 @implementation NSStepper
-- (instancetype)initWithFrame:(NSRect)r { if ((self = [super initWithFrame:r])) { _maxValue = 59; _increment = 1; _autorepeat = YES; } return self; }
-- (NSSize)intrinsicContentSize { return NSMakeSize(15, 22); }
++ (Class)cellClass {return [NSStepperCell class];}
+- (instancetype)initWithFrame:(NSRect)r {
+    if((self=[super initWithFrame:r])){
+        NSStepperCell *c=[[[self class]cellClass]new];self.cell=c;[c release];
+    }
+    return self;
+}
+- (void)dealloc {if([super cell].controlView==self)[super cell].controlView=nil;[super dealloc];}
+- (void)setCell:(NSCell *)cell {
+    if(cell==[super cell])return;
+    if(cell&&(![cell isKindOfClass:[NSStepperCell class]]||(cell.controlView&&cell.controlView!=self))){
+        [NSException raise:NSInvalidArgumentException format:@"Stepper requires an unattached stepper cell"];return;
+    }
+    if([super cell].controlView==self)[super cell].controlView=nil;
+    [super setCell:cell];cell.controlView=self;self.needsDisplay=YES;
+}
+- (NSStepperCell *)_mwStepperCell {
+    if(![super cell]){NSStepperCell *c=[[[self class]cellClass]new];self.cell=c;[c release];}
+    return (NSStepperCell *)[super cell];
+}
+#define MW_STEPPER_FWD(Type,Name,Getter) - (Type)Getter {return [self _mwStepperCell].Getter;} - (void)set##Name:(Type)v {[[self _mwStepperCell] set##Name:v];}
+MW_STEPPER_FWD(double,MinValue,minValue)
+MW_STEPPER_FWD(double,MaxValue,maxValue)
+MW_STEPPER_FWD(double,Increment,increment)
+MW_STEPPER_FWD(BOOL,ValueWraps,valueWraps)
+MW_STEPPER_FWD(BOOL,Autorepeat,autorepeat)
+MW_STEPPER_FWD(double,DoubleValue,doubleValue)
+MW_STEPPER_FWD(int,IntValue,intValue)
+MW_STEPPER_FWD(NSInteger,IntegerValue,integerValue)
+MW_STEPPER_FWD(float,FloatValue,floatValue)
+MW_STEPPER_FWD(NSString *,StringValue,stringValue)
+MW_STEPPER_FWD(id,ObjectValue,objectValue)
+MW_STEPPER_FWD(id,Formatter,formatter)
+#undef MW_STEPPER_FWD
+- (BOOL)isEnabled {return [self _mwStepperCell].isEnabled;}
+- (void)setEnabled:(BOOL)v {[super setEnabled:v];[self _mwStepperCell].enabled=v;}
+- (NSSize)intrinsicContentSize {return NSMakeSize(15,22);}
 - (void)mouseUp:(NSEvent *)e {
     if (!self.isEnabled || !inside(self, e)) return;
     BOOL up = (local(self, e).y > NSMidY(self.bounds)) != self.isFlipped;
-    double v = self.doubleValue + (up ? _increment : -_increment);
-    if (v > _maxValue) v = _valueWraps ? _minValue : _maxValue;
-    if (v < _minValue) v = _valueWraps ? _maxValue : _minValue;
+    double v = self.doubleValue + (up ? self.increment : -self.increment);
+    if (v > self.maxValue) v = self.valueWraps ? self.minValue : self.maxValue;
+    if (v < self.minValue) v = self.valueWraps ? self.maxValue : self.minValue;
     self.doubleValue = v;
     [self sendAction:self.action to:self.target];
 }
-- (void)drawRect:(NSRect)r {
-    NSRect b = center_rect(self.bounds, fmin(self.bounds.size.width, 15), fmin(self.bounds.size.height, 22));
-    mw_fill_round(b, 4, W(0.2));
-    NSImage *u = [NSImage imageWithSystemSymbolName:@"chevron.up" accessibilityDescription:nil], *d = [NSImage imageWithSystemSymbolName:@"chevron.down" accessibilityDescription:nil];
-    CGFloat h = b.size.height / 2;
-    BOOL fl = self.isFlipped;
-    mw_draw_image(u, NSMakeRect(b.origin.x, fl ? b.origin.y : b.origin.y + h, b.size.width, h), nil, 1);
-    mw_draw_image(d, NSMakeRect(b.origin.x, fl ? b.origin.y + h : b.origin.y, b.size.width, h), nil, 1);
-}
+- (void)drawRect:(NSRect)r {[[self _mwStepperCell] drawWithFrame:self.bounds inView:self];}
 @end
 
 /* Store the selected menu item, not its mutable ordinal. The latter is
@@ -1892,6 +2086,153 @@ static char popupSelectionKey;
     mw_fill_round(self.bounds, 4, _active ? [NSColor controlAccentColor] : W(0.2));
     mw_fill_round(NSInsetRect(self.bounds, 3, 3), 2, _color ? _color : [NSColor blackColor]);
 }
+@end
+#include "level_indicator_model.h"
+static MWLevelRect mw_level_rect(NSRect r){return (MWLevelRect){r.origin.x,r.origin.y,r.size.width,r.size.height};}
+static NSRect mw_level_nsrect(MWLevelRect r){return NSMakeRect(r.x,r.y,r.w,r.h);}
+@implementation NSLevelIndicatorCell
+- (instancetype)init {return [self initWithLevelIndicatorStyle:NSDiscreteCapacityLevelIndicatorStyle];}
+- (instancetype)initWithLevelIndicatorStyle:(NSLevelIndicatorStyle)style {
+    if((self=[super init])) {
+        _levelIndicatorStyle=style;_maxValue=10;_warningValue=8;_criticalValue=9;
+        [super setObjectValue:@0];
+    }
+    return self;
+}
+- (void)dealloc {[_fillColor release];[_warningFillColor release];[_criticalFillColor release];[super dealloc];}
+- (void)_mwLevelChanged {[self.controlView setNeedsDisplay:YES];}
+- (void)setObjectValue:(id)value {
+    double v=[value respondsToSelector:@selector(doubleValue)]?[value doubleValue]:_minValue;
+    [super setObjectValue:@(mw_level_clamp(v,_minValue,_maxValue))];
+}
+- (void)setMinValue:(double)v {
+    if(!isfinite(v))return;
+    _minValue=v;if(_maxValue<v)_maxValue=v;self.doubleValue=self.doubleValue;
+}
+- (void)setMaxValue:(double)v {
+    if(!isfinite(v))return;
+    _maxValue=v;if(_minValue>v)_minValue=v;self.doubleValue=self.doubleValue;
+}
+- (void)setWarningValue:(double)v {if(!isfinite(v))return;_warningValue=v;[self _mwLevelChanged];}
+- (void)setCriticalValue:(double)v {if(!isfinite(v))return;_criticalValue=v;[self _mwLevelChanged];}
+- (void)setLevelIndicatorStyle:(NSLevelIndicatorStyle)v {
+    if(v>NSRatingLevelIndicatorStyle)return;_levelIndicatorStyle=v;[self _mwLevelChanged];
+}
+- (void)setNumberOfTickMarks:(NSInteger)v {_numberOfTickMarks=MAX(0,v);[self _mwLevelChanged];}
+- (void)setNumberOfMajorTickMarks:(NSInteger)v {_numberOfMajorTickMarks=MAX(0,v);[self _mwLevelChanged];}
+- (void)setTickMarkPosition:(NSTickMarkPosition)v {if(v<=1){_tickMarkPosition=v;[self _mwLevelChanged];}}
+#define MW_LEVEL_COLOR(Name,Ivar) - (void)set##Name:(NSColor *)v {[v retain];[Ivar release];Ivar=v;[self _mwLevelChanged];}
+MW_LEVEL_COLOR(FillColor,_fillColor)
+MW_LEVEL_COLOR(WarningFillColor,_warningFillColor)
+MW_LEVEL_COLOR(CriticalFillColor,_criticalFillColor)
+#undef MW_LEVEL_COLOR
+- (BOOL)_mwCheckTick:(NSInteger)i {
+    if(i>=0&&i<_numberOfTickMarks)return YES;
+    [NSException raise:NSRangeException format:@"Invalid level indicator tick index"];return NO;
+}
+- (double)tickMarkValueAtIndex:(NSInteger)i {
+    if(![self _mwCheckTick:i])return 0;
+    return mw_level_tick_value(_minValue,_maxValue,(size_t)i,(size_t)_numberOfTickMarks);
+}
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)i {
+    if(![self _mwCheckTick:i])return NSZeroRect;
+    NSView *v=self.controlView;if(!v)return NSZeroRect;
+    return mw_level_nsrect(mw_level_tick_rect(mw_level_rect(v.bounds),(size_t)i,(size_t)_numberOfTickMarks,(size_t)_numberOfMajorTickMarks,_tickMarkPosition,v.isFlipped));
+}
+- (id)copyWithZone:(NSZone *)zone {
+    NSLevelIndicatorCell *c=[super copyWithZone:zone];
+    c.minValue=_minValue;c.maxValue=_maxValue;c.doubleValue=self.doubleValue;
+    c.warningValue=_warningValue;c.criticalValue=_criticalValue;c.levelIndicatorStyle=_levelIndicatorStyle;
+    c.numberOfTickMarks=_numberOfTickMarks;c.numberOfMajorTickMarks=_numberOfMajorTickMarks;c.tickMarkPosition=_tickMarkPosition;
+    c.fillColor=_fillColor;c.warningFillColor=_warningFillColor;c.criticalFillColor=_criticalFillColor;
+    c.controlView=nil;c.editable=self.isEditable;return c;
+}
+- (NSSize)cellSizeForBounds:(NSRect)r {return NSMakeSize(fmin(100,fmax(0,r.size.width)),fmin(18,fmax(0,r.size.height)));}
+- (void)drawWithFrame:(NSRect)frame inView:(NSView *)view {
+    MWLevelRect r=mw_level_rect(frame);
+    if(r.w<=0||r.h<=0)return;
+    BOOL vertical=r.h>r.w,flipped=view.isFlipped;
+    MWLevelRect track=mw_level_track(r,_numberOfTickMarks>0,_tickMarkPosition,flipped);
+    if(track.w<=0||track.h<=0)return;
+    double fraction=mw_level_fraction(self.doubleValue,_minValue,_maxValue);
+    MWLevelBand band=mw_level_band(self.doubleValue,_warningValue,_criticalValue);
+    NSColor *color=!self.isEnabled?[NSColor disabledControlTextColor]:
+       band==MWLevelCritical?(_criticalFillColor?:[NSColor systemRedColor]):
+       band==MWLevelWarning?(_warningFillColor?:[NSColor systemOrangeColor]):
+       (_fillColor?:[NSColor systemGreenColor]);
+    if(_levelIndicatorStyle==NSDiscreteCapacityLevelIndicatorStyle||_levelIndicatorStyle==NSRatingLevelIndicatorStyle) {
+        double axis=vertical?track.h:track.w;
+        size_t segments=(size_t)fmax(1,fmin(fmin(100,_maxValue-_minValue),fmax(1,axis/3)));
+        size_t filled=(size_t)round(fraction*segments);
+        for(size_t i=0;i<segments;i++){
+            double start=axis*i/segments,end=axis*(i+1)/segments,gap=fmin(1,(end-start)/4),n=fmax(0,end-start-gap);
+            MWLevelRect piece=vertical?(MWLevelRect){track.x,track.y+(flipped?axis-end:start),track.w,n}
+                                     :(MWLevelRect){track.x+start,track.y,n,track.h};
+            [(i<filled?color:W(.17)) setFill];NSRectFill(mw_level_nsrect(piece));
+        }
+    } else {
+        [W(.17) setFill];NSRectFill(mw_level_nsrect(track));
+        MWLevelRect fill=mw_level_fill(track,fraction,vertical,flipped);
+        if(fill.w>0&&fill.h>0){[color setFill];NSRectFill(mw_level_nsrect(fill));}
+    }
+    [[NSColor separatorColor] setFill];
+    for(NSInteger i=0;i<_numberOfTickMarks&&i<4096;i++){
+        MWLevelRect tick=mw_level_tick_rect(r,(size_t)i,(size_t)_numberOfTickMarks,(size_t)_numberOfMajorTickMarks,_tickMarkPosition,flipped);
+        if(tick.w>0&&tick.h>0)NSRectFill(mw_level_nsrect(tick));
+    }
+}
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {[self drawWithFrame:frame inView:view];}
+@end
+@implementation NSLevelIndicator
++ (Class)cellClass {return [NSLevelIndicatorCell class];}
+- (instancetype)initWithFrame:(NSRect)r {
+    if((self=[super initWithFrame:r])) {
+        NSLevelIndicatorCell *c=[[[self class]cellClass]new];self.cell=c;[c release];
+    }
+    return self;
+}
+- (void)dealloc {if([super cell].controlView==self)[super cell].controlView=nil;[super dealloc];}
+- (void)setCell:(NSCell *)cell {
+    if(cell==[super cell])return;
+    if(cell&&![cell isKindOfClass:[NSLevelIndicatorCell class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Level indicator requires a level indicator cell"];return;
+    }
+    if([super cell].controlView==self)[super cell].controlView=nil;
+    [super setCell:cell];cell.controlView=self;self.needsDisplay=YES;
+}
+- (NSLevelIndicatorCell *)_mwLevelCell {
+    if(![super cell]) {
+        NSLevelIndicatorCell *c=[[[self class]cellClass]new];self.cell=c;[c release];
+    }
+    return (NSLevelIndicatorCell *)[super cell];
+}
+#define MW_LEVEL_FORWARD(Type,Name,Getter) - (Type)Getter {return [self _mwLevelCell].Getter;} - (void)set##Name:(Type)v {[[self _mwLevelCell] set##Name:v];}
+MW_LEVEL_FORWARD(double,MinValue,minValue)
+MW_LEVEL_FORWARD(double,MaxValue,maxValue)
+MW_LEVEL_FORWARD(double,WarningValue,warningValue)
+MW_LEVEL_FORWARD(double,CriticalValue,criticalValue)
+MW_LEVEL_FORWARD(NSLevelIndicatorStyle,LevelIndicatorStyle,levelIndicatorStyle)
+MW_LEVEL_FORWARD(NSInteger,NumberOfTickMarks,numberOfTickMarks)
+MW_LEVEL_FORWARD(NSInteger,NumberOfMajorTickMarks,numberOfMajorTickMarks)
+MW_LEVEL_FORWARD(NSTickMarkPosition,TickMarkPosition,tickMarkPosition)
+MW_LEVEL_FORWARD(NSColor *,FillColor,fillColor)
+MW_LEVEL_FORWARD(NSColor *,WarningFillColor,warningFillColor)
+MW_LEVEL_FORWARD(NSColor *,CriticalFillColor,criticalFillColor)
+MW_LEVEL_FORWARD(double,DoubleValue,doubleValue)
+MW_LEVEL_FORWARD(float,FloatValue,floatValue)
+MW_LEVEL_FORWARD(int,IntValue,intValue)
+MW_LEVEL_FORWARD(NSInteger,IntegerValue,integerValue)
+MW_LEVEL_FORWARD(NSString *,StringValue,stringValue)
+MW_LEVEL_FORWARD(id,ObjectValue,objectValue)
+#undef MW_LEVEL_FORWARD
+- (BOOL)isEditable {return [self _mwLevelCell].isEditable;}
+- (void)setEditable:(BOOL)v {[self _mwLevelCell].editable=v;}
+- (BOOL)isEnabled {return [self _mwLevelCell].isEnabled;}
+- (void)setEnabled:(BOOL)v {[super setEnabled:v];[self _mwLevelCell].enabled=v;}
+- (double)tickMarkValueAtIndex:(NSInteger)i {return [[self _mwLevelCell] tickMarkValueAtIndex:i];}
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)i {return [[self _mwLevelCell] rectOfTickMarkAtIndex:i];}
+- (NSSize)intrinsicContentSize {return [[self _mwLevelCell] cellSize];}
+- (void)drawRect:(NSRect)r {[[self _mwLevelCell] drawWithFrame:self.bounds inView:self];}
 @end
 #include "progress_indicator_geometry.h"
 @implementation NSProgressIndicator { NSTimer *_anim; BOOL _animating; }
@@ -2288,8 +2629,8 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 #include "textkit_model.h"
 @implementation NSTextView {
     NSTextStorage *_storage; NSLayoutManager *_lm; NSTextContainer *_tc; NSDictionary *_typing; NSColor *_ipColor; NSUndoManager *_textUndo;
-    NSRange _sel; id<NSTextViewDelegate> _tvDelegate; BOOL _allowsUndo, _fieldEditor, _ending, _vres, _hres; NSInteger _movement; NSSize _minSize, _maxSize, _inset;
-    _MWTextLayout *_layout; NSString *_layoutText; CGFloat _layoutWidth; NSUInteger _anchor;
+    NSRange _sel; NSArray *_selectionRanges; NSDictionary *_selectionAttributes; id<NSTextViewDelegate> _tvDelegate; BOOL _allowsUndo, _fieldEditor, _ending, _vres, _hres; NSInteger _movement; NSSize _minSize, _maxSize, _inset;
+    _MWTextLayout *_layout; NSString *_layoutText; CGFloat _layoutWidth,_layoutHeight; NSUInteger _layoutLines,_anchor;
     BOOL _single, _secure; NSTextAlignment _align; CGFloat _scrollX;
 }
 @synthesize fieldEditor = _fieldEditor, verticallyResizable = _vres, horizontallyResizable = _hres, minSize = _minSize, maxSize = _maxSize, textContainerInset = _inset;
@@ -2315,6 +2656,7 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
         _lm=_tc.layoutManager?[_tc.layoutManager retain]:[[NSLayoutManager alloc]init];
         _storage=_lm.textStorage?[_lm.textStorage retain]:[[NSTextStorage alloc]init];
         [_storage addLayoutManager:_lm];[_lm addTextContainer:_tc];
+        if(!c)_tc.widthTracksTextView=YES;
         _tc.textView=self;
         self.editable = YES; self.selectable = YES; self.drawsBackground = YES; self.richText = YES;
         _vres = YES; _maxSize = NSMakeSize(1e7, 1e7);
@@ -2326,7 +2668,7 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 - (void)dealloc {
     if(_tc.textView==self)_tc.textView=nil;
     [_textUndo removeAllActions];[_textUndo release];[_storage release];[_lm release];[_tc release];
-    [_typing release];[_ipColor release];[_layout release];[_layoutText release];[super dealloc];
+    [_typing release];[_ipColor release];[_selectionRanges release];[_selectionAttributes release];[_layout release];[_layoutText release];[super dealloc];
 }
 - (BOOL)isFlipped { return YES; }
 - (NSTextStorage *)textStorage { return _storage; }
@@ -2358,6 +2700,7 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 - (void)setString:(NSString *)s {
     [_textUndo removeAllActions];
     [_storage replaceCharactersInRange:NSMakeRange(0, [_storage length]) withAttributedString:[[[NSAttributedString alloc] initWithString:s ?: @"" attributes:_typing] autorelease]];
+    [_selectionRanges release];_selectionRanges=nil;
     _sel = NSMakeRange([_storage length], 0); [self _mwLayout];
 }
 - (NSFont *)font { return [_storage length] ? [_storage attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] : _typing[NSFontAttributeName]; }
@@ -2369,17 +2712,45 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     if ([_storage length]) [_storage addAttribute:k value:v range:NSMakeRange(0, [_storage length])];
     self.needsDisplay = YES;
 }
-- (NSRange)selectedRange { return _sel; }
-- (void)setSelectedRange:(NSRange)r {
-    NSUInteger n = [_storage length]; if (r.location > n) r = NSMakeRange(n, 0); if (NSMaxRange(r) > n) r.length = n - r.location;
-    _sel = r; self.needsDisplay = YES;
+- (NSRange)selectedRange { MWTKRange q=mw_tk_clip((MWTKRange){_sel.location,_sel.length},_storage.length);return NSMakeRange(q.location,q.length); }
+- (void)_mwApplySelectedRange:(NSRange)r ranges:(NSArray *)a {
+    NSUInteger n = [_storage length];MWTKRange q=mw_tk_clip((MWTKRange){r.location,r.length},n);r=NSMakeRange(q.location,q.length);
+    [a retain];[_selectionRanges release];_selectionRanges=a;_sel=r;self.needsDisplay=YES;
     if (_anchor != r.location && _anchor != NSMaxRange(r)) _anchor = r.location;   /* where Shift extends it from */
     /* typing continues in the style of the text before the caret */
     if (n && self.richText) { NSDictionary *a = [_storage attributesAtIndex:r.location ? r.location - 1 : 0 effectiveRange:NULL]; if ([a count]) self.typingAttributes = a; }
     if ([(id)_tvDelegate respondsToSelector:@selector(textViewDidChangeSelection:)]) [_tvDelegate textViewDidChangeSelection:[NSNotification notificationWithName:NSTextViewDidChangeSelectionNotification object:self]];
 }
-- (NSArray *)selectedRanges { return @[[NSValue valueWithRange:_sel]]; }
-- (void)setSelectedRanges:(NSArray *)a { if ([a count]) self.selectedRange = [a[0] rangeValue]; }
+- (void)setSelectedRange:(NSRange)r {[self _mwApplySelectedRange:r ranges:nil];}
+- (NSArray *)_mwNormalizedSelections:(NSArray *)a {
+    NSUInteger count=a.count;MWTKRange *buf=calloc(count?count:1,sizeof(*buf));
+    if(!buf)return @[[NSValue valueWithRange:self.selectedRange]];
+    for(NSUInteger i=0;i<count;i++){NSRange r=[a[i] rangeValue];buf[i]=(MWTKRange){r.location,r.length};}
+    NSUInteger n=mw_tk_selection_normalize(buf,count,_storage.length,self.selectedRange.location);
+    NSMutableArray *out=[NSMutableArray arrayWithCapacity:n];
+    for(NSUInteger i=0;i<n;i++)[out addObject:[NSValue valueWithRange:NSMakeRange(buf[i].location,buf[i].length)]];
+    free(buf);return [[out copy] autorelease];
+}
+- (NSArray *)selectedRanges { return _selectionRanges?[self _mwNormalizedSelections:_selectionRanges]:@[[NSValue valueWithRange:self.selectedRange]]; }
+- (void)setSelectedRanges:(NSArray *)a {
+    if(!a.count)return;
+    NSArray *ranges=[self _mwNormalizedSelections:a];
+    [self _mwApplySelectedRange:[ranges[0] rangeValue] ranges:ranges.count>1?ranges:nil];
+}
+/* Display-only selection styles; the immutable snapshot never changes
+ * the document, typing attributes, or layout-affecting font values. */
+- (NSDictionary *)selectedTextAttributes {
+    return _selectionAttributes?:@{NSBackgroundColorAttributeName:[NSColor selectedTextBackgroundColor]};
+}
+- (void)setSelectedTextAttributes:(NSDictionary *)attributes {
+    NSMutableDictionary *valid=[NSMutableDictionary dictionary];
+    for(NSString *key in @[NSForegroundColorAttributeName,NSBackgroundColorAttributeName,NSUnderlineStyleAttributeName]){
+        id value=attributes[key];
+        if(value&&[value isKindOfClass:[key isEqual:NSUnderlineStyleAttributeName]?[NSNumber class]:[NSColor class]])valid[key]=value;
+    }
+    NSDictionary *next=attributes?[valid copy]:nil;
+    [_selectionAttributes release];_selectionAttributes=next;self.needsDisplay=YES;
+}
 - (BOOL)hasMarkedText { return NO; }
 - (BOOL)allowsUndo { return _allowsUndo; }
 - (void)setAllowsUndo:(BOOL)enabled {
@@ -2409,20 +2780,31 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     _scrollX = fmax(0, fmin(_scrollX, tw - w));
     return -_scrollX;
 }
+- (void)_mwUpdateContainerTracking {
+    if(!_tc)return;NSSize b=self.bounds.size,s=_tc.size;
+    s.width=mw_tk_tracked_extent(b.width,_inset.width,s.width,_tc.widthTracksTextView);
+    s.height=mw_tk_tracked_extent(b.height,_inset.height,s.height,_tc.heightTracksTextView);
+    _tc.size=s;self.needsDisplay=YES;
+}
+- (void)setTextContainerInset:(NSSize)s {_inset=NSMakeSize(fmax(0,s.width),fmax(0,s.height));[self _mwUpdateContainerTracking];}
+- (NSPoint)textContainerOrigin {NSPoint p=self.bounds.origin;return NSMakePoint(p.x+_inset.width,p.y+_inset.height);}
 - (NSRect)_mwTextRect {
-    NSRect b = self.bounds; CGFloat pad = _tc ? _tc.lineFragmentPadding : 5;
-    if (_single) return NSMakeRect([self _mwLineX], 0, 1e6, b.size.height);
-    return NSMakeRect(_inset.width + pad, _inset.height, fmax(1, b.size.width - 2 * (_inset.width + pad)), b.size.height - 2 * _inset.height);
+    NSRect b=self.bounds;CGFloat pad=_tc?fmax(0,_tc.lineFragmentPadding):5;
+    if(_single)return NSMakeRect([self _mwLineX],0,1e6,b.size.height);
+    NSPoint p=self.textContainerOrigin;NSSize s=_tc?_tc.size:b.size;
+    return NSMakeRect(p.x+pad,p.y,s.width>0?fmax(.001,s.width-2*pad):1e7,s.height);
 }
 /* the layout, kept while the text, its attributes and the width stay the same */
 - (_MWTextLayout *)_mwLayoutNow {
-    CGFloat w = _single ? 1e6 : [self _mwTextRect].size.width;
+    NSRect r=_single?NSZeroRect:[self _mwTextRect];
+    CGFloat w=_single?1e6:r.size.width,h=_single?0:r.size.height;
+    NSUInteger maxLines=_single?0:_tc.maximumNumberOfLines;
     NSString *key = [NSString stringWithFormat:@"%lu %lu", (unsigned long)[_storage length], (unsigned long)[_storage hash]];
     NSAttributedString *snap = [[_storage copy] autorelease];
-    if (!_layout || w != _layoutWidth || ![_layoutText isEqual:key] || ![objc_getAssociatedObject(self, "mw_snap") isEqualToAttributedString:snap]) {
+    if (!_layout || w != _layoutWidth || h!=_layoutHeight || maxLines!=_layoutLines || ![_layoutText isEqual:key] || ![objc_getAssociatedObject(self, "mw_snap") isEqualToAttributedString:snap]) {
         NSAttributedString *shown = _secure && [snap length] ? [[[NSAttributedString alloc] initWithString:mw_dots([snap length]) attributes:_typing] autorelease] : snap;
-        [_layout release]; _layout = [mw_text_layout(shown, w) retain];
-        [_layoutText release]; _layoutText = [key copy]; _layoutWidth = w;
+        [_layout release]; _layout = [mw_text_layout_allocated(shown,w,h,maxLines) retain];
+        [_layoutText release]; _layoutText = [key copy]; _layoutWidth = w;_layoutHeight=h;_layoutLines=maxLines;
         objc_setAssociatedObject(self, "mw_snap", snap, OBJC_ASSOCIATION_RETAIN);
     }
     return _layout;
@@ -2434,7 +2816,12 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
 }
 - (void)_mwLayout {
     if (_vres) {   /* grow with the text, like a text view in a scroll view */
-        CGFloat h = [self _mwTextSize:_storage.string].height + 2 * _inset.height;
+        CGFloat natural=[self _mwTextSize:_storage.string].height;
+        if(_tc.heightTracksTextView&&!_single){
+            _MWTextLayout *full=mw_text_layout_allocated(_storage,[self _mwTextRect].size.width,0,_tc.maximumNumberOfLines);
+            natural=fmax(natural,full->height);
+        }
+        CGFloat h=natural+2*_inset.height;
         CGFloat want = fmin(fmax(h, _minSize.height), _maxSize.height), min = self.superview ? self.superview.bounds.size.height : 0;
         if (fabs(fmax(want, min) - self.frame.size.height) > 0.5) [self setFrameSize:NSMakeSize(self.frame.size.width, fmax(want, min))];
     }
@@ -2444,10 +2831,31 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     if (self.drawsBackground) mw_fill_round(self.bounds, 0, self.backgroundColor ?: [NSColor textBackgroundColor]);
     NSRect t = [self _mwTextRect];
     _MWTextLayout *l = [self _mwLayoutNow];
-    if (_sel.length && self.isSelectable)
-        for (NSValue *v in mw_text_rects(l, _sel)) { NSRect q = v.rectValue; q.origin.x += t.origin.x; q.origin.y += t.origin.y; mw_fill_round(q, 0, [NSColor selectedTextBackgroundColor]); }
-    mw_text_layout_draw(l, t.origin);
-    if (self.window.firstResponder == self && self.isEditable && !_sel.length) {
+    NSArray *selections=self.isSelectable?self.selectedRanges:@[];
+    NSDictionary *style=self.selectedTextAttributes;NSColor *bg=style[NSBackgroundColorAttributeName];
+    unsigned flags=(style[NSForegroundColorAttributeName]?MWTKStyleForeground:0)|(bg?MWTKStyleBackground:0)|
+                   (style[NSUnderlineStyleAttributeName]?MWTKStyleUnderline:0);
+    NSAttributedString *display=_secure?_storage:[_lm _mwTemporaryDrawingText];
+    NSMutableAttributedString *overlay=nil;
+    for(NSValue *selection in selections){
+        NSRange r=selection.rangeValue;
+        MWTKSelectionPaint p=mw_tk_selection_paint((MWTKRange){r.location,r.length},l->length,flags,_secure);
+        if(!p.styles)continue;r=NSMakeRange(p.range.location,p.range.length);
+        if(p.styles&MWTKStyleBackground)for(NSValue *v in mw_text_rects(l,r)){
+            NSRect q=v.rectValue;q.origin.x+=t.origin.x;q.origin.y+=t.origin.y;mw_fill_round(q,0,bg);
+        }
+        /* Preserve the secure field's masked layout and the existing default
+         * paint path. For ordinary custom styles, overlay after temporary
+         * display attributes on a private copy, never the text storage. */
+        if(!_secure&&_selectionAttributes&&display.length){
+            if(!overlay)overlay=[[display mutableCopy] autorelease];
+            [overlay addAttributes:style range:r];
+        }
+    }
+    if(overlay)display=overlay;
+    _MWTextLayout *visual=(display&&display!=_storage)?mw_text_layout_allocated(display,_single?1e6:t.size.width,_single?0:t.size.height,_single?0:_tc.maximumNumberOfLines):l;
+    mw_text_layout_draw(visual,t.origin);
+    if (self.window.firstResponder == self && self.isEditable && !_sel.length && _sel.location<=l->length) {
         NSRect c = mw_text_caret(l, _sel.location, self.font);
         [self.insertionPointColor setFill];
         NSRectFill(NSMakeRect(t.origin.x + c.origin.x, t.origin.y + c.origin.y, 1, c.size.height));
@@ -2562,7 +2970,7 @@ NSNotificationName const NSTextDidBeginEditingNotification = @"NSTextDidBeginEdi
     n = [_storage length];
     if (selection.location > n) selection = NSMakeRange(n,0);
     if (selection.length > n-selection.location) selection.length = n-selection.location;
-    _sel = selection; _anchor = _sel.location;
+    [_selectionRanges release];_selectionRanges=nil;_sel = selection; _anchor = _sel.location;
     [self didChangeText];
     self.selectedRange = _sel;
     [self scrollRangeToVisible:_sel];
@@ -2670,11 +3078,29 @@ MOVE(pageDown, (void)h, [self _mwPage:1])
 - (void)paste:(id)s { NSString *t = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]; if (t) [self insertText:t]; }
 - (void)pasteAsPlainText:(id)s { [self paste:s]; }
 - (void)scrollRangeToVisible:(NSRange)r {
-    if (_fieldEditor || ![self.superview isKindOfClass:[NSClipView class]]) return;
-    NSRect t = [self _mwTextRect], c = mw_text_caret([self _mwLayoutNow], r.location, self.font);
-    [self scrollRectToVisible:NSOffsetRect(c, t.origin.x, t.origin.y)];
+    if (_fieldEditor || ![self.superview isKindOfClass:[NSClipView class]] || r.location==NSNotFound) return;
+    NSUInteger n=_storage.length;if(r.location>n)return;
+    MWTKRange q=mw_tk_clip((MWTKRange){r.location,r.length},n);
+    NSRect t=[self _mwTextRect];_MWTextLayout *layout=[self _mwLayoutNow];
+    MWTKBounds b={0};NSRange selected=NSMakeRange(q.location,q.length);
+    if(q.length){
+        NSRect ink=mw_text_glyph_range_bounds(layout,selected,0);
+        mw_tk_include(&b,ink.origin.x,ink.origin.y,ink.size.width,ink.size.height);
+        /* Include selected whitespace/newline geometry too, as used by
+         * the actual TextView highlight. Do not move insertion selection. */
+        for(NSValue *v in mw_text_rects(layout,selected)){
+            NSRect z=v.rectValue;mw_tk_include(&b,z.origin.x,z.origin.y,z.size.width,z.size.height);
+        }
+    }
+    if(!b.valid){
+        NSRect caret=mw_text_caret(layout,q.location,self.font);
+        mw_tk_include(&b,caret.origin.x,caret.origin.y,caret.size.width,caret.size.height);
+    }
+    MWTKRect rect=mw_tk_reveal_rect(b,t.origin.x,t.origin.y);
+    if(b.valid)[self scrollRectToVisible:NSMakeRect(rect.x,rect.y,rect.w,rect.h)];
 }
-- (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; if (_tc && _tc.size.width < 1e6) _tc.size = NSMakeSize(s.width, _tc.size.height); }
+- (void)setFrameSize:(NSSize)s {[super setFrameSize:s];[self _mwUpdateContainerTracking];}
+- (void)setBounds:(NSRect)b {[super setBounds:b];[self _mwUpdateContainerTracking];}
 - (void)sizeToFit { [self _mwLayout]; }
 @end
 
@@ -3184,6 +3610,200 @@ static NSGridCellPlacement place(NSGridCellPlacement cell, NSGridCellPlacement l
     }
 }
 @end
+#include "split_controller_model.h"
+const CGFloat NSSplitViewItemUnspecifiedDimension=-1;
+@interface NSSplitViewItem (MWSplitItemOwner)
+- (NSSplitViewController *)_mwSplitOwner;
+- (void)_mwSetSplitOwner:(NSSplitViewController *)owner;
+- (void)_mwConcealLoadedView;
+- (void)_mwRestoreConcealedView;
+@end
+@interface NSSplitViewController (MWSplitItemChange)
+- (void)_mwSplitItemChanged:(NSSplitViewItem *)item;
+@end
+@implementation NSSplitViewItem {
+    NSSplitViewController *_mwSplitOwner;
+    NSView *_mwConcealedView;
+    BOOL _mwWasHidden;
+}
+- (instancetype)init {
+    if((self=[super init])) {
+        _holdingPriority=NSLayoutPriorityDefaultLow;
+        _minimumThickness=_maximumThickness=_preferredThicknessFraction=NSSplitViewItemUnspecifiedDimension;
+    }
+    return self;
+}
++ (instancetype)splitViewItemWithViewController:(NSViewController *)vc {
+    NSSplitViewItem *item=[[[self alloc]init]autorelease];item.viewController=vc;return item;
+}
++ (instancetype)sidebarWithViewController:(NSViewController *)vc {
+    NSSplitViewItem *item=[self splitViewItemWithViewController:vc];item->_behavior=NSSplitViewItemBehaviorSidebar;
+    item.canCollapse=YES;return item;
+}
++ (instancetype)contentListWithViewController:(NSViewController *)vc {
+    NSSplitViewItem *item=[self splitViewItemWithViewController:vc];item->_behavior=NSSplitViewItemBehaviorContentList;return item;
+}
+- (void)dealloc {[_mwConcealedView release];[_viewController release];[super dealloc];}
+- (void)setViewController:(NSViewController *)vc {
+    if(vc==_viewController)return;
+    if(_mwSplitOwner|| (vc&&![vc isKindOfClass:[NSViewController class]])) {
+        [NSException raise:NSInvalidArgumentException format:@"Cannot change the view controller of an attached split item"];return;
+    }
+    [vc retain];[_viewController release];_viewController=vc;
+}
+- (NSSplitViewController *)_mwSplitOwner {return _mwSplitOwner;}
+- (void)_mwSetSplitOwner:(NSSplitViewController *)owner {_mwSplitOwner=owner;}
+- (void)_mwConcealLoadedView {
+    NSView *view=_viewController.isViewLoaded?_viewController.view:nil;
+    if(!view)return;
+    if(view!=_mwConcealedView) {
+        [self _mwRestoreConcealedView];_mwConcealedView=[view retain];_mwWasHidden=view.isHidden;
+    }
+    view.hidden=YES;
+}
+- (void)_mwRestoreConcealedView {
+    if(_mwConcealedView){
+        NSView *view=_mwConcealedView;_mwConcealedView=nil;view.hidden=_mwWasHidden;[view release];
+    }
+}
+- (void)setCollapsed:(BOOL)flag {
+    if(_collapsed==flag)return;
+    _collapsed=flag;[_mwSplitOwner _mwSplitItemChanged:self];
+}
+@end
+@implementation NSSplitViewController {
+    NSMutableArray *_mwSplitItems;
+    BOOL _mwChangingSplitItems,_mwSyncingSplitViews,_mwSyncSplitAgain;
+}
+- (void)dealloc {
+    for(NSSplitViewItem *item in _mwSplitItems){[item _mwSetSplitOwner:nil];[item _mwRestoreConcealedView];}
+    [_mwSplitItems release];[super dealloc];
+}
+- (NSArray *)splitViewItems {return _mwSplitItems?[[_mwSplitItems copy]autorelease]:@[];}
+- (NSSplitViewItem *)splitViewItemForViewController:(NSViewController *)vc {
+    for(NSSplitViewItem *item in _mwSplitItems)if(item.viewController==vc)return item;
+    return nil;
+}
+- (void)_mwSyncSplitViews {
+    if(!self.isViewLoaded)return;
+    if(_mwSyncingSplitViews){_mwSyncSplitAgain=YES;return;}
+    [self retain];_mwSyncingSplitViews=YES;
+    @try {
+        do {
+            _mwSyncSplitAgain=NO;
+            NSArray *items=self.splitViewItems;NSSplitView *split=(NSSplitView *)[super view];
+            NSMutableArray *visible=[NSMutableArray array];
+            for(NSSplitViewItem *item in items){
+                NSViewController *vc=item.viewController;
+                switch(mw_split_item_visibility(item.isCollapsed,vc.isViewLoaded)){
+                    case MWPaneSkipUnloaded:break;
+                    case MWPaneHideLoaded:[item _mwConcealLoadedView];break;
+                    case MWPaneShow: {
+                        NSView *v=vc.view;if(!v)break;
+                        if(v==split||[split isDescendantOf:v]||[visible indexOfObjectIdenticalTo:v]!=NSNotFound) {
+                            [NSException raise:NSInvalidArgumentException format:@"Split item views must be distinct and acyclic"];break;
+                        }
+                        [item _mwRestoreConcealedView];[visible addObject:v];break;
+                    }
+                }
+            }
+            split.subviews=visible;[split adjustSubviews];split.needsLayout=YES;
+        }while(_mwSyncSplitAgain);
+    } @finally {_mwSyncingSplitViews=NO;[self release];}
+}
+- (void)_mwSplitItemChanged:(NSSplitViewItem *)item {
+    if([item _mwSplitOwner]==self)[self _mwSyncSplitViews];
+}
+- (void)loadView {
+    NSSplitView *split=[[NSSplitView alloc]initWithFrame:NSMakeRect(0,0,480,270)];
+    self.view=split;[split release];
+}
+- (NSSplitView *)splitView {return (NSSplitView *)self.view;}
+- (void)setSplitView:(NSSplitView *)split {self.view=split;}
+- (void)setView:(NSView *)view {
+    if(view&&![view isKindOfClass:[NSSplitView class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Split controller requires a split view"];return;
+    }
+    if(self.isViewLoaded&&[super view]==view)return;
+    if(self.isViewLoaded)[super view].subviews=@[];
+    [super setView:view];[self _mwSyncSplitViews];
+}
+- (void)_mwCheckSplitItem:(NSSplitViewItem *)item {
+    if(![item isKindOfClass:[NSSplitViewItem class]]||!item.viewController||
+        ([item _mwSplitOwner]&&[item _mwSplitOwner]!=self)) {
+        [NSException raise:NSInvalidArgumentException format:@"Split item needs an unattached view controller"];return;
+    }
+    [self _mwCheckChildController:item.viewController];
+}
+- (void)setSplitViewItems:(NSArray *)items {
+    if(_mwChangingSplitItems)return;
+    NSArray *desired=[[items?:@[] copy]autorelease];NSMutableArray *children=[NSMutableArray array];
+    for(NSSplitViewItem *item in desired){
+        [self _mwCheckSplitItem:item];
+        if([children indexOfObjectIdenticalTo:item.viewController]!=NSNotFound) {
+            [NSException raise:NSInvalidArgumentException format:@"Duplicate split view item/controller"];return;
+        }
+        [children addObject:item.viewController];
+    }
+    [self retain];_mwChangingSplitItems=YES;
+    @try {
+        @try {
+            [super setChildViewControllers:children];
+            for(NSSplitViewItem *item in _mwSplitItems) {
+                [item _mwSetSplitOwner:nil];
+                if([desired indexOfObjectIdenticalTo:item]==NSNotFound)[item _mwRestoreConcealedView];
+            }
+            [_mwSplitItems release];_mwSplitItems=[desired mutableCopy];
+            for(NSSplitViewItem *item in _mwSplitItems)[item _mwSetSplitOwner:self];
+        } @finally {_mwChangingSplitItems=NO;}
+        [self _mwSyncSplitViews];
+    } @finally {[self release];}
+}
+- (void)addSplitViewItem:(NSSplitViewItem *)item {[self insertSplitViewItem:item atIndex:(NSInteger)_mwSplitItems.count];}
+- (void)insertSplitViewItem:(NSSplitViewItem *)item atIndex:(NSInteger)index {
+    [self _mwCheckSplitItem:item];
+    if(index<0||(NSUInteger)index>_mwSplitItems.count) {
+        [NSException raise:NSRangeException format:@"Split item index out of range"];return;
+    }
+    if([self splitViewItemForViewController:item.viewController]) {
+        [NSException raise:NSInvalidArgumentException format:@"Duplicate split item"];return;
+    }
+    NSMutableArray *items=[NSMutableArray arrayWithArray:self.splitViewItems];
+    [items insertObject:item atIndex:(NSUInteger)index];self.splitViewItems=items;
+}
+- (void)removeSplitViewItem:(NSSplitViewItem *)item {
+    NSUInteger index=[self.splitViewItems indexOfObjectIdenticalTo:item];
+    if(index==NSNotFound){[NSException raise:NSInvalidArgumentException format:@"Unknown split item"];return;}
+    NSMutableArray *items=[NSMutableArray arrayWithArray:self.splitViewItems];
+    [items removeObjectAtIndex:index];self.splitViewItems=items;
+}
+- (void)setChildViewControllers:(NSArray *)children {
+    if(_mwChangingSplitItems){[super setChildViewControllers:children];return;}
+    NSMutableArray *items=[NSMutableArray array];
+    for(NSViewController *vc in children){
+        [self _mwCheckChildController:vc];
+        NSSplitViewItem *item=[self splitViewItemForViewController:vc]?:[NSSplitViewItem splitViewItemWithViewController:vc];
+        [items addObject:item];
+    }
+    self.splitViewItems=items;
+}
+- (void)insertChildViewController:(NSViewController *)vc atIndex:(NSInteger)index {
+    if(_mwChangingSplitItems){[super insertChildViewController:vc atIndex:index];return;}
+    [self _mwCheckChildController:vc];
+    if(index<0||(NSUInteger)index>_mwSplitItems.count) {
+        [NSException raise:NSRangeException format:@"Split child index out of range"];return;
+    }
+    NSSplitViewItem *item=[self splitViewItemForViewController:vc];
+    if(!item){[self insertSplitViewItem:[NSSplitViewItem splitViewItemWithViewController:vc] atIndex:index];return;}
+    NSMutableArray *items=[NSMutableArray arrayWithArray:self.splitViewItems];[items removeObjectIdenticalTo:item];
+    [items insertObject:item atIndex:mw_split_item_insert_slot((NSUInteger)index,items.count)];self.splitViewItems=items;
+}
+- (void)removeChildViewControllerAtIndex:(NSInteger)index {
+    if(_mwChangingSplitItems){[super removeChildViewControllerAtIndex:index];return;}
+    if(index<0||(NSUInteger)index>=_mwSplitItems.count)return;
+    [self removeSplitViewItem:_mwSplitItems[(NSUInteger)index]];
+}
+@end
 @interface NSTabViewItem (MWTabOwnership)
 - (void)_mwSetTabView:(NSTabView *)tab;
 @end
@@ -3362,3 +3982,302 @@ NSString *const NSUserNotificationDefaultSoundName = @"NSUserNotificationDefault
 NSString *const NSPasteboardTypeHTML = @"public.html";
 NSString *const NSPasteboardTypeRTF = @"public.rtf";
 NSString *const NSPasteboardTypeTIFF = @"public.tiff";
+
+/* Public, detached collection model. The flow layout supports uniform item
+ * geometry and lazy visible item creation; supplementary views, animation,
+ * delegate layout overrides and native input remain separate future work. */
+#include "collection_selection_model.h"
+#include "collection_flow_model.h"
+@implementation NSIndexPath (NSCollectionViewAdditions)
++ (instancetype)indexPathForItem:(NSInteger)item inSection:(NSInteger)section {
+    if(item<0||section<0){[NSException raise:NSInvalidArgumentException format:@"Collection index path requires nonnegative indexes"];return nil;}
+    NSUInteger indexes[]={(NSUInteger)section,(NSUInteger)item};
+    return [self indexPathWithIndexes:indexes length:2];
+}
+- (NSInteger)item {return self.length>=2?(NSInteger)[self indexAtPosition:1]:(NSInteger)NSNotFound;}
+- (NSInteger)section {return self.length>=1?(NSInteger)[self indexAtPosition:0]:(NSInteger)NSNotFound;}
+@end
+@interface NSCollectionViewItem (MWCollectionOwnership)
+- (void)_mwSetCollectionView:(NSCollectionView *)view;
+@end
+@implementation NSCollectionViewItem
+- (void)loadView {
+    NSView *v=[[NSView alloc]initWithFrame:NSZeroRect];self.view=v;[v release];
+}
+- (void)dealloc {[_textField release];[_imageView release];[_identifier release];[super dealloc];}
+- (void)_mwSetCollectionView:(NSCollectionView *)view {_collectionView=view;}
+- (void)setSelected:(BOOL)v {
+    if(_selected==v)return;_selected=v;if(self.isViewLoaded)self.view.needsDisplay=YES;
+}
+- (void)setHighlightState:(NSCollectionViewItemHighlightState)v {
+    if(_highlightState==v)return;_highlightState=v;if(self.isViewLoaded)self.view.needsDisplay=YES;
+}
+- (void)prepareForReuse {self.selected=NO;self.highlightState=NSCollectionViewItemHighlightNone;}
+@end
+@implementation NSCollectionViewLayoutAttributes
+@synthesize frame=_frame;
+- (instancetype)init {if((self=[super init]))_alpha=1;return self;}
++ (instancetype)layoutAttributesForItemWithIndexPath:(NSIndexPath *)path {
+    NSCollectionViewLayoutAttributes *a=[[[self alloc]init]autorelease];a.indexPath=path;return a;
+}
+- (void)dealloc {[_indexPath release];[super dealloc];}
+- (NSSize)size {return _frame.size;}
+- (void)setSize:(NSSize)s {NSPoint c=self.center;_frame.size=s;self.center=c;}
+- (NSPoint)center {return NSMakePoint(NSMidX(_frame),NSMidY(_frame));}
+- (void)setCenter:(NSPoint)p {_frame.origin=NSMakePoint(p.x-_frame.size.width/2,p.y-_frame.size.height/2);}
+- (id)copyWithZone:(NSZone *)zone {
+    NSCollectionViewLayoutAttributes *a=[[[self class]allocWithZone:zone]init];a.indexPath=_indexPath;
+    a.frame=_frame;a.alpha=_alpha;a.zIndex=_zIndex;a.hidden=_hidden;return a;
+}
+@end
+@interface NSCollectionViewLayout (MWCollectionLayoutOwnership)
+- (void)_mwSetCollectionView:(NSCollectionView *)view;
+@end
+@implementation NSCollectionViewLayout
+- (void)_mwSetCollectionView:(NSCollectionView *)view {_collectionView=view;}
+- (void)prepareLayout {}
+- (void)invalidateLayout {self.collectionView.needsLayout=YES;}
+- (BOOL)shouldInvalidateLayoutForBoundsChange:(NSRect)bounds {
+    return !NSEqualSizes(self.collectionView.bounds.size,bounds.size);
+}
+- (NSSize)collectionViewContentSize {return NSZeroSize;}
+- (NSCollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)path {return nil;}
+- (NSArray *)layoutAttributesForElementsInRect:(NSRect)rect {return @[];}
+@end
+static NSIndexPath *mw_collection_first_path(NSSet *paths){
+    NSIndexPath *first=nil;
+    for(NSIndexPath *p in paths)if(!first||mw_collection_precedes(p.section,p.item,first.section,first.item))first=p;
+    return first;
+}
+@implementation NSCollectionView {
+    NSArray *_mwSectionCounts;
+    NSMutableDictionary *_mwItemClasses,*_mwActiveItems;
+    NSSet *_mwSelection;
+    BOOL _mwLayingOut,_mwReloading;
+}
+- (instancetype)initWithFrame:(NSRect)r {
+    if((self=[super initWithFrame:r])){
+        _allowsEmptySelection=YES;_mwSectionCounts=[@[] copy];_mwSelection=[[NSSet alloc]init];
+        _mwItemClasses=[NSMutableDictionary new];_mwActiveItems=[NSMutableDictionary new];
+    }
+    return self;
+}
+- (BOOL)isFlipped {return YES;}
+- (void)_mwDetachItem:(NSCollectionViewItem *)item {
+    [item _mwSetCollectionView:nil];item.selected=NO;
+    if(item.isViewLoaded&&item.view.superview==self)[item.view removeFromSuperview];
+}
+- (void)dealloc {
+    for(NSCollectionViewItem *item in [_mwActiveItems allValues])[self _mwDetachItem:item];
+    [_collectionViewLayout _mwSetCollectionView:nil];[_collectionViewLayout release];
+    [_mwSectionCounts release];[_mwSelection release];[_mwItemClasses release];[_mwActiveItems release];[super dealloc];
+}
+- (void)setCollectionViewLayout:(NSCollectionViewLayout *)layout {
+    if(layout==_collectionViewLayout)return;
+    if(layout.collectionView&&layout.collectionView!=self){
+        [NSException raise:NSInvalidArgumentException format:@"Collection layout already belongs to another view"];return;
+    }
+    [layout retain];[_collectionViewLayout _mwSetCollectionView:nil];[_collectionViewLayout release];_collectionViewLayout=layout;
+    [layout _mwSetCollectionView:self];[layout invalidateLayout];self.needsLayout=YES;
+}
+- (NSInteger)numberOfSections {return (NSInteger)_mwSectionCounts.count;}
+- (NSInteger)numberOfItemsInSection:(NSInteger)section {
+    return section>=0&&(NSUInteger)section<_mwSectionCounts.count?[_mwSectionCounts[(NSUInteger)section] integerValue]:0;
+}
+- (BOOL)_mwValidPath:(NSIndexPath *)path {
+    if(![path isKindOfClass:[NSIndexPath class]]||path.length!=2)return NO;
+    return mw_collection_valid_index(path.section,path.item,_mwSectionCounts.count,(size_t)[self numberOfItemsInSection:path.section]);
+}
+- (void)_mwCheckPaths:(NSSet *)paths {
+    for(NSIndexPath *p in paths)if(![self _mwValidPath:p]){
+        [NSException raise:NSInvalidArgumentException format:@"Invalid collection item index path"];return;
+    }
+}
+- (NSIndexPath *)_mwFirstModelPath {
+    for(NSInteger section=0;section<self.numberOfSections;section++)
+        if([self numberOfItemsInSection:section]>0)return [NSIndexPath indexPathForItem:0 inSection:section];
+    return nil;
+}
+- (NSSet *)selectionIndexPaths {return [[_mwSelection copy]autorelease];}
+- (void)_mwUpdateSelection:(NSSet *)paths {
+    NSSet *desired=paths?:[NSSet set];NSIndexPath *first=mw_collection_first_path(desired);
+    if(!_selectable)desired=[NSSet set];
+    else if(first&&!_allowsMultipleSelection)desired=[NSSet setWithObject:first];
+    else if(!first){
+        NSIndexPath *prior=mw_collection_first_path(_mwSelection),*model=[self _mwFirstModelPath];
+        if(prior&&![self _mwValidPath:prior])prior=nil;
+        MWCollectionSelectionFallback fallback=mw_collection_selection_fallback(_selectable,_allowsEmptySelection,prior!=nil,model!=nil);
+        if(fallback==MWCollectionKeepPrior)desired=[NSSet setWithObject:prior];
+        else if(fallback==MWCollectionChooseFirst)desired=[NSSet setWithObject:model];
+    }
+    NSSet *next=[desired copy];[_mwSelection release];_mwSelection=next;
+    for(NSIndexPath *p in _mwActiveItems)[_mwActiveItems[p] setSelected:[_mwSelection containsObject:p]];
+}
+- (void)setSelectionIndexPaths:(NSSet *)paths {
+    [self _mwCheckPaths:paths];[self _mwUpdateSelection:paths];
+}
+- (void)setSelectable:(BOOL)v {_selectable=v;[self _mwUpdateSelection:_mwSelection];}
+- (void)setAllowsMultipleSelection:(BOOL)v {_allowsMultipleSelection=v;[self _mwUpdateSelection:_mwSelection];}
+- (void)setAllowsEmptySelection:(BOOL)v {_allowsEmptySelection=v;[self _mwUpdateSelection:_mwSelection];}
+- (void)selectItemsAtIndexPaths:(NSSet *)paths scrollPosition:(NSCollectionViewScrollPosition)position {
+    [self _mwCheckPaths:paths];if(!_selectable||!paths.count)return;
+    if(!_allowsMultipleSelection){[self _mwUpdateSelection:paths];return;}
+    NSMutableSet *next=[NSMutableSet setWithSet:_mwSelection];for(NSIndexPath *p in paths)[next addObject:p];[self _mwUpdateSelection:next];
+}
+- (void)deselectItemsAtIndexPaths:(NSSet *)paths {
+    [self _mwCheckPaths:paths];NSMutableSet *next=[NSMutableSet setWithSet:_mwSelection];
+    for(NSIndexPath *p in paths)[next removeObject:p];[self _mwUpdateSelection:next];
+}
+- (void)registerClass:(Class)klass forItemWithIdentifier:(NSString *)identifier {
+    if(!identifier.length||(klass&&![klass isSubclassOfClass:[NSCollectionViewItem class]])) {
+        [NSException raise:NSInvalidArgumentException format:@"Invalid collection item registration"];return;
+    }
+    if(klass)_mwItemClasses[identifier]=klass;else [_mwItemClasses removeObjectForKey:identifier];
+}
+- (NSCollectionViewItem *)makeItemWithIdentifier:(NSString *)identifier forIndexPath:(NSIndexPath *)path {
+    Class klass=_mwItemClasses[identifier];if(!klass||![self _mwValidPath:path]){
+        [NSException raise:NSInvalidArgumentException format:@"Unknown collection item identifier or index path"];return nil;
+    }
+    NSCollectionViewItem *item=[[[klass alloc]init]autorelease];item.identifier=identifier;return item;
+}
+- (NSCollectionViewItem *)itemAtIndexPath:(NSIndexPath *)path {return path?_mwActiveItems[path]:nil;}
+- (NSIndexPath *)indexPathForItem:(NSCollectionViewItem *)item {
+    for(NSIndexPath *p in _mwActiveItems)if(_mwActiveItems[p]==item)return p;
+    return nil;
+}
+- (NSArray *)visibleItems {
+    NSMutableArray *items=[NSMutableArray array];
+    for(NSIndexPath *p in [[_mwActiveItems allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSIndexPath *a,NSIndexPath *b){
+        if(mw_collection_precedes(a.section,a.item,b.section,b.item))return NSOrderedAscending;
+        if(mw_collection_precedes(b.section,b.item,a.section,a.item))return NSOrderedDescending;return NSOrderedSame;
+    }])[items addObject:_mwActiveItems[p]];
+    return [[items copy]autorelease];
+}
+- (NSSet *)indexPathsForVisibleItems {return [NSSet setWithArray:[_mwActiveItems allKeys]];}
+- (NSCollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)path {
+    return [self _mwValidPath:path]?[_collectionViewLayout layoutAttributesForItemAtIndexPath:path]:nil;
+}
+- (void)reloadData {
+    if(_mwReloading||_mwLayingOut)return;
+    _mwReloading=YES;[self retain];
+    @try {
+        NSInteger sections=_dataSource?([_dataSource respondsToSelector:@selector(numberOfSectionsInCollectionView:)]?
+                          [_dataSource numberOfSectionsInCollectionView:self]:1):0;
+        if(sections<0){[NSException raise:NSInvalidArgumentException format:@"Negative collection section count"];return;}
+        NSMutableArray *counts=[NSMutableArray arrayWithCapacity:(NSUInteger)sections];
+        for(NSInteger s=0;s<sections;s++){
+            NSInteger n=[_dataSource collectionView:self numberOfItemsInSection:s];
+            if(n<0){[NSException raise:NSInvalidArgumentException format:@"Negative collection item count"];return;}
+            [counts addObject:@(n)];
+        }
+        for(NSCollectionViewItem *item in [_mwActiveItems allValues])[self _mwDetachItem:item];
+        [_mwActiveItems removeAllObjects];
+        [_mwSectionCounts release];_mwSectionCounts=[counts copy];
+        NSMutableSet *valid=[NSMutableSet set];for(NSIndexPath *p in _mwSelection)if([self _mwValidPath:p])[valid addObject:p];
+        [self _mwUpdateSelection:valid];[_collectionViewLayout invalidateLayout];self.needsLayout=YES;
+        [self layout];
+    } @finally {_mwReloading=NO;[self release];}
+}
+- (void)reloadItemsAtIndexPaths:(NSSet *)paths {
+    if(_mwReloading||_mwLayingOut)return;[self _mwCheckPaths:paths];
+    for(NSIndexPath *p in paths){
+        NSCollectionViewItem *item=_mwActiveItems[p];if(item)[self _mwDetachItem:item];[_mwActiveItems removeObjectForKey:p];
+    }
+    [_collectionViewLayout invalidateLayout];self.needsLayout=YES;[self layout];
+}
+- (void)setBounds:(NSRect)b {[super setBounds:b];self.needsLayout=YES;}
+- (void)setFrameSize:(NSSize)s {[super setFrameSize:s];self.needsLayout=YES;}
+- (void)layout {
+    if(_mwLayingOut)return;
+    [self retain];_mwLayingOut=YES;
+    @try {
+        [_collectionViewLayout prepareLayout];
+        NSArray *attributes=[_collectionViewLayout layoutAttributesForElementsInRect:self.visibleRect]?:@[];
+        NSMutableDictionary *next=[NSMutableDictionary dictionary];NSMutableArray *views=[NSMutableArray array];
+        for(NSCollectionViewLayoutAttributes *a in attributes){
+            NSIndexPath *path=a.indexPath;
+            if(a.isHidden||![self _mwValidPath:path]||next[path]||!NSIntersectsRect(a.frame,self.visibleRect))continue;
+            NSCollectionViewItem *item=_mwActiveItems[path];
+            if(!item)item=[_dataSource collectionView:self itemForRepresentedObjectAtIndexPath:path];
+            if(![item isKindOfClass:[NSCollectionViewItem class]]||(item.collectionView&&item.collectionView!=self)||
+                [[next allValues] indexOfObjectIdenticalTo:item]!=NSNotFound||
+                (item.collectionView==self&&_mwActiveItems[path]!=item)) {
+                [NSException raise:NSInvalidArgumentException format:@"Collection data source returned an invalid or duplicate item"];return;
+            }
+            NSView *v=item.view;
+            if(!v||v==self||[self isDescendantOf:v]||(v.superview&&v.superview!=self)||[views indexOfObjectIdenticalTo:v]!=NSNotFound){
+                [NSException raise:NSInvalidArgumentException format:@"Collection item requires a unique, detached view"];return;
+            }
+            v.frame=a.frame;v.alphaValue=a.alpha;item.selected=[_mwSelection containsObject:path];
+            next[path]=item;[views addObject:v];
+        }
+        for(NSIndexPath *p in _mwActiveItems)if(_mwActiveItems[p]!=next[p])[self _mwDetachItem:_mwActiveItems[p]];
+        [_mwActiveItems setDictionary:next];
+        for(NSCollectionViewItem *item in [next allValues])[item _mwSetCollectionView:self];
+        self.subviews=views;self.needsDisplay=YES;
+    } @finally {_mwLayingOut=NO;[self release];}
+}
+@end
+@implementation NSCollectionViewFlowLayout
+- (instancetype)init {
+    if((self=[super init])){_itemSize=NSMakeSize(50,50);_minimumLineSpacing=10;_minimumInteritemSpacing=10;}
+    return self;
+}
+- (void)setScrollDirection:(NSCollectionViewScrollDirection)v {
+    if(v==NSCollectionViewScrollDirectionVertical||v==NSCollectionViewScrollDirectionHorizontal){_scrollDirection=v;[self invalidateLayout];}
+}
+- (void)setItemSize:(NSSize)v {
+    _itemSize=NSMakeSize(mw_flow_positive(v.width),mw_flow_positive(v.height));[self invalidateLayout];
+}
+- (void)setMinimumInteritemSpacing:(CGFloat)v {_minimumInteritemSpacing=mw_flow_nonnegative(v);[self invalidateLayout];}
+- (void)setMinimumLineSpacing:(CGFloat)v {_minimumLineSpacing=mw_flow_nonnegative(v);[self invalidateLayout];}
+- (void)setSectionInset:(NSEdgeInsets)v {
+    _sectionInset=NSEdgeInsetsMake(mw_flow_nonnegative(v.top),mw_flow_nonnegative(v.left),mw_flow_nonnegative(v.bottom),mw_flow_nonnegative(v.right));[self invalidateLayout];
+}
+- (MWCollectionFlow)_mwFlowForSection:(NSInteger)s {
+    NSSize size=self.collectionView.bounds.size;BOOL h=_scrollDirection==NSCollectionViewScrollDirectionHorizontal;
+    return mw_flow_section(h?size.height:size.width,h?_itemSize.height:_itemSize.width,h?_itemSize.width:_itemSize.height,
+                           _minimumInteritemSpacing,_minimumLineSpacing,h?_sectionInset.top:_sectionInset.left,
+                           h?_sectionInset.bottom:_sectionInset.right,h?_sectionInset.left:_sectionInset.top,
+                           h?_sectionInset.right:_sectionInset.bottom,(size_t)[self.collectionView numberOfItemsInSection:s]);
+}
+- (NSSize)collectionViewContentSize {
+    NSCollectionView *v=self.collectionView;if(!v)return NSZeroSize;CGFloat main=0;
+    for(NSInteger s=0;s<v.numberOfSections;s++)main+=([self _mwFlowForSection:s]).main;
+    return _scrollDirection==NSCollectionViewScrollDirectionHorizontal?NSMakeSize(main,v.bounds.size.height):NSMakeSize(v.bounds.size.width,main);
+}
+- (NSCollectionViewLayoutAttributes *)_mwAttributesForPath:(NSIndexPath *)p metric:(MWCollectionFlow)metric start:(CGFloat)start {
+    MWCollectionRect r=mw_flow_item(metric,start,(size_t)p.item,_scrollDirection==NSCollectionViewScrollDirectionHorizontal);
+    NSCollectionViewLayoutAttributes *a=[NSCollectionViewLayoutAttributes layoutAttributesForItemWithIndexPath:p];a.frame=NSMakeRect(r.x,r.y,r.w,r.h);return a;
+}
+- (NSCollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)p {
+    NSCollectionView *v=self.collectionView;if(!p||p.length!=2||p.section<0||p.section>=v.numberOfSections||p.item<0||p.item>=[v numberOfItemsInSection:p.section])return nil;
+    CGFloat start=0;for(NSInteger s=0;s<p.section;s++)start+=([self _mwFlowForSection:s]).main;
+    return [self _mwAttributesForPath:p metric:[self _mwFlowForSection:p.section] start:start];
+}
+- (NSArray *)layoutAttributesForElementsInRect:(NSRect)rect {
+    if(NSIsEmptyRect(rect)||!isfinite(rect.origin.x)||!isfinite(rect.origin.y)||
+        !isfinite(rect.size.width)||!isfinite(rect.size.height)||!isfinite(NSMaxX(rect))||!isfinite(NSMaxY(rect)))return @[];
+    NSCollectionView *v=self.collectionView;NSMutableArray *found=[NSMutableArray array];CGFloat start=0;
+    BOOL h=_scrollDirection==NSCollectionViewScrollDirectionHorizontal;
+    for(NSInteger s=0;s<v.numberOfSections;s++){
+        MWCollectionFlow m=[self _mwFlowForSection:s];
+        MWCollectionLineWindow lines=mw_flow_lines_in_range(m,start,h?NSMinX(rect):NSMinY(rect),h?NSMaxX(rect):NSMaxY(rect));
+        for(size_t row=lines.first;row<lines.last;row++){
+            size_t first=row*m.perLine,remaining=m.count-first,n=remaining<m.perLine?remaining:m.perLine;
+            /* Restrict each row to the query's cross-axis extent as well. */
+            double crossMin=(h?NSMinY(rect):NSMinX(rect))-m.crossLead,crossMax=(h?NSMaxY(rect):NSMaxX(rect))-m.crossLead,pitch=m.itemCross+m.crossGap;
+            double firstColumn=floor(crossMin/pitch),lastColumn=ceil(crossMax/pitch);
+            size_t a=firstColumn<=0?0:firstColumn>=(double)n?n:(size_t)firstColumn;
+            size_t b=lastColumn<=0?0:lastColumn>=(double)n?n:(size_t)lastColumn;
+            for(size_t col=a;col<b;col++){
+                NSIndexPath *p=[NSIndexPath indexPathForItem:(NSInteger)(first+col) inSection:s];
+                NSCollectionViewLayoutAttributes *attr=[self _mwAttributesForPath:p metric:m start:start];
+                if(NSIntersectsRect(rect,attr.frame))[found addObject:attr];
+            }
+        }
+        start+=m.main;
+    }
+    return [[found copy]autorelease];
+}
+@end
